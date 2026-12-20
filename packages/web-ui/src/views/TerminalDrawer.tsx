@@ -267,7 +267,7 @@ export default function TerminalDrawer({ node, workspace, close, onNotice }: {
       {lines.map((line, i) => <TerminalLine key={output.firstLine + i} line={line}/>)}
     </div>
     <textarea ref={input} rows={1} disabled={!live} spellcheck={false} autoComplete="off" autoCapitalize="off"
-      aria-label={t('terminalInput')} placeholder={live ? t('terminalInput') : ''}
+      style={!live ? { overflowX: 'hidden' } : undefined} aria-label={t('terminalInput')} placeholder={live ? t('terminalInput') : ''}
       onKeyDown={event => {
         if (composing.current || event.isComposing || event.keyCode === 229 || event.altKey || event.metaKey ||
             (event.shiftKey && event.key === 'Tab')) return;

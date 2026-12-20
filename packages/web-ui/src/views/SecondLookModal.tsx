@@ -161,6 +161,9 @@ export default function SecondLookModal({ source, epoch, canSplit, close, onOpen
   const canSubmit = !demo && !submitting && targetValid && !result
     && (!needsTargetConfirm || confirmTarget)
     && (!sensitiveWarnings || confirmSensitive);
+  const submitHint = demo ? t('secondLookErrForbidden') : submitting ? t('secondLookStarting')
+    : !targetValid ? t('secondLookNoTargets') : needsTargetConfirm && !confirmTarget ? t(secondLookTargetReasonKey(targetReason))
+    : sensitiveWarnings && !confirmSensitive ? t('secondLookConfirmSensitive') : undefined;
 
   function resetTargetConfirmations() {
     setConfirmTarget(false);
@@ -305,7 +308,7 @@ export default function SecondLookModal({ source, epoch, canSplit, close, onOpen
             <span>{t('secondLookFocus')}</span>
             <small class="muted">{t('secondLookFocusCount', { count: focusCount, max: SECOND_LOOK_MAX_FOCUS })}</small>
           </span>
-          <textarea rows={3} maxLength={SECOND_LOOK_MAX_FOCUS} value={focus} disabled={submitting}
+          <textarea rows={3} maxLength={SECOND_LOOK_MAX_FOCUS} value={focus} disabled={submitting} style={{ overflowX: 'hidden', overflowWrap: 'anywhere' }}
             placeholder={t('secondLookFocusPlaceholder')}
             onInput={e => {
               setFocus(sliceCodePoints(e.currentTarget.value, SECOND_LOOK_MAX_FOCUS));
@@ -342,8 +345,8 @@ export default function SecondLookModal({ source, epoch, canSplit, close, onOpen
       </>}
       {error && <Notice error>{error}</Notice>}
       <div class="row wrap spread">
-        <button type="button" disabled={submitting} onClick={close}>{t('cancel')}</button>
-        <button type="submit" class="primary" disabled={!canSubmit}>
+        <button type="button" disabled={submitting} title={submitting ? t('secondLookStarting') : undefined} onClick={close}>{t('cancel')}</button>
+        <button type="submit" class="primary" disabled={!canSubmit} title={submitHint}>
           {submitting ? t('secondLookStarting') : t('secondLookStart')}
         </button>
       </div>

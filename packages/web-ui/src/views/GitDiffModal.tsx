@@ -33,6 +33,7 @@ type Props = {
 type Confirm = { kind: 'discard'; path: string } | { kind: 'push' | 'pr'; branch: string }
   | { kind: 'merge'; branch: string; target: string };
 const emptyComments: DiffComment[] = [];
+const danger = { background: 'color-mix(in srgb, var(--danger, #dc2626) 16%, var(--card))', color: 'var(--danger, #dc2626)' };
 const desktop = '(min-width: 1200px)';
 const dockWidth = (n: number) => Math.max(360, Math.min(760, Math.round(n)));
 
@@ -65,22 +66,26 @@ function Frame({ title, close, busy, children }: {
         }
       }}/>
     <header class="row spread"><h2>{title}</h2>
-      <button type="button" disabled={busy} onClick={close}>{t('diffCollapse')}</button>
+      <button type="button" disabled={busy} title={busy ? t('cmdBusy') : undefined} onClick={close}>{t('diffCollapse')}</button>
     </header>
     {children}
   </aside>;
 }
 
-function FileActions({ file, disabled, stage, unstage, discard }: {
-  file: GitFileStatus; disabled: boolean; stage: () => void; unstage: () => void; discard: () => void;
+function FileActions({ file, disabled, hint, stage, unstage, discard }: {
+  file: GitFileStatus; disabled: boolean; hint?: string; stage: () => void; unstage: () => void; discard: () => void;
 }) {
   const x = file.index_status, y = file.worktree_status;
   const conflict = unmerged(file);
   const locked = disabled || file.redacted;
+  const reason = file.redacted ? t('redacted') : hint;
+  const conflictHint = reason || (conflict ? t('cmdDiffResolveFirst') : undefined);
   return <>
-    <button type="button" disabled={locked || y === ' '} onClick={stage}>{t('diffStage')}</button>
-    <button type="button" disabled={locked || x === ' ' || x === '?' || conflict} onClick={unstage}>{t('diffUnstage')}</button>
-    <button type="button" disabled={locked || y === ' ' || conflict} onClick={discard}>{t('diffDiscard')}</button>
+    <button type="button" disabled={locked || y === ' '} title={reason || (y === ' ' ? t('cmdDiffUnstaged') : undefined)} onClick={stage}>{t('diffStage')}</button>
+    <button type="button" disabled={locked || x === ' ' || x === '?' || conflict}
+      title={conflictHint || (x === ' ' || x === '?' ? t('cmdDiffStaged') : undefined)} onClick={unstage}>{t('diffUnstage')}</button>
+    <button type="button" class="danger" style={danger} disabled={locked || y === ' ' || conflict}
+      title={conflictHint || (y === ' ' ? t('cmdDiffUnstaged') : undefined)} onClick={discard}>{t('diffDiscard')}</button>
   </>;
 }
 
@@ -296,6 +301,12 @@ export default function GitDiffModal({ target, workspaceId, workspaceName, prima
     && !patch?.files.some(literal) && !summary?.files?.some(literal) ? path.replaceAll('\\', '/') : path;
   const files = selected ? patch?.files.filter(file => file.path === selected || file.orig_path === selected) : patch?.files;
   const canPr = status?.available && status.authenticated;
+  const busyHint = busy ? t('cmdBusy') : undefined;
+  const lockHint = locked ? reason || busyHint || (loading ? t('readingData') : readError || t('cmdDiffLocked')) : undefined;
+  const conflictHint = lockHint || (counts?.conflicted ? t('cmdDiffResolveFirst') : undefined);
+  const prHint = !canPr ? t(!status ? 'readingData' : status.available ? 'diffGhLogin' : 'diffGhInstall') : undefined;
+  const composerHint = busyHint || t(isolating ? 'diffIsolation' : 'cmdDiffComposer');
+  const commitBlocked = locked || !!counts?.conflicted || (!counts?.staged && !summary?.merging) || !message.trim() || bytes > 8192;
   const action = confirm?.kind === 'discard' ? t('diffDiscard') : confirm?.kind === 'merge' ? t('diffMerge')
     : confirm?.kind === 'push' ? t('diffPush') : t('diffPr');
   return <Frame title={title} close={close} busy={busy}>
@@ -303,27 +314,27 @@ export default function GitDiffModal({ target, workspaceId, workspaceName, prima
       <div class="row wrap diff-toolbar">
         {(['unified', 'split'] as const).map(mode => <button key={mode} type="button" aria-pressed={split === (mode === 'split')}
           onClick={() => setSplit(mode === 'split')}>{t(mode === 'split' ? 'diffSplit' : 'diffUnified')}</button>)}
-        <button type="button" disabled={loading || busy} onClick={() => {
+        <button type="button" disabled={loading || busy} title={loading ? t('readingData') : busyHint} onClick={() => {
           setError(''); setNotice(''); setStatus(undefined); refresh();
         }}>{loading ? t('readingData') : t('refresh')}</button>
         {path && <button type="button" onClick={() => setPath(undefined)}>{t('allFiles')}</button>}
       </div>
       {!!comments.length && <div class="row wrap diff-feedback">
-        <button type="button" class="primary" disabled={!send || busy} onClick={() => {
+        <button type="button" class="primary" disabled={!send || busy} title={!send || busy ? composerHint : undefined} onClick={() => {
           if (busy) return;
           setError('');
           send?.(commentsMarkdown(comments), () => change((session.comments ?? []).filter(note => !comments.includes(note))), setError);
         }}>{t('diffSend', { count: comments.length })}</button>
-        <button type="button" disabled={!fill || busy} onClick={() => {
+        <button type="button" disabled={!fill || busy} title={!fill || busy ? composerHint : undefined} onClick={() => {
           if (insert(commentsMarkdown(comments))) change([]);
         }}>{t('diffFill')}</button>
-        <button type="button" disabled={busy} onClick={() => change([])}>{t('diffClear')}</button>
+        <button type="button" disabled={busy} title={busyHint} onClick={() => change([])}>{t('diffClear')}</button>
         <details>
           <summary>{t('diffReview')}</summary>
           {comments.map(note => <div class="diff-note row wrap" key={JSON.stringify([note.path, note.side, note.line, note.snippet])}>
             <code>{note.path}:{note.line} ({t(note.side === 'old' ? 'diffOld' : 'diffNew')})</code>
             <p>{note.snippet}{'\n'}{note.comment}</p>
-            <button type="button" disabled={busy} onClick={() => change(comments.filter(item => item !== note))}>{t('diffDelete')}</button>
+            <button type="button" disabled={busy} title={busyHint} onClick={() => change(comments.filter(item => item !== note))}>{t('diffDelete')}</button>
           </div>)}
         </details>
       </div>}
@@ -333,7 +344,7 @@ export default function GitDiffModal({ target, workspaceId, workspaceName, prima
       {notice && <Notice>{notice}</Notice>}
       {undo && <div class="row wrap diff-feedback" role="status">
         <small>{t('diffProtected')}</small>
-        <button type="button" disabled={locked} onClick={() => write(async () => {
+        <button type="button" disabled={locked} title={lockHint} onClick={() => write(async () => {
           await api.undo(undo); undoPoints.delete(workspace);
         })}>{t('diffUndo')}</button>
       </div>}
@@ -341,10 +352,11 @@ export default function GitDiffModal({ target, workspaceId, workspaceName, prima
         <strong>{t(unresolved ? 'diffConflict' : 'diffMergeReady')}</strong>
         {unresolved && <pre>{conflicts.join('\n')}</pre>}
         <div class="row wrap">
-          <button type="button" disabled={locked} onClick={() => write(async () => {
+          <button type="button" class="danger" style={danger} disabled={locked} title={lockHint} onClick={() => write(async () => {
             await api.abort(source); setReported(undefined);
           }, '', base || workspace)}>{t('diffAbort')}</button>
-          {(unresolved || branch) && <button type="button" disabled={busy || demo || (branch || !thread ? !openPrimary : !fill)} onClick={continueMerge}>
+          {(unresolved || branch) && <button type="button" disabled={busy || demo || (branch || !thread ? !openPrimary : !fill)}
+            title={busyHint || (demo ? t('diffDemo') : (branch || !thread ? !openPrimary : !fill) ? t('diffPrimaryHint') : undefined)} onClick={continueMerge}>
             {t(unresolved ? 'diffResolve' : 'diffOpenPrimary')}
           </button>}
         </div>
@@ -371,8 +383,9 @@ export default function GitDiffModal({ target, workspaceId, workspaceName, prima
               onChange={e => setUntracked(e.currentTarget.checked)}/>{t('includeUntracked')}</label>
           </div>
           <div class="row wrap">
-            <button type="button" disabled={locked} onClick={() => write(() => api.stage('*'))}>{t('diffStageAll')}</button>
-            <button type="button" disabled={locked || !counts?.staged || !!counts.conflicted} onClick={() => write(() => api.unstage('*'))}>{t('diffUnstageAll')}</button>
+            <button type="button" disabled={locked} title={lockHint} onClick={() => write(() => api.stage('*'))}>{t('diffStageAll')}</button>
+            <button type="button" disabled={locked || !counts?.staged || !!counts.conflicted}
+              title={conflictHint || (!counts?.staged ? t('cmdDiffStaged') : undefined)} onClick={() => write(() => api.unstage('*'))}>{t('diffUnstageAll')}</button>
           </div>
           {summary.truncated && <Notice>{t('truncatedList')}</Notice>}
           <div class="diff-list">
@@ -380,7 +393,7 @@ export default function GitDiffModal({ target, workspaceId, workspaceName, prima
               <button type="button" aria-pressed={selected === file.path} onClick={() => setPath(selected === file.path ? undefined : file.path)}>
                 <code>{file.index_status}{file.worktree_status}</code>{file.path}{file.redacted && t('redactedSuffix')}
               </button>
-              <FileActions file={file} disabled={locked} stage={() => write(() => api.stage([file.path]))}
+              <FileActions file={file} disabled={locked} hint={lockHint} stage={() => write(() => api.stage([file.path]))}
                 unstage={() => write(() => api.unstage(file.index_status === 'R' && file.orig_path ? [file.orig_path, file.path] : [file.path]))}
                 discard={() => { setError(''); setConfirm({ kind: 'discard', path: file.path }); }}/>
             </div>)}
@@ -393,11 +406,11 @@ export default function GitDiffModal({ target, workspaceId, workspaceName, prima
       </div>
       {summary?.is_git_repo && <div class="diff-writes">
         <textarea rows={2} value={message} aria-label={t('diffMessage')} placeholder={t('diffMessage')}
-          disabled={locked} onInput={e => update({ message: e.currentTarget.value })}/>
+          disabled={locked} title={lockHint} style={{ overflowX: 'hidden', overflowWrap: 'anywhere' }} onInput={e => update({ message: e.currentTarget.value })}/>
         <div class="row wrap">
           <small class={bytes > 8192 ? 'badge danger' : ''}>{bytes} B / 8 KiB</small>
-          <button type="button" disabled={!fill || locked} onClick={() => insert(t('diffGeneratePrompt'))}>{t('diffGenerate')}</button>
-          <button type="button" class="primary" disabled={locked || !!counts?.conflicted || (!counts?.staged && !summary.merging) || !message.trim() || bytes > 8192}
+          <button type="button" disabled={!fill || locked} title={lockHint || (!fill ? composerHint : undefined)} onClick={() => insert(t('diffGeneratePrompt'))}>{t('diffGenerate')}</button>
+          <button type="button" class="primary" disabled={commitBlocked} title={commitBlocked ? conflictHint || t('cmdDiffCommitHint') : undefined}
             onClick={() => write(async () => {
               await api.commit(message);
               if (session.message === message) update({ message: '' });
@@ -405,12 +418,14 @@ export default function GitDiffModal({ target, workspaceId, workspaceName, prima
             {t('diffCommit')}
           </button>
         </div>
+        {!branch && !loading && !readError && !history && !demo && <small class="muted">{t('cmdDiffManagedOnly')}</small>}
         {branch && <>
           <div class="row wrap">
-            <button type="button" disabled={locked || !targetBranch || !!primary?.merging || !!reported}
+            <button type="button" class="danger" style={danger} disabled={locked || !targetBranch || !!primary?.merging || !!reported}
+              title={lockHint || (!targetBranch ? t('diffNoPrimary') : primary?.merging || reported ? t('cmdDiffFinishMerge') : undefined)}
               onClick={() => { setError(''); setConfirm({ kind: 'merge', branch, target: targetBranch }); }}>{t('diffMerge')}</button>
-            <button type="button" disabled={locked} onClick={() => { setError(''); setConfirm({ kind: 'push', branch }); }}>{t('diffPush')}</button>
-            <button type="button" disabled={locked || !canPr} onClick={() => { setError(''); setConfirm({ kind: 'pr', branch }); }}>{t('diffPr')}</button>
+            <button type="button" class="danger" style={danger} disabled={locked} title={lockHint} onClick={() => { setError(''); setConfirm({ kind: 'push', branch }); }}>{t('diffPush')}</button>
+            <button type="button" disabled={locked || !canPr} title={lockHint || prHint} onClick={() => { setError(''); setConfirm({ kind: 'pr', branch }); }}>{t('diffPr')}</button>
           </div>
           {!loading && !targetBranch && <small>{t('diffNoPrimary')}</small>}
           {status && !canPr && <small>{t(status.available ? 'diffGhLogin' : 'diffGhInstall')}</small>}
@@ -419,6 +434,7 @@ export default function GitDiffModal({ target, workspaceId, workspaceName, prima
       </div>}
       {confirm && <Modal title={action} close={() => { setConfirm(undefined); setError(''); }} busy={busy}>
         <form class="stack" onSubmit={e => { e.preventDefault(); confirmWrite(e.currentTarget); }}>
+          {confirm.kind !== 'pr' && <strong role="alert" style={danger}>{t('cmdDiffReviewTarget')}</strong>}
           {confirm.kind === 'discard' ? <p>{t('diffDiscardConfirm', { path: confirm.path })}</p>
             : confirm.kind === 'merge' ? <p>{t('diffMergeConfirm', { branch: confirm.branch, target: confirm.target })}</p>
             : confirm.kind === 'push' ? <p>{t('diffPushConfirm', { branch: confirm.branch, remote: PUSH_REMOTE })}</p>
@@ -430,8 +446,11 @@ export default function GitDiffModal({ target, workspaceId, workspaceName, prima
             </>}
           {error && <Notice error>{error}</Notice>}
           <div class="row wrap">
-            <button type="button" disabled={busy} onClick={() => { setConfirm(undefined); setError(''); }}>{t('cancel')}</button>
-            <button type="submit" class="primary" disabled={locked || (confirm.kind === 'pr' && !canPr)}>{action}</button>
+            <button type="button" autoFocus={confirm.kind !== 'pr'} disabled={busy} title={busyHint} onClick={() => { setConfirm(undefined); setError(''); }}>{t('cancel')}</button>
+            <button type="submit" class={confirm.kind === 'pr' ? 'primary' : 'danger'} style={confirm.kind === 'pr' ? undefined : danger}
+              disabled={locked || (confirm.kind === 'pr' && !canPr)} title={lockHint || (confirm.kind === 'pr' ? prHint : undefined)}>
+              {t('cmdDiffConfirm', { action })}
+            </button>
           </div>
         </form>
       </Modal>}

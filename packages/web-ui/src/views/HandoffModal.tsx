@@ -281,6 +281,11 @@ export default function HandoffModal({ source, epoch, close, onComplete }: {
   const canPrepare = !demo && !busy && hosts.length > 0 && Boolean(nextStep.trim());
   const canConfirm = !demo && !busy && !wsLoading && Boolean(prepared) && !stale &&
     targetValid && hasValidWorkspace && (!mismatch || allowMismatch);
+  const busyHint = applying ? t('handoffApplying') : preparing ? t('handoffPreparing') : undefined;
+  const blockedHint = demo ? t('handoffErrForbidden') : busyHint || (!hosts.length ? t('handoffNoTargets') : undefined);
+  const confirmHint = blockedHint || (wsLoading ? t('handoffLoadingWorkspaces') : !prepared ? t('cmdHandoffPreviewFirst')
+    : stale ? t('handoffStaleHint') : !targetValid || !hasValidWorkspace ? t('cmdHandoffWorkspace')
+    : mismatch && !allowMismatch ? t('handoffErrRepoMismatch') : undefined);
   const remoteLabel = prepared?.handoff.repo_ref.remote
     ? prepared.handoff.repo_ref.remote.startsWith('redacted:')
       ? prepared.handoff.repo_ref.remote.slice(0, 21)
@@ -359,24 +364,24 @@ export default function HandoffModal({ source, epoch, close, onComplete }: {
         {!canReuseWorkspace && <small class="muted">{t('handoffWorktreeRequiredHint')}</small>}
         <label class="field">
           <span>{t('handoffDoneItems')}</span>
-          <textarea rows={3} value={doneText} disabled={busy} placeholder={t('handoffDonePlaceholder')}
+          <textarea rows={3} value={doneText} disabled={busy} style={{ overflowX: 'hidden', overflowWrap: 'anywhere' }} placeholder={t('handoffDonePlaceholder')}
             onInput={e => { setDoneText(e.currentTarget.value); markEdited(); }}/>
         </label>
         <label class="field">
           <span>{t('handoffNextStep')}</span>
-          <textarea rows={2} required value={nextStep} disabled={busy}
+          <textarea rows={2} required value={nextStep} disabled={busy} style={{ overflowX: 'hidden', overflowWrap: 'anywhere' }}
             placeholder={t('handoffNextPlaceholder')}
             onInput={e => { setNextStep(e.currentTarget.value); markEdited(); }}/>
         </label>
         <div class="cmd-handoff-grid">
           <label class="field">
             <span>{t('handoffOpenQuestions')}</span>
-            <textarea rows={2} value={questionsText} disabled={busy}
+            <textarea rows={2} value={questionsText} disabled={busy} style={{ overflowX: 'hidden', overflowWrap: 'anywhere' }}
               onInput={e => { setQuestionsText(e.currentTarget.value); markEdited(); }}/>
           </label>
           <label class="field">
             <span>{t('handoffConstraints')}</span>
-            <textarea rows={2} value={constraintsText} disabled={busy}
+            <textarea rows={2} value={constraintsText} disabled={busy} style={{ overflowX: 'hidden', overflowWrap: 'anywhere' }}
               onInput={e => { setConstraintsText(e.currentTarget.value); markEdited(); }}/>
           </label>
         </div>
@@ -408,13 +413,14 @@ export default function HandoffModal({ source, epoch, close, onComplete }: {
       </>}
       {error && <Notice error>{error}</Notice>}
       <div class="row wrap spread">
-        <button type="button" disabled={applying} onClick={close}>{t('cancel')}</button>
+        <button type="button" disabled={applying} title={applying ? busyHint : undefined} onClick={close}>{t('cancel')}</button>
         <div class="row wrap">
           <button type="button" class={!prepared || stale ? 'primary' : undefined} disabled={!canPrepare}
+            title={!canPrepare ? blockedHint || t('handoffNextRequired') : undefined}
             onClick={() => void runPrepare()}>
             {preparing ? t('handoffPreparing') : prepared ? t('handoffRePrepare') : t('handoffPrepare')}
           </button>
-          <button type="submit" class={prepared && !stale ? 'primary' : undefined} disabled={!canConfirm}>
+          <button type="submit" class={prepared && !stale ? 'primary' : undefined} disabled={!canConfirm} title={confirmHint}>
             {applying ? t('handoffApplying') : t('handoffConfirm')}
           </button>
         </div>

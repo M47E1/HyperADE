@@ -8,10 +8,10 @@ import { Square, X } from '../icons';
 import { ArrowLeftRight } from '../IconsExtra';
 import { ArrowUp, FolderKanban, RefreshCw } from '../openIcons';
 import { Artifacts, useArtifactPreview } from '../ReplyArtifacts';
-import { answerApproval, readAgent, readThreads, readWorkspaces, startTurn, turnConflict } from '../routeApi';
+import { readAgent, readThreads, readWorkspaces, startTurn, turnConflict } from '../routeApi';
 import { matchesPaneEvent, migrateDiffSessions, resolveRedirectThread, type PaneIdentity, type RaceMeta, type SplitPaneState } from '../splitHelpers';
 import {
-  beginWrite, controlSelectedTurn, dismissApproval, eventVersion, getCommanderBusy,
+  beginWrite, controlSelectedTurn, eventVersion, getCommanderBusy,
   getListRevision, getState, getThreadState, observeThreadList, observedRunning,
   refreshThread, saveReceipt, setCommanderBusy, threadKey, useStore, type KnownNode,
 } from '../state';
@@ -100,6 +100,7 @@ export function RaceBar({
   const raceKeyRef = useRef(raceKey);
   raceKeyRef.current = raceKey;
   const locked = disabled || Boolean(busy);
+  const lockHint = busy ? t('cmdBusy') : disabled ? t('cmdDiffLocked') : undefined;
 
   function closeMerge() {
     setMergeTargetBranch('');
@@ -259,9 +260,9 @@ export function RaceBar({
     <div class="cmd-race-bar">
       <code title={raceMeta.branch}>{raceMeta.branch}</code>
       <div class="row cmd-race-actions">
-        <button type="button" class="war-mini-btn" disabled={Boolean(busy)} onClick={onDiff}>{t('raceDiff')}</button>
-        <button type="button" class="war-mini-btn" disabled={locked} onClick={() => void requestMerge()}>{t('raceMerge')}</button>
-        <button type="button" class="war-mini-btn" disabled={locked} onClick={() => {
+        <button type="button" class="war-mini-btn" disabled={Boolean(busy)} title={busy ? lockHint : undefined} onClick={onDiff}>{t('raceDiff')}</button>
+        <button type="button" class="war-mini-btn" disabled={locked} title={lockHint} onClick={() => void requestMerge()}>{t('raceMerge')}</button>
+        <button type="button" class="war-mini-btn" disabled={locked} title={lockHint} onClick={() => {
           setModalError('');
           setDirtyPaths(undefined);
           setCleanOpen(true);
@@ -274,8 +275,8 @@ export function RaceBar({
         {modalError && <Notice error>{modalError}</Notice>}
         {mergeDirtyPaths && mergeDirtyPaths.length > 0 && <pre tabIndex={0}>{mergeDirtyPaths.join('\n')}</pre>}
         <div class="row wrap spread">
-          <button type="button" disabled={busy === 'merge'} onClick={closeMerge}>{t('cancel')}</button>
-          <button type="button" class="primary" disabled={locked} onClick={() => void confirmMerge()}>{t('raceMerge')}</button>
+          <button type="button" disabled={busy === 'merge'} title={busy ? lockHint : undefined} onClick={closeMerge}>{t('cancel')}</button>
+          <button type="button" class="danger" disabled={locked} title={lockHint} onClick={() => void confirmMerge()}>{t('raceMerge')}</button>
         </div>
       </div>
     </Modal>}
@@ -287,10 +288,10 @@ export function RaceBar({
         </> : <p>{t('raceCleanConfirm', { branch: raceMeta.branch })}</p>}
         {modalError && <Notice error>{modalError}</Notice>}
         <div class="row wrap spread">
-          <button type="button" disabled={busy === 'clean'} onClick={() => setCleanOpen(false)}>
+          <button type="button" disabled={busy === 'clean'} title={busy ? lockHint : undefined} onClick={() => setCleanOpen(false)}>
             {dirtyPaths ? t('close') : t('cancel')}
           </button>
-          {!dirtyPaths && <button type="button" class="primary" disabled={locked} onClick={() => void confirmClean()}>
+          {!dirtyPaths && <button type="button" class="danger" disabled={locked} title={lockHint} onClick={() => void confirmClean()}>
             {t('raceClean')}
           </button>}
         </div>
@@ -302,12 +303,13 @@ export function RaceBar({
 type ApprovalViewProps = {
   approval: Approval;
   busy: boolean;
+  busyHint?: string;
   confirm?: boolean;
   answer: (decision: ApprovalDecision) => void;
 };
 
 export default function SplitAgentPane({
-  pane, epoch, focused, canClose, nodes, demo, isolated, initialLocal, ApprovalView,
+  pane, epoch, focused, canClose, nodes, demo, isolated, initialLocal, ApprovalView, submitApproval,
   onFocus, onChange, onClose, onOpenDiff, onNotice, onOpenHandoff, onSetIsolated,
   onSendingChange, onLocalChange, onStatusChange, onClearRetry, diffActions, activeDiff, reviews,
 }: {
@@ -320,6 +322,7 @@ export default function SplitAgentPane({
   isolated: boolean;
   initialLocal?: PaneLocalState;
   ApprovalView: ComponentType<ApprovalViewProps>;
+  submitApproval: (target: AgentTarget, thread: string, epoch: number, approval: Approval, decision: ApprovalDecision) => Promise<void>;
   onFocus: () => void;
   onChange: (patch: Partial<SplitPaneState>, expected?: PaneIdentity) => void;
   onClose: () => void;
@@ -557,6 +560,9 @@ export default function SplitAgentPane({
   const restartHintId = `steer-restart-hint-${pane.paneId}`;
   const unavailable = targetMissing || node.online === false || (agent.online ?? health?.online) === false;
   const blocked = sending || Boolean(busy) || unavailable;
+  const offlineHint = targetMissing ? t('splitTargetUnavailable') : t('agentOffline', { node: node?.name ?? nodeId, label });
+  const blockHint = unavailable ? offlineHint : blocked ? t('cmdBusy') : undefined;
+  const inputHint = blockHint || (running && !steer ? t('noSteer') : undefined);
   const canControl = running && !blocked && Boolean(live.detail);
   const listedThread = threads.find(row => row.id === pane.threadId);
   const draftTree = !targetMissing && !pane.threadId && !created?.thread ? created : undefined;
@@ -588,6 +594,8 @@ export default function SplitAgentPane({
     ? steer && canControl
     : (pane.threadId ? Boolean(live.detail) : workspacesReady));
   const canSend = ready && !statusRef.current?.openingPrimary && Boolean(draft.trim());
+  const sendHint = inputHint || hint || (workspaceMissing ? t('splitWorkspaceUnavailable') : !ready ? t('readFirst')
+    : statusRef.current?.openingPrimary ? t('cmdBusy') : t('cmdPromptRequired'));
   const reviewReady = ready && !demo && !isolate && !restart && !live.redirect && !!activeWorkspaceId;
   const sendReady = reviewReady && Boolean(pane.threadId || !draft);
   const openReady = reviewReady && threadsReady && !draft;
@@ -913,7 +921,6 @@ export default function SplitAgentPane({
     const reqTarget: AgentTarget = { node: nodeId, adapter: adapterId };
     if (getCommanderBusy(getState(), reqTarget)) return;
     const reqThreadId = pane.threadId;
-    const reqKey = key;
     const reqEpoch = epoch;
     const reqVersion = versionRef.current;
     const samePane = () => mountedRef.current && versionRef.current === reqVersion
@@ -923,8 +930,7 @@ export default function SplitAgentPane({
     let end: (() => void) | undefined;
     try {
       end = beginWrite(reqEpoch);
-      await answerApproval(reqTarget, reqThreadId, approval.request_id, decision);
-      dismissApproval(reqKey, approval.request_id, reqEpoch);
+      await submitApproval(reqTarget, reqThreadId, reqEpoch, approval, decision);
     } catch (err) {
       if (samePane()) setActionError(errorText(err));
     } finally {
@@ -982,7 +988,7 @@ export default function SplitAgentPane({
       <div class="cmd-split-tools">
         {focused && <span class="badge">{t('splitFocused')}</span>}
         {!targetMissing && activeWorkspaceId && !pane.raceMeta && <button type="button" class="war-mini-btn" onClick={() => openDiff()}>{t('raceDiff')}</button>}
-        {!targetMissing && pane.threadId && !demo && <button type="button" class="cmd-icon-btn" title={t('handoffTitle')} aria-label={t('handoffTitle')}
+        {!targetMissing && pane.threadId && !demo && <button type="button" class="cmd-icon-btn" title={blockHint || t('handoffTitle')} aria-label={t('handoffTitle')}
           disabled={blocked} onClick={() => onOpenHandoff({
             paneId: pane.paneId,
             nodeId,
@@ -992,12 +998,12 @@ export default function SplitAgentPane({
             workspaceName: activeWorkspace?.name,
             title: live.detail?.title || listedThread?.title,
           })}><ArrowLeftRight size={14}/></button>}
-        <button type="button" class="cmd-icon-btn" title={t('refreshThreads')} aria-label={t('refreshThreads')}
+        <button type="button" class="cmd-icon-btn" title={targetMissing ? offlineHint : t('refreshThreads')} aria-label={t('refreshThreads')}
           disabled={targetMissing} onClick={() => setRefreshTick(n => n + 1)}><RefreshCw size={14}/></button>
         <span class="cmd-badge" data-online={!unavailable}>
-          {unavailable ? t('offline') : running ? t('running') : (health?.online ?? agent?.online) === true ? t('online') : t('unconfirmed')}
+          {unavailable ? t('cmdOffline') : running ? t('running') : (health?.online ?? agent?.online) === true ? t('cmdOnline') : t('unconfirmed')}
         </span>
-        {canClose && <button type="button" class="cmd-icon-btn" title={t('splitClosePane')} aria-label={t('splitClosePane')}
+        {canClose && <button type="button" class="cmd-icon-btn" title={sending ? t('splitPaneBusy') : t('splitClosePane')} aria-label={t('splitClosePane')}
           disabled={sending} onClick={onClose}><X size={15}/></button>}
       </div>
     </header>
@@ -1019,7 +1025,8 @@ export default function SplitAgentPane({
         <p>{t('splitTargetUnavailable')}</p>
       </div> : <>
         {(listError || detailError || workspaceError) && <div class="cmd-alert">
-          <span role="alert">{detailError || listError || workspaceError}</span>
+          <span role="alert">{/^(?:(?:agent|adapter|node|codex)[_ -])?offline$/i.test((detailError || listError || workspaceError).trim())
+            ? offlineHint : detailError || listError || workspaceError}</span>
           <button type="button" aria-label={t('retry')} onClick={() => setRefreshTick(n => n + 1)}><RefreshCw size={13}/></button>
         </div>}
         {loading && !live.detail && <p class="cmd-caption">{t('reading')}</p>}
@@ -1042,7 +1049,7 @@ export default function SplitAgentPane({
         {earlier.map((msg, i) => renderMessage(msg, i))}
         {rows.map((msg, i) => renderMessage(msg, earlier.length + i, running && i === rows.length - 1))}
         <Artifacts artifacts={artifacts} node={nodeId} preview={artifact.open}/>
-        {live.approvals.map(approval => <ApprovalView key={approval.request_id} approval={approval} busy={blocked}
+        {live.approvals.map(approval => <ApprovalView key={approval.request_id} approval={approval} busy={blocked} busyHint={blockHint}
           confirm={adapterId === 'pi-rpc'} answer={decision => void handleApproval(approval, decision)}/>)}
         {live.error && <div class="cmd-alert"><span role="alert">{live.error}</span></div>}
       </>}
@@ -1071,9 +1078,10 @@ export default function SplitAgentPane({
         {draftTree && <span class="badge" title={draftTree.branch}>{draftTree.branch}</span>}
       </div>}
       <form onSubmit={e => { e.preventDefault(); void send(); }}>
-        <div class="cmd-input-wrap">
+        <div class="cmd-input-wrap" style={{ minWidth: 0 }}>
           <div class="cmd-input-mirror" aria-hidden="true">{(draft || ' ') + (draft.endsWith('\n') ? ' ' : '')}</div>
-          <textarea ref={composer} rows={1} value={draft} aria-label={t('prompt')}
+          <textarea ref={composer} rows={1} wrap="soft" title={inputHint}
+            style={{ minWidth: 0, maxWidth: '100%', overflowX: 'hidden', overflowWrap: 'anywhere', whiteSpace: 'pre-wrap' }} value={draft} aria-label={t('prompt')}
             placeholder={targetMissing ? t('splitTargetUnavailable') : running ? (steer ? t('steerHint') : t('noSteer')) : t('sendHint', { node: node?.name ?? nodeId, label })}
             aria-describedby={restart ? restartHintId : undefined}
             disabled={blocked || (running && !steer)}
@@ -1083,9 +1091,9 @@ export default function SplitAgentPane({
             }}/>
         </div>
         <div class="compose-actions row">
-          {running && <button type="button" class="cmd-stop" aria-label={t('stopTurn')} title={t('stop')}
+          {running && <button type="button" class="cmd-stop" aria-label={t('stopTurn')} title={canControl ? t('stop') : blockHint || t('readFirst')}
             disabled={!canControl} onClick={() => void stop()}><Square size={15}/></button>}
-          <button type="submit" aria-label={running ? t('steer') : t('send')} title={running ? t('steer') : t('send')}
+          <button type="submit" aria-label={running ? t('steer') : t('send')} title={!canSend ? sendHint : running ? t('steer') : t('send')}
             disabled={!canSend}><ArrowUp size={18}/></button>
         </div>
       </form>

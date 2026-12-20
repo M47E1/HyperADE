@@ -1,5 +1,5 @@
 import type { RefObject } from 'preact';
-import { useEffect, useId, useRef, useState } from 'preact/hooks';
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { composerToken, deleteTemplate, filterTemplates, insertSuggestion, readFiles, readStt, readTemplates,
   saveStt, saveTemplate, type SttConfig, type Template, type Token } from '../composerApi';
 import { t, withScope } from '../i18n';
@@ -48,7 +48,7 @@ function Choices({ input, target, workspace, draft, token, choose, close, local 
   const current = Math.min(index, rows.length - 1);
   const pick = (item: Choice) => {
     const el = input.current;
-    if (!el || el.value !== draft || el.selectionStart !== token.end) return;
+    if (!el || el.disabled || el.value !== draft || el.selectionStart !== token.end || el.selectionEnd !== token.end) return;
     const result = insertSuggestion(draft, token, item.value);
     choose(result.text);
     requestAnimationFrame(() => {
@@ -61,11 +61,12 @@ function Choices({ input, target, workspace, draft, token, choose, close, local 
 
   useEffect(() => setIndex(0), [token.query]);
   useEffect(() => { selected.current?.scrollIntoView({ block: 'nearest' }); }, [current]);
-  useEffect(() => {
+  // Release the old key owner synchronously when a provider takes over this token.
+  useLayoutEffect(() => {
     const el = input.current;
     if (!el || editing) return;
     const keydown = (e: KeyboardEvent) => {
-      if (el.value !== draft || e.isComposing || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey || e.defaultPrevented) return;
+      if (el.disabled || el.value !== draft || e.isComposing || e.keyCode === 229 || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey || e.defaultPrevented) return;
       if (e.key === 'Escape') close();
       else if (!rows.length || el.selectionStart !== token.end || el.selectionEnd !== token.end) return;
       else if (e.key === 'Enter') pick(rows[current]);
@@ -162,8 +163,9 @@ function TemplateEditor() {
     <label class="field">{t('templateBody', { bytes })}<textarea value={item.body} rows={5} aria-invalid={bytes > 8192}
       onInput={e => setItem({ ...item, body: e.currentTarget.value })}/></label>
     <div class="row wrap">
-      <button type="button" class="primary" disabled={invalid} onClick={() => edit()}>{t('composerSave')}</button>
-      {item.id && <button type="button" onClick={() => edit(true)}>{t('remove')}</button>}
+      <button type="button" class="primary" disabled={invalid} title={busy || !rows ? t('cmdBusy') : invalid ? t('cmdTemplateInvalid') : undefined}
+        onClick={() => edit()}>{t('composerSave')}</button>
+      {item.id && <button type="button" title={busy ? t('cmdBusy') : undefined} onClick={() => edit(true)}>{t('remove')}</button>}
     </div>
     {failed ? <Notice error>{t('composerSaveFailed')}</Notice> : <small role="status">{message}</small>}
   </fieldset>;
@@ -197,7 +199,7 @@ function SpeechEditor() {
     </>}
     <label class="row"><input type="checkbox" checked={config.allow_loopback}
       onChange={e => setConfig({ ...config, allow_loopback: e.currentTarget.checked })}/>{t('sttLoopback')}</label>
-    <button class="primary" type="button" onClick={async () => {
+    <button class="primary" type="button" title={status === 'busy' ? t('cmdBusy') : undefined} onClick={async () => {
       setStatus('busy');
       try {
         setConfig(await saveStt(config, key));

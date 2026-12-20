@@ -19,6 +19,7 @@ function DiffPane({ file, split, comments, drafts, disabled, change }: Props) {
   const rows = useMemo<DiffRow[]>(() => split ? splitDiff(lines) : lines.map(full => ({ full })), [lines, split]);
   const notes = comments.filter(note => note.path === file.path);
   const remaining = rows.length - limit;
+  const busyHint = disabled ? t('cmdBusy') : undefined;
   const sideName = (side: Side) => t(side === 'old' ? 'diffOld' : 'diffNew');
 
   function edit(note?: DiffComment, text = note?.comment ?? '') {
@@ -31,10 +32,12 @@ function DiffPane({ file, split, comments, drafts, disabled, change }: Props) {
   function number(line: DiffLine, side: Side) {
     const n = line[side];
     if (n == null) return <span/>;
-    return <button type="button" class="diff-number" disabled={disabled}
-      aria-label={t('diffAnnotate', { side: sideName(side), line: n })}
-      onClick={() => edit(notes.find(note => note.side === side && note.line === n && note.snippet === line.text)
-        ?? { path: file.path, line: n, side, snippet: line.text, comment: '' })}>{n}</button>;
+    const label = t('diffAnnotate', { side: sideName(side), line: n });
+    return <button type="button" class="diff-number" disabled={disabled} title={busyHint ?? label} aria-label={label}
+      onClick={() => !disabled && edit(notes.find(note => note.side === side && note.line === n && note.snippet === line.text)
+        ?? { path: file.path, line: n, side, snippet: line.text, comment: '' })}>
+      <b aria-hidden="true" style={{ color: 'var(--accent)', marginInlineEnd: 3 }}>+</b>{n}
+    </button>;
   }
 
   function cell(line?: DiffLine, side?: Side) {
@@ -58,8 +61,8 @@ function DiffPane({ file, split, comments, drafts, disabled, change }: Props) {
       {full ? cell(full) : <div class="diff-split">{cell(left, 'old')}{cell(right, 'new')}</div>}
       {notes.filter(matches).map(note => note !== editing && <div class="diff-note row wrap" key={note.side}>
         <small>{sideName(note.side)} {note.line}</small><p>{note.comment}</p>
-        <button type="button" disabled={disabled} onClick={() => edit(note)}>{t('diffEdit')}</button>
-        <button type="button" disabled={disabled} onClick={() => change(comments.filter(item => item !== note))}>{t('diffDelete')}</button>
+        <button type="button" disabled={disabled} title={busyHint} onClick={() => edit(note)}>{t('diffEdit')}</button>
+        <button type="button" disabled={disabled} title={busyHint} onClick={() => change(comments.filter(item => item !== note))}>{t('diffDelete')}</button>
       </div>)}
       {editing && matches(editing) && <form class="diff-note row wrap" key={editing.side} onSubmit={event => {
         event.preventDefault();
@@ -73,7 +76,7 @@ function DiffPane({ file, split, comments, drafts, disabled, change }: Props) {
           onInput={e => edit(editing, e.currentTarget.value)}
           aria-label={t('diffAnnotate', { side: sideName(editing.side), line: editing.line })} placeholder={t('diffComment')}/>
         <small>{sideName(editing.side)} {editing.line}</small>
-        <button type="submit" class="primary" disabled={disabled}>{t('diffSave')}</button>
+        <button type="submit" class="primary" disabled={disabled} title={busyHint}>{t('diffSave')}</button>
         <button type="button" onClick={() => edit()}>{t('cancel')}</button>
       </form>}
     </div>;

@@ -18,6 +18,8 @@ export interface DecisionQuestionOption extends AnswerField {
   id: string;
   question?: string;
   header?: string;
+  isOther?: boolean;
+  options?: { label: string; description?: string }[];
 }
 
 export interface DecisionChoiceOption {
@@ -92,10 +94,24 @@ export function questionPrompts(item: DecisionItem): DecisionQuestionOption[] {
 
 export function safeChoiceOptions(item: DecisionItem): DecisionChoiceOption[] {
   const list = Array.isArray(item.options) ? item.options : [];
-  return list.filter((entry): entry is DecisionChoiceOption =>
-    Boolean(entry && typeof entry === 'object' && typeof (entry as DecisionChoiceOption).optionId === 'string' &&
-      (entry as DecisionChoiceOption).optionId &&
-      !['allow_always', 'allow_forever', 'always'].includes((entry as DecisionChoiceOption).kind ?? '')));
+  const ids = new Set<string>();
+  const choices: DecisionChoiceOption[] = [];
+  for (const entry of list) {
+    if (!entry || typeof entry !== 'object') continue;
+    const option = entry as DecisionChoiceOption;
+    if (typeof option.optionId !== 'string' || !option.optionId.trim()) continue;
+    if (ids.has(option.optionId)) return []; // An ambiguous ID must never grant permission.
+    ids.add(option.optionId);
+    if (option.kind != null && (typeof option.kind !== 'string'
+      || ['allow_always', 'allow_forever', 'always'].includes(option.kind.trim().toLowerCase()))) continue;
+    choices.push(option);
+  }
+  return choices;
+}
+
+function questionOptions(q: DecisionQuestionOption) {
+  return !q.isOther && answerType(q) !== 'password' && Array.isArray(q.options)
+    ? q.options.filter(option => typeof option?.label === 'string' && option.label.trim()) : [];
 }
 
 const emptyAnswers: Record<string, string> = Object.create(null);
@@ -113,8 +129,11 @@ export function buildAnswerPayload(
   const questions = questionPrompts(item);
   if (questions.length > 0) {
     const entries: [string, { answers: string[] }][] = [];
-    for (const { id } of questions) {
-      const value = answerFor(answersById, id).trim();
+    for (const question of questions) {
+      const { id } = question;
+      const raw = answerFor(answersById, id);
+      const options = questionOptions(question);
+      const value = options.length ? options.find(option => option.label === raw)?.label : raw.trim();
       if (!value) return undefined;
       entries.push([id, { answers: [value] }]);
     }
@@ -125,7 +144,7 @@ export function buildAnswerPayload(
 }
 
 export function DecisionItemCard({
-  item, busy, reason, freeAnswer, answersById, note, canCancel = true,
+  item, busy, reason, freeAnswer, answersById, note, canCancel = item.source !== 'mcp', choice = '', onChoice,
   onReason, onFreeAnswer, onQuestionAnswer, onSubmit,
 }: {
   item: DecisionItem;
@@ -135,6 +154,8 @@ export function DecisionItemCard({
   answersById: Record<string, string>;
   note?: string;
   canCancel?: boolean;
+  choice?: string;
+  onChoice?: (value: string) => void;
   onReason: (value: string) => void;
   onFreeAnswer: (value: string) => void;
   onQuestionAnswer: (id: string, value: string) => void;
@@ -147,8 +168,13 @@ export function DecisionItemCard({
     ? buildAnswerPayload(item, freeAnswer, answersById)
     : undefined;
   const riskKey = RISK_KEYS[item.risk_level] ?? 'inboxRiskNormal';
+  const selected = choices.find(option => option.optionId === choice);
+  const danger = filtered || item.risk_level === 'high' || item.risk_level === 'critical';
+  const busyHint = busy ? t('readingData') : undefined;
+  const blocked = filtered ? t('inboxFilteredWarning') : busyHint;
 
-  return <article class={filtered ? 'inbox-card inbox-card-filtered stack' : 'inbox-card stack'}>
+  return <article class={filtered ? 'inbox-card inbox-card-filtered stack' : 'inbox-card stack'}
+    style={danger ? { background: 'color-mix(in srgb, var(--danger, #dc2626) 12%, var(--card))' } : undefined}>
     <div class="row wrap">
       <span class="badge">{t(SOURCE_KEYS[item.source] ?? 'inboxSourceAdapter')}</span>
       <span class="badge">{t(item.kind === 'question' ? 'inboxKindQuestion' : 'inboxKindApproval')}</span>
@@ -160,15 +186,19 @@ export function DecisionItemCard({
     <p class="inbox-summary">{item.summary || 'N/A'}</p>
     {filtered && <Notice error>{t('inboxFilteredWarning')}</Notice>}
     <div class="stack inbox-inputs">
-      {item.kind === 'question' && !filtered && (questions.length > 0 ? questions.map(q =>
-        <label class="field" key={q.id}>
+      {item.kind === 'question' && !filtered && (questions.length > 0 ? questions.map(q => {
+        const options = questionOptions(q);
+        const value = answerFor(answersById, q.id);
+        return <label class="field" key={q.id}>
           <span>{q.question || q.header || q.id}</span>
-          <input type={answerType(q)} autoComplete="off" disabled={busy}
-            value={answerFor(answersById, q.id)}
+          {options.length ? <select disabled={busy} value={value} onChange={e => onQuestionAnswer(q.id, e.currentTarget.value)}>
+            <option value="" disabled>{t('select')}</option>
+            {options.map(o => <option key={o.label} value={o.label}>{o.label}{typeof o.description === 'string' && o.description ? ' — ' + o.description : ''}</option>)}
+          </select> : <input type={answerType(q)} autoComplete="off" disabled={busy} value={value}
             placeholder={t('inboxAnswerPlaceholder')}
-            onInput={event => onQuestionAnswer(q.id, event.currentTarget.value)}/>
-        </label>
-      ) : <input type={answerType(item)} autoComplete="off" disabled={busy}
+            onInput={event => onQuestionAnswer(q.id, event.currentTarget.value)}/>}
+        </label>;
+      }) : <input type={answerType(item)} autoComplete="off" disabled={busy}
         value={freeAnswer}
         placeholder={t('inboxAnswerPlaceholder')}
         onInput={event => onFreeAnswer(event.currentTarget.value)}/>)}
@@ -181,21 +211,91 @@ export function DecisionItemCard({
     <div class="row wrap inbox-actions">
       {item.kind === 'question' ?
         <button type="button" class="primary" disabled={busy || filtered || !answerPayload}
-          onClick={() => { if (!filtered && answerPayload) onSubmit('answer', answerPayload); }}>
+          title={blocked || (!answerPayload ? t('inboxAnswerPlaceholder') : undefined)}
+          onClick={() => { if (!busy && !filtered && answerPayload) onSubmit('answer', answerPayload); }}>
           {t('inboxAnswer')}
         </button>
-        : !filtered && item.options?.length ? choices.map(opt => <button type="button" key={opt.optionId}
-          class={opt.kind === 'allow_once' ? 'primary' : undefined} disabled={busy}
-          onClick={() => onSubmit('answer', { optionId: opt.optionId })}>
-          {opt.name && opt.name.trim() ? opt.name : opt.optionId}
-        </button>) : <button type="button" class="primary" disabled={busy || filtered}
-          onClick={() => { if (!filtered) onSubmit('accept'); }}>
+        : !filtered && item.options?.length ? choices.length > 0 && <>
+          <select aria-label={t('inboxKindApproval')} disabled={busy} value={selected?.optionId ?? ''} style={{ maxWidth: '100%' }}
+            onChange={e => onChoice?.(e.currentTarget.value)}>
+            <option disabled value="">{t('select')}</option>
+            {choices.map(opt => <option key={opt.optionId} value={opt.optionId}>
+              {typeof opt.name === 'string' && opt.name.trim() ? opt.name : opt.optionId}
+            </option>)}
+          </select>
+          <button type="button" class="primary" disabled={busy || !selected} title={busyHint || (!selected ? t('select') : undefined)}
+            onClick={() => { if (!busy && selected) onSubmit('answer', { optionId: selected.optionId }); }}>{t('inboxAnswer')}</button>
+        </> : <button type="button" class="primary" disabled={busy || filtered} title={blocked}
+          onClick={() => { if (!busy && !filtered) onSubmit('accept'); }}>
           {t('inboxAccept')}
         </button>}
-      <button type="button" disabled={busy} onClick={() => onSubmit('decline')}>{t('inboxDecline')}</button>
-      {canCancel && <button type="button" disabled={busy} onClick={() => onSubmit('cancel')}>{t('inboxCancel')}</button>}
+      <button type="button" disabled={busy} title={busyHint} onClick={() => !busy && onSubmit('decline')}>{t('inboxDecline')}</button>
+      {canCancel && <button type="button" disabled={busy} title={busyHint} onClick={() => !busy && onSubmit('cancel')}>{t('inboxCancel')}</button>}
     </div>
   </article>;
+}
+
+// Both launchers share the Hub snapshot and write lock, never their answer drafts.
+type Snapshot = { items: DecisionItem[]; count?: number; loading: boolean; error: string; busyId: string | null };
+const emptyInbox: Snapshot = { items: [], loading: true, error: '', busyId: null };
+const subscribers = new Set<(value: Snapshot) => void>();
+let inbox = emptyInbox;
+let reading: AbortController | undefined;
+let resolving: DecisionItem | undefined;
+
+function publish(patch: Partial<Snapshot>) {
+  inbox = { ...inbox, ...patch };
+  subscribers.forEach(notify => notify(inbox));
+}
+
+function validCount(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+function inboxUpdated(event: Event) {
+  const count = (event as CustomEvent<{ pending_count?: unknown }>).detail?.pending_count;
+  if (validCount(count) && count !== inbox.count) publish({ count });
+  // A replacement decision can leave the count unchanged.
+  reloadInbox();
+}
+
+function reloadInbox() {
+  if (!subscribers.size) return;
+  reading?.abort();
+  const { signal } = reading = new AbortController();
+  publish({ loading: true, error: '' });
+  // One read for all invalidations in this turn. Never apply a superseded count.
+  queueMicrotask(async () => {
+    if (signal.aborted) return;
+    try {
+      const res = await apiFetch<InboxResponse>('/api/inbox?status=pending&limit=50', { signal });
+      if (signal.aborted) return;
+      const items = new Map<string, DecisionItem>();
+      if (Array.isArray(res.items)) for (const row of res.items) {
+        if (row?.id && (!row.status || row.status === 'pending')) items.set(row.id, row);
+      }
+      const count = validCount(res.pending_count) ? res.pending_count : items.size;
+      publish({ items: [...items.values()], count, loading: false });
+    } catch (err) {
+      if (!signal.aborted) publish({ error: errorText(err), loading: false });
+    }
+  });
+}
+
+function subscribeInbox(notify: (value: Snapshot) => void) {
+  subscribers.add(notify);
+  if (subscribers.size === 1) {
+    window.addEventListener('inbox.updated', inboxUpdated);
+    reloadInbox();
+  } else notify(inbox);
+  return () => {
+    subscribers.delete(notify);
+    if (subscribers.size) return;
+    window.removeEventListener('inbox.updated', inboxUpdated);
+    reading?.abort();
+    resolving = undefined;
+    inbox = emptyInbox;
+  };
 }
 
 export default function DecisionInbox({ revision, onCount, close, localSetup = false }: {
@@ -206,82 +306,84 @@ export default function DecisionInbox({ revision, onCount, close, localSetup = f
 }) {
   const localSetupRef = useRef(localSetup);
   localSetupRef.current = localSetup;
-  const [items, setItems] = useState<DecisionItem[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState('');
-  const [busyId, setBusyId] = useState<string | null>(null);
+  const [{ items, count, loading, error, busyId }, setInbox] = useState(emptyInbox);
+  const [choices, setChoices] = useState(() => new Map<string, string>());
   const [reasons, setReasons] = useState<Record<string, string>>({});
   const [freeAnswers, setFreeAnswers] = useState<Record<string, string>>({});
   const [questionAnswers, setQuestionAnswers] = useState(() => new Map<string, Record<string, string>>());
   const [notes, setNotes] = useState<Record<string, string>>({});
-  const [localRev, setLocalRev] = useState(0);
-
+  const lastRevision = useRef(revision);
+  const lastCount = useRef<number>();
+  useEffect(() => subscribeInbox(setInbox), []);
   useEffect(() => {
-    const abort = new AbortController();
-    setLoading(true);
-    setError('');
-    void (async () => {
-      try {
-        const res = await apiFetch<InboxResponse>('/api/inbox?status=pending&limit=50', { signal: abort.signal });
-        if (!abort.signal.aborted) {
-          setItems(Array.isArray(res.items) ? res.items : []);
-          onCount(typeof res.pending_count === 'number' ? res.pending_count : 0);
-        }
-      } catch (err) {
-        if (!abort.signal.aborted) setError(errorText(err));
-      } finally {
-        if (!abort.signal.aborted) setLoading(false);
-      }
-    })();
-    return () => abort.abort();
-  }, [revision, localRev, onCount]);
+    if (lastRevision.current !== revision && !inbox.loading) reloadInbox();
+    lastRevision.current = revision;
+  }, [revision]);
+  useEffect(() => {
+    if (count == null || count !== inbox.count || lastCount.current === count) return;
+    lastCount.current = count;
+    onCount(count);
+  }, [count, onCount]);
 
   async function submit(item: DecisionItem, decision: DecisionAction, explicitAnswer?: string | Record<string, unknown>) {
-    if (busyId !== null || (item.source === 'mcp' && decision === 'cancel' && !localSetupRef.current)) return;
+    if (resolving || inbox.loading || !subscribers.has(setInbox) || !inbox.items.includes(item)) return;
+    if (item.source === 'mcp' && decision === 'cancel' && !localSetupRef.current) return;
     if (item.filtered && (decision === 'accept' || decision === 'answer')) return;
-    const trimmedReason = (reasons[item.id] ?? '').trim();
+    if (item.kind === 'approval' && item.options?.length) {
+      if (decision === 'accept') return;
+      if (decision === 'answer' && (!explicitAnswer || typeof explicitAnswer !== 'object'
+          || !safeChoiceOptions(item).some(option => option.optionId === explicitAnswer.optionId))) return;
+    }
+    const trimmedReason = answerFor(reasons, item.id).trim();
     const payload: Record<string, unknown> = { decision };
     if (trimmedReason) payload.reason = trimmedReason;
     if (explicitAnswer !== undefined) payload.answer = explicitAnswer;
-    setBusyId(item.id);
-    setError('');
+    resolving = item;
+    publish({ busyId: item.id, error: '' });
     try {
       const res = await post<ResolveDecisionResponse>(`/api/inbox/${segment(item.id)}/resolve`, payload);
+      if (resolving !== item) return;
+      if (res.ok === false && !res.already_settled) throw new Error(res.error || t('inboxNeedsReconcile'));
       if (res.already_settled) {
         setNotes(prev => ({ ...prev, [item.id]: t('inboxAlreadySettled', { status: res.status }) }));
       } else if (trimmedReason && res.reason_forwarded === false) {
         setNotes(prev => ({ ...prev, [item.id]: t('inboxReasonSavedLocally') }));
       }
-      setLocalRev(rev => rev + 1);
+      reloadInbox();
     } catch (err) {
+      if (resolving !== item) return;
       if (err instanceof ApiError && err.code === 'needs_reconcile') {
         setNotes(prev => ({ ...prev, [item.id]: t('inboxNeedsReconcile') }));
-        setLocalRev(rev => rev + 1);
+        reloadInbox();
       } else {
-        setError(errorText(err));
+        publish({ error: errorText(err) });
       }
     } finally {
-      setBusyId(null);
+      if (resolving === item) {
+        resolving = undefined;
+        publish({ busyId: null });
+      }
     }
   }
 
   return <Modal title={t('inboxTitle')} close={close} busy={busyId !== null}>
     <div class="stack">
       <div class="row spread wrap">
-        <span class="muted">{items.length > 0 ? t('inboxPending', { count: items.length }) : ''}</span>
+        <span class="muted">{count ? t('inboxPending', { count }) : ''}</span>
         <button type="button" disabled={loading || busyId !== null}
-          onClick={() => setLocalRev(rev => rev + 1)}>{t('refresh')}</button>
+          title={loading || busyId !== null ? t('readingData') : undefined} onClick={reloadInbox}>{t('refresh')}</button>
       </div>
       {error && <Notice error>{error}</Notice>}
       {loading && items.length === 0 && <Notice>{t('readingData')}</Notice>}
       {!loading && items.length === 0 && !error && <Notice>{t('inboxEmpty')}</Notice>}
       {items.length > 0 && <div class="stack inbox-list">
-        {items.map(item => <DecisionItemCard key={item.id} item={item} busy={busyId === item.id}
+        {items.map(item => <DecisionItemCard key={item.id} item={item} busy={loading || busyId !== null}
           canCancel={item.source !== 'mcp' || localSetup}
-          reason={reasons[item.id] ?? ''}
-          freeAnswer={freeAnswers[item.id] ?? ''}
+          choice={choices.get(item.id)} onChoice={value => setChoices(prev => new Map(prev).set(item.id, value))}
+          reason={answerFor(reasons, item.id)}
+          freeAnswer={answerFor(freeAnswers, item.id)}
           answersById={questionAnswers.get(item.id) ?? emptyAnswers}
-          note={notes[item.id]}
+          note={answerFor(notes, item.id)}
           onReason={value => setReasons(prev => ({ ...prev, [item.id]: value }))}
           onFreeAnswer={value => setFreeAnswers(prev => ({ ...prev, [item.id]: value }))}
           onQuestionAnswer={(qid, value) => setQuestionAnswers(prev => {

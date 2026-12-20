@@ -68,7 +68,7 @@ export default function GlobalSearchModal({ close }: { close: () => void }) {
         aria-expanded="true" aria-controls="search-results" aria-activedescendant={active < 0 ? undefined : 'hit-' + active}
         value={query} onInput={e => setQuery(e.currentTarget.value)}
         onKeyDown={e => {
-          if (e.isComposing) return;
+          if (e.isComposing || e.keyCode === 229 || e.defaultPrevented) return;
           if (e.key === 'Escape') close();
           else if (e.key === 'Enter' && results[active]) jump(results[active]);
           else if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && results.length) {
@@ -88,7 +88,7 @@ export default function GlobalSearchModal({ close }: { close: () => void }) {
       </div>
       <div id="search-results" role="listbox" aria-label={t('globalSearch')}>
         {results.map((hit, i) => <button type="button" role="option" tabIndex={-1} id={'hit-' + i}
-          disabled={busy} aria-selected={i === active} ref={i === active ? selected : undefined} onClick={() => jump(hit)}>
+          disabled={busy} title={busy ? t('cmdBusy') : undefined} aria-selected={i === active} ref={i === active ? selected : undefined} onClick={() => jump(hit)}>
           <strong>{hit.title || t('untitled')}</strong>
           <small>{[nodes.find(n => n.id === hit.node_id)?.name || hit.node_id, adapters.get(hit.adapter_id) || hit.adapter_id,
             hit.workspace_name].filter(Boolean).join(' · ')}</small>
@@ -96,6 +96,7 @@ export default function GlobalSearchModal({ close }: { close: () => void }) {
         </button>)}
       </div>
       {path && !results.length && <small role="status">{current ? current.error || t('noMatch') : t('loadingMore')}</small>}
+      {!q && <small class="muted">{t('cmdSearchShortcut')}</small>}
     </div>
   </Modal>;
 }

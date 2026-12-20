@@ -1,8 +1,8 @@
 import { t, language, translationFailed, withScope } from '../i18n';
 import { lazy, memo, Suspense } from 'preact/compat';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
-import { ApiError, errorText, post } from '../api';
-import { createWorktree, downloadThread, readCheckpointDiff, type CreatedTree, type GitAction, type SecondLookResponse } from '../commanderOpsApi';
+import { ApiError, errorText, post, segment } from '../api';
+import { createWorktree, readCheckpointDiff, type CreatedTree, type GitAction, type SecondLookResponse } from '../commanderOpsApi';
 import { answerApproval, createWorkspace, MAX_MEDIA_COUNT, MAX_MEDIA_SIZE, readAgent, readGitDiff, readModels, readThreads, readWorkspaces, startTurn, turnConflict, uploadMedia } from '../routeApi';
 import { subscribeHandoffs, takeHandoffs } from '../handoff';
 import type * as ExtensionsApi from '../extensionsApi';
@@ -10,8 +10,8 @@ import type { ActiveContextProvider, AttachedContext, TriggerMatch } from '../ex
 let extApiPromise: Promise<typeof ExtensionsApi> | undefined;
 const loadExtApi = () => (extApiPromise ??= import('../extensionsApi').catch(err => { extApiPromise = undefined; throw err; }));
 import { Sparkles, Square, X } from '../icons';
-import { ArrowLeftRight, ChevronDown, Network, Plus, Route } from '../IconsExtra';
-import { ArrowLeft, ArrowUp, ChevronRight, Clock, FolderKanban, Paperclip, RefreshCw, Save, Search } from '../openIcons';
+import { ArrowLeftRight, ChevronDown, Plus, Route } from '../IconsExtra';
+import { ArrowLeft, ArrowUp, ChevronRight, Clock, FolderKanban, Paperclip, RefreshCw, Search } from '../openIcons';
 import { Art } from '../Art';
 import { ExtensionHost } from '../extensions';
 import { formatTtl, isEphemeralNode, transportBadge } from '../fleetSeats';
@@ -80,6 +80,48 @@ const shortAdapter = (id: string, displayName?: string) =>
 const attachmentSize = (bytes: number) => bytes >= 2 ** 20 ? `${(bytes / 2 ** 20).toFixed(1)} MiB`
   : bytes >= 1024 ? `${(bytes / 1024).toFixed(1)} KiB` : `${bytes} B`;
 
+function isOfflineError(message: string) {
+  return /^(?:(?:agent|adapter|node|codex)[_ -])?offline$/i.test(message.trim());
+}
+
+function threadListStatus(search: string, size: number | undefined, offline: boolean, error: string) {
+  if (size) return;
+  if (size == null && !offline) return error ? undefined : 'loadingThreads';
+  if (search.trim()) return 'noMatch';
+  return offline ? 'agentOffline' : 'emptyThreads';
+}
+
+function searchShortcut(event: KeyboardEvent) {
+  return !event.defaultPrevented && !event.repeat && !event.isComposing && event.keyCode !== 229
+    && !event.altKey && event.shiftKey && (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'f';
+}
+
+async function exportThread(target: AgentTarget, thread: string, format: 'markdown' | 'html', redact: boolean) {
+  const path = `/api/nodes/${segment(target.node)}/agents/${segment(target.adapter)}/threads/${segment(thread)}/export`;
+  const response = await fetch(path, {
+    method: 'POST', mode: 'same-origin', credentials: 'same-origin', redirect: 'error',
+    headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ format, redact }),
+  });
+  if (!response.ok || response.headers.get('Content-Type')?.includes('application/json')) throw new Error(t('cmdExportFailed'));
+  const blob = await response.blob();
+  if (!blob.size) throw new Error(t('cmdExportFailed'));
+  const id = Array.from(thread.replace(/[^\p{L}\p{N}._-]/gu, '_')).slice(-56).join('');
+  const link = document.createElement('a');
+  link.download = `thread-${id}.${format === 'markdown' ? 'md' : 'html'}`;
+  const url = URL.createObjectURL(blob);
+  try {
+    link.href = url;
+    link.click();
+    return link.download;
+  } finally { setTimeout(() => URL.revokeObjectURL(url), 1000); }
+}
+
+function contextChoice(draft: string, caret: number, match?: TriggerMatch | null) {
+  if (!match || caret !== draft.length || /(?:^|\s)@/.test(match.query)) return;
+  const token = draft.slice(match.start).split(/\s/, 1)[0].toLowerCase();
+  return match.providers.find(p => p.context_provider.trigger.toLowerCase() === token);
+}
+
 type RowProps = {
   target: AgentTarget; label: string; locale: string; preview: (url: string, label: string) => void;
   openDiff?: (request: DiffRequest) => void; onSecondLook?: () => void;
@@ -92,7 +134,7 @@ const MessageRow = memo(({ message, target, label, preview, streaming = false, o
     {message.role === 'assistant' || message.blocks?.length
       ? <MessageBlocks message={message} node={target.node} preview={preview} streaming={streaming} openDiff={openDiff}/>
       : <div class="prose-line">{message.text}</div>}
-    {onSecondLook && message.role === 'assistant' && !streaming && <div class="row wrap" style={{ marginTop: 6 }}><button type="button" class="war-mini-btn" onClick={onSecondLook}><Search size={12}/>{t('secondLookOpen')}</button></div>}</div>
+    {onSecondLook && message.role === 'assistant' && !streaming && <div class="row wrap" style={{ marginTop: 6 }}><button type="button" class="war-mini-btn" title={t('secondLookSubtitle')} onClick={onSecondLook}><Search size={12}/>{t('secondLookOpen')}</button></div>}</div>
 </article>);
 
 const EarlierMessages = memo(({ rows, lastReply, onSecondLook, ...props }: RowProps & { rows: Message[]; lastReply: number }) =>
@@ -165,19 +207,26 @@ export function ModelPicker({ catalog, model, effort, disabled, change }: ModelC
   </>;
 }
 
-export function ApprovalCard({ approval, busy, answer, confirm }: { approval: Approval; busy: boolean; confirm?: boolean; answer: (decision: ApprovalDecision) => void }) {
+export function ApprovalCard({ approval, busy, answer, confirm, busyHint }: { approval: Approval; busyHint?: string; busy: boolean; confirm?: boolean; answer: (decision: ApprovalDecision) => void }) {
   const input = approval.method === 'item/tool/requestUserInput' || Boolean(approval.questions?.length);
   const filtered = Boolean(approval.filtered);
+  const risk = 'risk_level' in approval ? approval.risk_level : 'riskLevel' in approval ? approval.riskLevel : undefined;
+  const highRisk = risk === 'high' || risk === 'critical' || !!approval.grantRoot;
+  const wait = busy ? busyHint || t('cmdBusy') : undefined;
+  const blockedHint = filtered ? t('filteredApprovalWarning') : wait;
   const command = Array.isArray(approval.command) ? approval.command.join(' ') : approval.command;
   const title = input ? t('agentAsks') : approval.method === 'item/commandExecution/requestApproval' ? t('runCommand')
     : approval.method === 'item/fileChange/requestApproval' ? t('editFiles') : t('requestApproval');
-  return <form class="approval stack" onSubmit={event => {
-    event.preventDefault();
-    if (busy || filtered || !input || !approval.questions?.length) return;
-    const values = new FormData(event.currentTarget);
-    answer(Object.fromEntries(approval.questions.map(q => [q.id, { answers: [String(values.get(q.id) ?? '')] }])));
-  }}>
+  return <form class="approval stack"
+    style={highRisk || filtered ? { background: 'color-mix(in srgb, var(--danger, #dc2626) 12%, var(--card))' } : undefined}
+    onSubmit={event => {
+      event.preventDefault();
+      if (busy || filtered || !input || !approval.questions?.length) return;
+      const values = new FormData(event.currentTarget);
+      answer(Object.fromEntries(approval.questions.map(q => [q.id, { answers: [String(values.get(q.id) ?? '')] }])));
+    }}>
     <div class="row wrap"><span class="badge warning">{t('decide')}</span><strong>{title}</strong>
+      {highRisk && <span class="badge danger">{t('cmdHighRisk')}</span>}
       {filtered && <span class="badge danger">{t('filteredApproval')}</span>}
     </div>
     {filtered && <p role="alert">{t('filteredApprovalWarning')}</p>}
@@ -191,25 +240,58 @@ export function ApprovalCard({ approval, busy, answer, confirm }: { approval: Ap
     {input ? <>
       {approval.questions?.map(question => <label class="field" key={question.id}>
         <span>{question.question || question.header || question.id}</span>
-        {question.options?.length && !question.isOther ? <select name={question.id} required defaultValue="" disabled={busy || filtered}>
+        {question.options?.length && !question.isOther && !question.isSecret ? <select name={question.id} required defaultValue="" disabled={busy || filtered}>
           <option value="" disabled>{t('select')}</option>
           {question.options.map(option => <option key={option.label} value={option.label}>{option.label}{option.description ? ` — ${option.description}` : ''}</option>)}
         </select> : <input required name={question.id} type={question.isSecret ? 'password' : 'text'} disabled={busy || filtered}
-          autoComplete="off" placeholder={question.options?.map(option => option.label).join(' / ')}/>}
+          autoComplete="off" placeholder={question.isSecret ? undefined : question.options?.map(option => option.label).join(' / ')}/>}
       </label>)}
-      <button type="submit" class="primary" disabled={busy || filtered || !approval.questions?.length}>{t('submitAnswer')}</button>
-      {filtered && <button type="button" disabled={busy} onClick={() => answer('decline')}>{t('decline')}</button>}
+      <button type="submit" class="primary" title={blockedHint || (!approval.questions?.length ? t('cmdNoQuestions') : undefined)} disabled={busy || filtered || !approval.questions?.length}>{t('submitAnswer')}</button>
+      {filtered && <button type="button" disabled={busy} title={wait} onClick={() => !busy && answer('decline')}>{t('decline')}</button>}
     </> : <div class="row wrap">
       {!filtered && Array.isArray(approval.options) && approval.options.length ? approval.options.map(option =>
         typeof option?.optionId === 'string' && option.optionId &&
-        !['allow_always', 'allow_forever', 'always'].includes(option.kind ?? '') && <button type="button" key={option.optionId}
-          class={option.kind === 'allow_once' ? 'primary' : undefined} disabled={busy}
-          onClick={() => answer({ optionId: option.optionId })}>{typeof option.name === 'string' && option.name ? option.name : option.optionId}</button>) : <>
-        <button type="button" class="primary" disabled={busy || filtered} onClick={() => { if (!busy && !filtered) answer('accept'); }}>{confirm ? t('yes') : t('once')}</button>
-        <button type="button" disabled={busy} onClick={() => answer('decline')}>{confirm ? t('no') : t('decline')}</button>
+        (option.kind == null || (typeof option.kind === 'string' && !['allow_always', 'allow_forever', 'always'].includes(option.kind.trim().toLowerCase()))) && <button type="button" key={option.optionId}
+          class={option.kind === 'allow_once' ? 'primary' : undefined} disabled={busy} title={wait}
+          onClick={() => !busy && answer({ optionId: option.optionId })}>{typeof option.name === 'string' && option.name ? option.name : option.optionId}</button>) : <>
+        <button type="button" class="primary" disabled={busy || filtered} title={blockedHint} onClick={() => { if (!busy && !filtered) answer('accept'); }}>{confirm ? t('yes') : t('once')}</button>
+        <button type="button" disabled={busy} title={wait} onClick={() => !busy && answer('decline')}>{confirm ? t('no') : t('decline')}</button>
       </>}
     </div>}
   </form>;
+}
+
+async function submitApproval(target: AgentTarget, thread: string, epoch: number, approval: Approval, decision: ApprovalDecision) {
+  const state = getState();
+  const key = threadKey(target, thread);
+  const before = getThreadState(state, key);
+  const id = approval.request_id;
+  if (state.epoch !== epoch || before.redirect || !before.approvals.includes(approval)) return;
+  try {
+    const receipt: unknown = await answerApproval(target, thread, id, decision);
+    if (receipt && typeof receipt === 'object' && 'ok' in receipt && receipt.ok === false) throw new Error(t('cmdApprovalFailed'));
+  } catch (error) {
+    // The other launcher may have hidden this ID while our request was in flight.
+    // A failed write alone is not proof that it is still pending.
+    const failed = getState();
+    const pending = getThreadState(failed, key);
+    if (failed.epoch === epoch && failed.recovery === state.recovery && pending.dismissed?.includes(id)) {
+      const readAt = eventVersion();
+      const detail = await refreshThread(target, thread, epoch, AbortSignal.timeout(10_000)).catch(() => undefined);
+      const current = getState();
+      const live = getThreadState(current, key);
+      if (detail && current.epoch === epoch && current.recovery === state.recovery && !live.redirect
+          && live.detail === detail && live.version <= readAt && live.dismissed?.includes(id)
+          && detail.node_instance_id === before.detail?.node_instance_id && detail.turn_seq === (before.detail?.turn_seq ?? before.turnSeq)
+          && detail.pending_approvals?.some(row => row.request_id === id)) {
+        live.dismissed = live.dismissed.filter(value => value !== id);
+        saveDetail(key, detail, readAt, epoch);
+      }
+    }
+    throw error;
+  }
+  const current = getState();
+  if (current.epoch === epoch && getThreadState(current, key).approvals.includes(approval)) dismissApproval(key, id, epoch);
 }
 
 function matchingSplitStatus(status: PaneStatus | undefined, diff: SplitDiffRequest) {
@@ -314,10 +396,26 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
   const [terminalScope, setTerminalScope] = useState('');
   const switching = useStore(state => state.switching);
   const [exportOpen, setExportOpen] = useState(false);
+  const [exportFile, setExportFile] = useState('');
+  useEffect(() => {
+    if (!exportFile) return;
+    const timer = setTimeout(() => setExportFile(''), 4000);
+    return () => clearTimeout(timer);
+  }, [exportFile]);
   const [redact, setRedact] = useState(true);
   useEffect(() => { if (selection.thread) setShowChat(true); }, [selection.thread]);
   const busyForTarget = (state = getState()) => getCommanderBusy(state, target);
   const busy = useStore(busyForTarget);
+  useEffect(() => {
+    if (typeof window === 'undefined' || tab !== 'commander' || switching || globalSearch) return;
+    const keydown = (event: KeyboardEvent) => {
+      if (!searchShortcut(event) || busyForTarget() || document.querySelector('dialog[open], [aria-modal="true"]')) return;
+      event.preventDefault();
+      setGlobalSearch(true);
+    };
+    window.addEventListener('keydown', keydown);
+    return () => window.removeEventListener('keydown', keydown);
+  }, [tab, switching, globalSearch, target]);
   const cols = (1 + extraPanes.length) as 1 | 2 | 3;
   const isSplit = cols > 1;
   const focusedExtra = isSplit && focusedPaneId !== 'primary' ? extraPanes.find(p => p.paneId === focusedPaneId) : undefined;
@@ -666,10 +764,17 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
   }, [listed, byProject]);
   const listedThread = useMemo(() => page?.threads.find(row => row.id === thread), [page, thread]);
   const running = Boolean(thread && knownRunning);
+  const checkpoint = seq ?? (final && !running ? projected : undefined);
   const steer = running && capabilities.steer === true;
   const restart = steer && (health?.steer_mode ?? agent?.steer_mode) === 'restart';
   const unavailable = offline || (agent?.online ?? health?.online) === false;
   const blocked = Boolean(busy) || unavailable;
+  const wait = busy ? t('cmdBusy') : undefined;
+  const offlineHint = t('agentOffline', { node: node.name, label });
+  const blockHint = unavailable ? offlineHint : wait;
+  const listOffline = unavailable || isOfflineError(listError) || isOfflineError(workspaceError);
+  const listStatus = threadListStatus(search, listed?.length, listOffline, listError);
+  const listErrors = [...new Set([workspaceError, listError].filter(message => message && !isOfflineError(message)))];
   const canControl = running && !blocked && Boolean(live.detail);
   const choose = (next: string, ws = selection.workspace) => {
     setShowChat(true);
@@ -683,6 +788,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
       : extMod.matchContextTrigger(draft, contextProviders) : null),
     [canAttachContext, ctxOpen, draft, contextProviders, extMod],
   );
+  const provider = contextChoice(draft, caret, triggerMatch);
   const previewContext = ctxPreviewKey ? attachedContexts.find(item => item.key === ctxPreviewKey) : undefined;
   const draftTree = !thread && !created?.thread ? created : undefined;
   const sessionTree = thread && created?.thread === thread ? created : undefined;
@@ -719,6 +825,8 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
     ? secondLookReplyIndex(live.detail, running || !final) : -1,
     [demo, thread, blocked, onOpenSecondLook, live.detail, running, final]);
   const openSecondLook = useCallback(() => onOpenSecondLook?.({ nodeId: target.node, adapterId: target.adapter, threadId: thread, title: live.detail?.title || listedThread?.title }), [onOpenSecondLook, target.node, target.adapter, thread, live.detail?.title, listedThread?.title]);
+  const inputHint = blockHint || (running && !steer ? t('noSteer') : undefined);
+  const sendHint = inputHint || hint || (uploading ? t('uploading') : thread && !live.detail ? t('readFirst') : t('cmdPromptRequired'));
   const raceCompareTargets = useMemo(() => {
     const targets: RaceCompareTarget[] = [];
     if (primaryRaceMeta && thread) {
@@ -1047,8 +1155,13 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
   }
 
   function exportChat(format: 'markdown' | 'html') {
+    if (!thread || blocked || !isCurrent()) return;
     setExportOpen(false);
-    void act('export', () => downloadThread(target, thread, format, redact));
+    setExportFile('');
+    void act('export', async () => {
+      const file = await exportThread(target, thread, format, redact);
+      if (isCurrent()) setExportFile(file);
+    });
   }
 
   function sendPrompt(prompt: string, delivered?: () => void, report?: (message: string) => void) {
@@ -1153,6 +1266,17 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
     }
   }
 
+  function chooseProvider(next: ActiveContextProvider) {
+    if (!triggerMatch || ctxLoading || !isCurrent() || draftRef.current !== draft) return;
+    if (triggerMatch.query) void fetchContext(next, triggerMatch.query, triggerMatch);
+    else {
+      setCtxProviderId(next.id);
+      setCtxQuery('');
+      setCtxError('');
+      setCtxOpen(true);
+    }
+  }
+
   function fillPrompt(text: string) {
     if (!isCurrent() || busyForTarget()) return false;
     stagedDraftRef.current = undefined;
@@ -1178,7 +1302,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
     const isSelected = focusedExtra
       ? focusedExtra.nodeId === target.node && focusedExtra.adapterId === target.adapter && focusedExtra.threadId === row.id
       : row.id === thread;
-    return <button key={row.id} type="button" class="cmd-row" disabled={sidebarLocked}
+    return <button key={row.id} type="button" class="cmd-row" disabled={sidebarLocked} title={sidebarLocked ? t('splitPaneBusy') : undefined}
       aria-current={isSelected ? 'true' : undefined} onClick={() => pickThread(row.id)}>
       <span class="cmd-row-top">
         <strong>{row.title || t('untitled')}</strong>
@@ -1220,6 +1344,11 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
   useEffect(() => {
     if (terminalScope && terminalScope !== terminalTarget) setTerminalScope('');
   }, [terminalScope, terminalTarget]);
+  const globalSearchButton = <button type="button" class="war-mini-btn" style={{ display: 'inline-flex', flexShrink: 0 }}
+    title={wait || t('cmdSearchShortcut')} aria-label={t('globalSearch')} aria-haspopup="dialog"
+    aria-keyshortcuts="Control+Shift+F Meta+Shift+F" disabled={!!busy} onClick={() => setGlobalSearch(true)}>
+    <Search size={15}/>{t('globalSearch')}
+  </button>;
 
   return <>
     <div class={(showChat ? 'commander war-deck chat-open' : 'commander war-deck')
@@ -1233,7 +1362,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
             <strong title={node.name + ' · ' + label}>{node.name} · {shortAdapter(target.adapter, agent?.display_name)}</strong>
           </div>
           <div class="cmd-quota">
-            <UsageBadge/>
+            <UsageBadge health={health} loaded={page?.threads.length}/>
             {!demo && <ExtensionHost kind="commander_hero_widget" nodeId={node.id} nodeKind={node.kind ?? 'host'} adapterId={target.adapter} extensions={extensions}/>}
             {isEphemeralNode(node) && <span class="cmd-ephem-badge">
               {node.compute?.vram_total_mb ? `${Math.round(((node.compute.vram_used_mb ?? 0) / node.compute.vram_total_mb) * 100)}% VRAM` : 'GPU'}
@@ -1263,7 +1392,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
                   <i aria-hidden="true"/>{shortAdapter(id, display_name)}
                 </button>)}
               </div>}
-              {mesh?.local_setup === true && !demo && <button type="button" class="cmd-slot-add" disabled={offline} onClick={onManage}>{t('addAgent')}</button>}
+              {mesh?.local_setup === true && !demo && <button type="button" class="cmd-slot-add" disabled={offline} title={offline ? offlineHint : undefined} onClick={onManage}>{t('addAgent')}</button>}
             </div>
             <div class="cmd-switch-group cmd-host-row">
               <span class="cmd-switch-label" aria-hidden="true">{t('machine')}</span>
@@ -1296,24 +1425,23 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
                   {row.name} {t('onlyCompute')}
                 </span>)}
               </div>}
-              <button type="button" class="cmd-slot-add cmd-add-host" title={t('connectPc')} aria-label={t('addDeviceLabel')}
+              <button type="button" class="cmd-slot-add cmd-add-host" title={demo ? t('simulated') : t('connectPc')} aria-label={t('addDeviceLabel')}
                 disabled={demo} onClick={onAddNode}><Plus size={12}/>{roster.length === 1 ? t('connectDevice') : t('connect')}</button>
             </div>
           </div>
         </header>
         <div class={'cmd-actions' + (searchOpen ? ' is-searching' : '')}>
           {!searchOpen
-            ? <button type="button" class="cmd-new" disabled={sidebarLocked} onClick={() => pickThread('')}><Plus size={15}/><span>{t('buildToday')}</span></button>
+            ? <button type="button" class="cmd-new" disabled={sidebarLocked} title={sidebarLocked ? t('splitPaneBusy') : undefined} onClick={() => pickThread('')}><Plus size={15}/><span>{t('buildToday')}</span></button>
             : <div class="cmd-search-wrap"><Search size={14} aria-hidden="true"/><input ref={searchInput} class="cmd-search" type="search"
                 aria-label={t('searchThreads')} placeholder={t('searchHint')} value={search}
                 onInput={e => setSearch(e.currentTarget.value)}
                 onKeyDown={e => { if (e.key === 'Escape') { setSearchOpen(false); setSearch(''); } }}/></div>}
-          <button type="button" class="cmd-find" aria-expanded={searchOpen} aria-label={searchOpen ? t('closeSearch') : t('searchThreads')}
+          <button type="button" class="cmd-find" title={searchOpen ? t('closeSearch') : t('searchThreads')} aria-expanded={searchOpen} aria-label={searchOpen ? t('closeSearch') : t('searchThreads')}
             onClick={() => { const next = !searchOpen; setSearchOpen(next); setSearch(''); if (next) requestAnimationFrame(() => searchInput.current?.focus()); }}>
             {searchOpen ? <X size={16}/> : <Search size={16}/>}
           </button>
-          <button type="button" class="cmd-find" title={t('globalSearch')} aria-label={t('globalSearch')}
-            disabled={!!busy} onClick={() => setGlobalSearch(true)}><Network size={16}/></button>
+          {globalSearchButton}
         </div>
         <div class="cmd-viewbar" role="group" aria-label={t('groupBy')}>
           <button type="button" aria-pressed={!byProject} onClick={() => setByProject(false)}><Clock size={12}/>{t('recent')}</button>
@@ -1321,11 +1449,11 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
           {pendingCount > 0 && <span class="cmd-row-alert">{t('waitingCount', { count: pendingCount })}</span>}
           <small>{t('threadCount', { count: listed?.length ?? 0 })}</small>
         </div>
-        {workspaceError && <p class="cmd-live-err" role="status">{workspaceError}</p>}
-        {listError && <p class="cmd-live-err" role="status">{listError}</p>}
+        {listErrors.map(message => <p key={message} class="cmd-live-err" role="status">{message}</p>)}
+        {!!listed?.length && (isOfflineError(listError) || isOfflineError(workspaceError)) &&
+          <p class="cmd-live-err" role="status">{offlineHint}</p>}
         <div class="cmd-threads">
-          {!page && !listError && <p class="cmd-empty-list">{t('loadingThreads')}</p>}
-          {page && listed?.length === 0 && <p class="cmd-empty-list">{search ? t('noMatch') : unavailable ? t('agentOffline', { node: node.name, label }) : t('emptyThreads')}</p>}
+          {listStatus && <p class="cmd-empty-list" role="status">{listStatus === 'agentOffline' ? offlineHint : t(listStatus)}</p>}
           {!byProject ? (listed ?? []).map(renderThreadRow) : groups.map(([gid, group]) => {
             const title = wsName(gid) || (gid ? t('otherProjects') : t('defaultWorkspace'));
             const isClosed = Boolean(collapsed[gid]);
@@ -1337,14 +1465,14 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
                   <strong>{title}</strong>
                   <span>{group.length}</span>
                 </button>
-                <button type="button" class="cmd-group-new" aria-label={t('newIn', { title })} title={t('newIn', { title })}
+                <button type="button" class="cmd-group-new" aria-label={t('newIn', { title })} title={sidebarLocked ? t('splitPaneBusy') : t('newIn', { title })}
                   disabled={sidebarLocked} onClick={() => pickThread('', gid)}><Plus size={14}/></button>
               </div>
               {!isClosed && <div class="cmd-group-list">{group.map(renderThreadRow)}</div>}
             </div>;
           })}
-          {byProject && capabilities.workspaces && <button type="button" class="war-mini-btn cmd-more-btn" disabled={blocked} onClick={openProject}><Plus size={12}/>{t('newProject')}</button>}
-          {page?.next_cursor != null && <button type="button" class="war-mini-btn cmd-more-btn" disabled={more} onClick={() => void loadMore()}>{more ? t('loadingMore') : t('moreThreads')}</button>}
+          {byProject && capabilities.workspaces && <button type="button" class="war-mini-btn cmd-more-btn" disabled={blocked} title={blockHint} onClick={openProject}><Plus size={12}/>{t('newProject')}</button>}
+          {page?.next_cursor != null && <button type="button" class="war-mini-btn cmd-more-btn" disabled={more} title={more ? t('loadingMore') : undefined} onClick={() => void loadMore()}>{more ? t('loadingMore') : t('moreThreads')}</button>}
         </div>
       </aside>
       <div class="cmd-split-grid" data-cols={cols}>
@@ -1364,7 +1492,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
           event.preventDefault();
           void addFiles(files);
         }}>
-        <header class={canOpenTerminal ? 'conversation-header row wrap' : 'conversation-header'}>
+        <header class={canOpenTerminal || mobile || indexCollapsed ? 'conversation-header row wrap' : 'conversation-header'}>
           <button class="cmd-back" type="button" aria-label={t('backThreads')} onClick={() => setShowChat(false)}><ArrowLeft size={17}/></button>
           {!mobile && <button class="cmd-icon-btn cmd-index-toggle" type="button" aria-label={t('splitToggleIndex')}
             aria-expanded={!indexCollapsed} title={t('splitToggleIndex')} onClick={onToggleIndex}>
@@ -1374,6 +1502,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
             <h3>{live.detail?.title || listedThread?.title || (thread ? t('threadInfo') : t('newThread', { node: node.name, label }))}</h3>
             <small>{node.name} · {label}{activeWorkspaceName ? ' · ' + activeWorkspaceName : ''}{demo ? t('simulated') : ''}</small>
           </div>
+          {(mobile || indexCollapsed) && globalSearchButton}
           {isSplit && focusedPaneId === 'primary' && <span class="badge">{t('splitFocused')}</span>}
           {tree && !demo && <WorktreeBadge key={scope + tree.task_id} target={target} tree={tree}
             workspace={activeWorkspaceId} disabled={gitDisabled} busy={busy === 'git'} allowForce={!primaryRaceMeta} run={runGit}
@@ -1387,7 +1516,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
               setTreeNotice(notice);
             }}/>}
           {!mobile && mesh?.can_open_workspace && node.id === mesh.self?.id && activeWorkspace?.id &&
-            <select class="war-mini-btn" aria-label={t('openIn')} disabled={!!busy} value="" onChange={event => {
+            <select class="war-mini-btn" aria-label={t('openIn')} disabled={!!busy} title={busy ? t('cmdBusy') : undefined} value="" onChange={event => {
               const target = event.currentTarget.value;
               event.currentTarget.value = '';
               void act('open', () => post('/api/local/open-workspace', { workspace_id: activeWorkspace.id, target }),
@@ -1401,13 +1530,21 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
               <option value="explorer">{t('openExplorer')}</option>
             </select>}
           {canOpenTerminal && <button type="button" class="war-mini-btn" aria-haspopup="dialog"
-            title={t('terminalTitle')} onClick={() => setTerminalScope(terminalTarget)}>{t('openTerminal')}</button>}
+            title={t('terminalTitle')} onClick={() => setTerminalScope(terminalTarget)}>{t('terminalTitle')}</button>}
           {activeWorkspaceId && <button type="button" class="war-mini-btn" aria-pressed={diffOpen && !patch.seq}
             onClick={() => rowProps.openDiff({})}>{t('gitChanges')}</button>}
-          {thread && <button type="button" class="cmd-icon-btn" title={t('exportThread')} aria-label={t('exportThread')}
-            disabled={blocked} onClick={() => { setRedact(true); setExportOpen(true); }}><Save size={16}/></button>}
+          {thread && !demo && checkpoint != null && <button type="button" class="war-mini-btn"
+            title={t('checkpointTitle', { seq: checkpoint })} onClick={() => rowProps.openDiff({ seq: checkpoint })}>
+            <Clock size={13}/>{t('checkpointTitle', { seq: checkpoint })}
+          </button>}
+          {thread && <button type="button" class="cmd-icon-btn" title={blockHint || t('exportThread')} aria-label={t('exportThread')}
+            disabled={blocked} onClick={() => { setRedact(true); setExportOpen(true); }}>
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+              <path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/>
+            </svg>
+          </button>}
           {thread && !demo && <button type="button" class="war-mini-btn cmd-handoff-btn" disabled={blocked}
-            title={t('handoffTitle')} onClick={() => onOpenHandoff({
+            title={blockHint || t('handoffTitle')} onClick={() => onOpenHandoff({
               paneId: 'primary',
               nodeId: target.node,
               adapterId: target.adapter,
@@ -1417,14 +1554,14 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
               title: live.detail?.title || listedThread?.title,
             })}><ArrowLeftRight size={13}/>{t('handoffOpen')}</button>}
           {!mobile && !demo && <button type="button" class="war-mini-btn cmd-fanout-btn" disabled={Boolean(busy)}
-            title={t('fanoutTitle')} onClick={() => onOpenFanout({ workspaceId: activeWorkspaceId, workspaceName: activeWorkspaceName })}><Route size={13}/>{t('fanoutOpen')}</button>}
+            title={wait || t('fanoutTitle')} onClick={() => onOpenFanout({ workspaceId: activeWorkspaceId, workspaceName: activeWorkspaceName })}><Route size={13}/>{t('fanoutOpen')}</button>}
           {canCompare && <button type="button" class="war-mini-btn"
             onClick={() => { setPatch(undefined); onCloseSplitDiff(); setCompareOpen(true); }}>{t('raceCompareDiffs')}</button>}
           {maxCols >= 2 && <button type="button" class="war-mini-btn cmd-split-btn" aria-pressed={isSplit}
             onClick={onToggleSplit}>{isSplit ? t('splitCount', { count: cols }) : t('splitOpen')}</button>}
           {maxCols >= 3 && isSplit && cols < maxCols && <button type="button" class="war-mini-btn cmd-split-btn"
             aria-label={t('splitAddPane')} title={t('splitAddPane')} onClick={onAddPane}><Plus size={13}/></button>}
-          <span class="cmd-badge" data-online={!unavailable}>{unavailable ? t('offline') : running ? t('running') : (health?.online ?? agent?.online) === true ? t('online') : t('unconfirmed')}</span>
+          <span class="cmd-badge" data-online={!unavailable}>{unavailable ? t('cmdOffline') : running ? t('running') : (health?.online ?? agent?.online) === true ? t('cmdOnline') : t('unconfirmed')}</span>
           {isSplit && <button type="button" class="cmd-icon-btn" aria-label={t('splitClosePane')}
             title={closePrimaryBusy ? t('splitPaneBusy') : t('splitClosePane')}
             disabled={closePrimaryBusy} onClick={onClosePrimary}><X size={15}/></button>}
@@ -1446,7 +1583,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
           const box = event.currentTarget;
           pinned.current = box.scrollHeight - box.scrollTop - box.clientHeight < 60;
         }}>
-          {detailError && <div class="cmd-alert"><span role="alert">{detailError}</span>
+          {detailError && <div class="cmd-alert"><span role="alert">{isOfflineError(detailError) ? offlineHint : detailError}</span>
             <button type="button" onClick={() => setDetailRefresh(v => v + 1)}><RefreshCw size={13}/></button>
           </div>}
           {loading && !live.detail && <p class="cmd-caption">{t('reading')}</p>}
@@ -1462,7 +1599,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
                 <option value="">{workspaces.length ? t('defaultWorkspace') : t('noProjects')}</option>
                 {workspaces.map(w => <option key={w.id} value={w.id}>{w.name}</option>)}
               </select>
-              {capabilities.workspaces && <button type="button" class="cmd-icon-btn" title={t('newProject')} aria-label={t('newProject')}
+              {capabilities.workspaces && <button type="button" class="cmd-icon-btn" title={blockHint || t('newProject')} aria-label={t('newProject')}
                 disabled={blocked} onClick={openProject}><Plus size={15}/></button>}
             </label>}
           </div>}
@@ -1470,18 +1607,18 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
           {rows.map((message, index) => <MessageRow key={key + ':' + (earlier.length + index)} streaming={running && index === rows.length - 1}
             message={message} {...rowProps} onSecondLook={earlier.length + index === lastReply ? openSecondLook : undefined}/>)}
           {thread && !demo && <TurnDiff key={key + ':diff'} target={target} thread={thread} event={live.checkpoint}
-            seq={seq ?? (final && !running ? projected : undefined)} running={running} revision={live.revision}
+            seq={checkpoint} running={running} revision={live.revision}
             recovery={recovery} busy={busy === 'git'} disabled={gitDisabled} run={runGit} openDiff={rowProps.openDiff}
             onLayout={scrollToEnd} onRestored={syncAfterRestore}/>}
           <Artifacts artifacts={artifacts} node={target.node} preview={artifact.open}/>
-          {live.approvals.map(approval => <ApprovalCard key={approval.request_id} approval={approval} busy={blocked}
-            confirm={target.adapter === 'pi-rpc'} answer={decision => void act('approval', async () => {
-              await answerApproval(target, thread, approval.request_id, decision);
-              dismissApproval(key, approval.request_id, epoch);
-            })}/>)}
-          {live.error && <div class="cmd-alert"><span role="alert">{live.error}</span></div>}
+          {live.approvals.map(approval => <ApprovalCard key={approval.request_id} approval={approval} busy={blocked} busyHint={blockHint}
+            confirm={target.adapter === 'pi-rpc'} answer={decision => {
+              if (!blocked && isCurrent()) void act('approval', () => submitApproval(target, thread, epoch, approval, decision));
+            }}/>)}
+          {live.error && <div class="cmd-alert"><span role="alert">{isOfflineError(live.error) ? offlineHint : live.error}</span></div>}
         </div>
         <div class="cmd-dock">
+          {exportFile && <div class="cmd-alert" role="status">{t('cmdExportReady', { file: exportFile })}</div>}
           {treeNotice && <div class="cmd-alert">
             <span role="status">{treeNotice}</span>
             <button type="button" aria-label={t('dismiss')} onClick={() => setTreeNotice('')}><X size={14}/></button>
@@ -1500,28 +1637,19 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
             <button type="button" aria-label={t('dismiss')} onClick={() => setCtxError('')}><X size={14}/></button>
           </div>}
           {caret >= 0 && !ctxOpen && !blocked && (!running || steer) && /[@/]/.test(draft) && <div class="row wrap">
-          {triggerMatch && <div class="cmd-ctx-suggest" role="group" aria-label={t('cmdCtxSuggest')}>
-            {triggerMatch.providers.map(provider => <button key={provider.id} type="button" disabled={ctxLoading}
-              title={provider.context_provider.description || provider.context_provider.label}
-              onClick={() => {
-                if (triggerMatch.query) {
-                  void fetchContext(provider, triggerMatch.query, triggerMatch);
-                } else {
-                  setCtxProviderId(provider.id);
-                  setCtxQuery('');
-                  setCtxError('');
-                  setCtxOpen(true);
-                }
-              }}>
-              <span>{provider.context_provider.trigger}</span>
-              <small>{triggerMatch.query || provider.context_provider.label}</small>
+          {triggerMatch && caret === draft.length && <div class="cmd-ctx-suggest" role="group" aria-label={t('cmdCtxSuggest')}>
+            {triggerMatch.providers.map(option => <button key={option.id} type="button" disabled={ctxLoading}
+              title={ctxLoading ? t('cmdCtxFetching') : option.context_provider.description || option.context_provider.label}
+              onClick={() => chooseProvider(option)}>
+              <span>{option.context_provider.trigger}</span>
+              <small>{triggerMatch.query || option.context_provider.label}</small>
             </button>)}
           </div>}
-          <Suspense fallback={null}><ComposerSuggest key={scope} target={target} workspace={activeWorkspace?.id || activeWorkspaceId}
+          {!provider && <Suspense fallback={null}><ComposerSuggest key={scope} target={target} workspace={activeWorkspace?.id || activeWorkspaceId}
             draft={draft} caret={caret} input={composer} local={!!mesh?.local_setup && !demo} close={() => setCaret(-1)} choose={value => {
               if (!isCurrent() || draftRef.current !== draft) return;
               stagedDraftRef.current = undefined; setDraft(value); setCaret(-1);
-            }}/></Suspense>
+            }}/></Suspense>}
           </div>}
           {ctxOpen && activeCtxProvider && <div class="cmd-ctx-pop" role="region" aria-label={t('cmdCtxAttach')}>
             <form class="cmd-ctx-form" onSubmit={event => {
@@ -1534,11 +1662,11 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
                   {provider.context_provider.trigger} · {provider.context_provider.label}
                 </option>)}
               </select>
-              <input type="text" aria-label={t('cmdCtxQuery')} value={ctxQuery} disabled={ctxLoading}
+              <input autoFocus type="text" aria-label={t('cmdCtxQuery')} value={ctxQuery} disabled={ctxLoading}
                 placeholder={t('cmdCtxQueryPlaceholder')}
                 onInput={e => setCtxQuery(e.currentTarget.value)}
                 onKeyDown={e => { if (e.key === 'Escape') { setCtxOpen(false); setCtxError(''); } }}/>
-              <button type="submit" class="primary" disabled={ctxLoading || !ctxQuery.trim() || !canAttachContext}>
+              <button type="submit" class="primary" title={ctxLoading ? t('cmdCtxFetching') : !ctxQuery.trim() ? t('cmdContextQueryRequired') : blockHint} disabled={ctxLoading || !ctxQuery.trim() || !canAttachContext}>
                 {ctxLoading ? t('cmdCtxFetching') : t('cmdCtxFetch')}
               </button>
               <button type="button" aria-label={t('close')} onClick={() => { setCtxOpen(false); setCtxError(''); }}>
@@ -1554,7 +1682,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
                 onClick={() => setCtxPreviewKey(cur => (cur === item.key ? '' : item.key))}>
                 <small>{item.trigger}</small><em>{item.title}</em>
               </button>
-              <button type="button" disabled={Boolean(busy)} aria-label={t('cmdCtxRemove', { title: item.title })}
+              <button type="button" disabled={Boolean(busy)} title={wait} aria-label={t('cmdCtxRemove', { title: item.title })}
                 onClick={() => {
                   const next = extContextsRef.current?.scope === scope
                     ? { scope, rows: extContextsRef.current.rows.filter(row => row.key !== item.key) }
@@ -1577,7 +1705,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
           {attachments.length > 0 && <div class="cmd-staged" role="group" aria-label={t('selectedFiles')}>
             {attachments.map(row => <span key={row.media_id} class="cmd-staged-chip" title={row.name}>
               <em>{row.name}</em><small>{attachmentSize(row.size)}</small>
-              <button type="button" disabled={Boolean(busy)} aria-label={t('removeFile', { name: row.name })}
+              <button type="button" disabled={Boolean(busy)} title={wait} aria-label={t('removeFile', { name: row.name })}
                 onClick={() => setMedia(old => old?.scope === scope ? { scope, rows: old.rows.filter(item => item.media_id !== row.media_id) } : old)}>
                 <X size={12}/>
               </button>
@@ -1593,12 +1721,12 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
           </div>}
           <form onSubmit={event => { event.preventDefault(); send(); }}>
             {contextProviders.length > 0 && !demo && <button type="button" class="cmd-attach cmd-ctx-btn"
-              title={t('cmdCtxAttach')} aria-label={t('cmdCtxAttach')} aria-expanded={ctxOpen}
+              title={blockHint || (running ? t('cmdWaitTurn') : t('cmdCtxAttach'))} aria-label={t('cmdCtxAttach')} aria-expanded={ctxOpen}
               disabled={!canAttachContext}
               onClick={() => { setCtxError(''); setCtxOpen(open => !open); }}>
               <span class="cmd-ctx-at" aria-hidden="true">@</span>
             </button>}
-            {capabilities.media && <label class="cmd-attach" title={uploading ? t('uploading') : t('addAttachment')}>
+            {capabilities.media && <label class="cmd-attach" title={blockHint || (running ? t('cmdWaitTurn') : uploading ? t('uploading') : t('addAttachment'))}>
               <Paperclip size={18}/>
               <input type="file" multiple disabled={!canAttach} onChange={event => {
                 const files = Array.from(event.currentTarget.files ?? []);
@@ -1606,9 +1734,10 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
                 void addFiles(files);
               }}/>
             </label>}
-            <div class="cmd-input-wrap">
+            <div class="cmd-input-wrap" style={{ minWidth: 0 }}>
               <div class="cmd-input-mirror" aria-hidden="true">{(draft || ' ') + (draft.endsWith('\n') ? ' ' : '')}</div>
-              <textarea ref={composer} rows={1} value={draft} aria-label={t('prompt')}
+              <textarea ref={composer} rows={1} wrap="soft" title={inputHint}
+                style={{ minWidth: 0, maxWidth: '100%', overflowX: 'hidden', overflowWrap: 'anywhere', whiteSpace: 'pre-wrap' }} value={draft} aria-label={t('prompt')}
                 placeholder={running ? (steer ? t('steerHint') : t('noSteer')) : t('sendHint', { node: node.name, label })}
                 aria-describedby={restart ? 'steer-restart-hint' : undefined}
                 disabled={blocked || (running && !steer)} onInput={event => {
@@ -1623,25 +1752,35 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
                   if (!event.clipboardData.getData('text/plain')) event.preventDefault();
                   void addFiles(images);
                 }}
-                onKeyDown={event => { if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && !event.isComposing) { event.preventDefault(); send(); } }}/>
+                onKeyDown={event => {
+                  if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+                  if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) { event.preventDefault(); send(); return; }
+                  const el = event.currentTarget;
+                  if (!provider || event.altKey || event.shiftKey || event.ctrlKey || event.metaKey
+                    || el.selectionStart !== caret || el.selectionEnd !== caret || el.value !== draft) return;
+                  if (event.key === 'Escape') setCaret(-1);
+                  else if (event.key === 'Enter') chooseProvider(provider);
+                  else return;
+                  event.preventDefault();
+                }}/>
             </div>
             <div class="compose-actions row">
               {!blocked && (!running || steer) && tab === 'commander' && mesh && <Suspense fallback={null}>
                 <VoiceButton key={scope + epoch + mesh.local_setup} local={!!mesh.local_setup && !demo} insert={fillPrompt} error={setActionError}
-                  render={(title, listening, pending, toggle) => <button type="button" class="cmd-attach" title={title}
+                  render={(title, listening, pending, toggle) => <button type="button" class="cmd-attach" title={pending ? t('cmdBusy') : title}
                     aria-label={title} aria-pressed={listening} disabled={pending} onClick={toggle}>
                     {listening ? <Square size={16}/> : <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
                       <path d="M9 5a3 3 0 0 1 6 0v6a3 3 0 0 1-6 0zM5 11a7 7 0 0 0 14 0M12 18v4M8 22h8"/>
                     </svg>}
                   </button>}/>
               </Suspense>}
-              {running && <button type="button" class="cmd-stop" aria-label={t('stopTurn')} title={t('stop')} disabled={!canControl} onClick={() => {
+              {running && <button type="button" class="cmd-stop" aria-label={t('stopTurn')} title={canControl ? t('stop') : blockHint || t('readFirst')} disabled={!canControl} onClick={() => {
                 if (canControl && isCurrent()) void act('stop', async () => {
                   await controlSelectedTurn(target, thread, 'stop');
                   await syncAfterControl();
                 });
               }}><Square size={15}/></button>}
-              <button type="submit" aria-label={running ? t('steer') : t('send')} title={running ? t('steer') : t('send')} disabled={!canSend}>
+              <button type="submit" aria-label={running ? t('steer') : t('send')} title={!canSend ? sendHint : running ? t('steer') : t('send')} disabled={!canSend}>
                 <ArrowUp size={18}/>
               </button>
             </div>
@@ -1653,7 +1792,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
         <SplitAgentPane pane={pane} epoch={epoch} focused={focusedPaneId === pane.paneId} diffActions={splitActions.current}
           activeDiff={splitDiff?.paneId === pane.paneId ? splitDiff : undefined} reviews={reviews}
           canClose={cols > 1} nodes={roster} demo={demo} isolated={isolated}
-          initialLocal={getPaneLocal(pane.paneId)} ApprovalView={ApprovalCard}
+          initialLocal={getPaneLocal(pane.paneId)} ApprovalView={ApprovalCard} submitApproval={submitApproval}
           onFocus={() => onFocusPane(pane.paneId)}
           onChange={(next, expected) => onUpdatePane(pane.paneId, next, expected)}
           onClose={() => onClosePane(pane.paneId)}
@@ -1727,8 +1866,8 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
         <label class="row toggle-label"><input type="checkbox" name="gitInit" disabled={Boolean(busy)}/>{t('initGit')}</label>
         {projectError && <Notice error>{projectError}</Notice>}
         <div class="row wrap">
-          <button type="button" disabled={Boolean(busy)} onClick={() => projectDialog.current?.close()}>{t('cancel')}</button>
-          <button type="submit" class="primary" disabled={blocked}>{busy === 'project' ? t('creating') : t('createProject')}</button>
+          <button type="button" disabled={Boolean(busy)} title={wait} onClick={() => projectDialog.current?.close()}>{t('cancel')}</button>
+          <button type="submit" class="primary" disabled={blocked} title={blockHint}>{busy === 'project' ? t('creating') : t('createProject')}</button>
         </div>
       </form>
     </dialog>
@@ -1742,8 +1881,8 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
         <label class="row toggle-label"><input type="checkbox" checked={redact}
           onChange={e => setRedact(e.currentTarget.checked)}/>{t('exportRedact')}</label>
         <div class="row wrap">
-          <button class="war-mini-btn file-button" type="button" disabled={blocked} onClick={() => exportChat('markdown')}>{t('exportMarkdown')}</button>
-          <button class="war-mini-btn file-button" type="button" disabled={blocked} onClick={() => exportChat('html')}>{t('exportReplay')}</button>
+          <button class="war-mini-btn file-button" type="button" disabled={blocked} title={blockHint} onClick={() => exportChat('markdown')}>{t('exportMarkdown')}</button>
+          <button class="war-mini-btn file-button" type="button" disabled={blocked} title={blockHint} onClick={() => exportChat('html')}>{t('exportReplay')}</button>
         </div>
       </div>
     </Modal>}
@@ -2319,7 +2458,7 @@ function RaceDiffCompareDialog({ targets, epoch, close, onOpenFull }: {
           <div class="cmd-race-bar">
             <strong>{item.title}</strong>
             <code title={item.raceMeta.branch}>{item.raceMeta.branch}</code>
-            <button type="button" class="war-mini-btn" disabled={!item.canOpenFull} onClick={() => onOpenFull(item)}>{t('raceCompareOpenFull')}</button>
+            <button type="button" class="war-mini-btn" disabled={!item.canOpenFull} title={item.canOpenFull ? undefined : t('raceCompareWorkspacePending')} onClick={() => onOpenFull(item)}>{t('raceCompareOpenFull')}</button>
           </div>
           <div style={{ overflow: 'auto', padding: '10px', flex: '1 1 auto' }}>
             {!item.workspaceId && <p class="muted" role="status">{t('raceCompareWorkspacePending')}</p>}
