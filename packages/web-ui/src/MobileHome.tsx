@@ -6,6 +6,7 @@ import { Send } from './icons';
 import { Cable, Network, Radio, Smartphone, Terminal } from './IconsExtra';
 import { Section, useDotMatrixHost } from './Effects';
 import { MobileMesh } from './MobileMesh';
+import { hubLabel } from './meshGraph';
 import { ExtensionHost, extensionSlots } from './extensions';
 import { agentDensityMode, formatTtl, isEphemeralNode, transportBadge } from './fleetSeats';
 import { nodeIsOnline } from './state';
@@ -87,7 +88,7 @@ export function MobileHome({ data, onPair }: TopologyProps) {
     <section className="mobile-section"><Section n={String(visibleRoster.length + (showLocalExt ? 2 : 1)).padStart(2, '0')} name={t('patchBay')} aside={t('privateLink')}/>
       <div className="mobile-patch" data-node="ts">
         <div className="mobile-patch-head">
-          <div className="mobile-patch-title"><Network size={16}/><div><strong>{data.singleNode ? t('coreTag') : 'Tailscale'}</strong><small>{data.tsLink}</small></div></div>
+          <div className="mobile-patch-title"><Network size={16}/><div><strong>{hubLabel(data)}</strong><small>{data.tsLink}</small></div></div>
         </div>
         <div className="mobile-patch-route"><Cable size={13}/><span>{t('relay')}</span><b>{data.online}/{data.nodes.length} {t('online')}</b></div>
         <div className="mobile-patch-grid">

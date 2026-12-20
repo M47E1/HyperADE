@@ -40,7 +40,7 @@ function Statusline({ online, running, single }: { online: number; running: numb
   </div>;
 }
 
-export default function TopologyView() {
+export default function TopologyView({ onNotice }: { onNotice: (message: string) => void }) {
   const mobile = useMedia('(max-width:890px)');
   const data = useTopology(mobile);
   const [view, setViewState] = useState<'board' | 'cloud'>(() => {
@@ -54,7 +54,6 @@ export default function TopologyView() {
   const [colabOpen, setColabOpen] = useState(false);
   const [computeNode, setComputeNode] = useState('');
   const [agentNode, setAgentNode] = useState('');
-  const [notice, setNotice] = useState('');
   const [qrOpen, setQrOpen] = useState(false);
 
   const openDiscovery = () => setDiscovering(true);
@@ -72,12 +71,11 @@ export default function TopologyView() {
       </div>
       <Statusline online={data.online} running={activeCount} single={data.singleNode}/>
     </>}
-    {notice && <Notice>{notice}</Notice>}
     {mobile ? <MobileHome {...props}/> : <div class="view-deck" data-view={view}>
       {view === 'cloud'
         ? <DesktopCloud {...props} onSelectHost={id => { focusFleetNode(id); setView('board'); }}/>
         : <DesktopBoard {...props} onQr={() => setQrOpen(true)} onColab={() => setColabOpen(true)} onCompute={setComputeNode}
-          onManage={data.localSetup ? setAgentNode : undefined} pairOpen={discovering}/>}
+          onManage={data.localSetup ? setAgentNode : undefined} pairOpen={discovering} qrOpen={qrOpen}/>}
       <div class="mode-rail"><i class="rail-cap"/><div class="topo-mode-switch" role="group" aria-label={t('topologyMode')}>
         <button type="button" aria-pressed={view === 'board'} onClick={() => setView('board')}><LayoutGrid size={14}/>{t('board')}</button>
         <button type="button" aria-pressed={view === 'cloud'} onClick={() => setView('cloud')}><Sparkles size={14}/>{t('cloud')}</button>
@@ -88,9 +86,9 @@ export default function TopologyView() {
       <span>{t('meshTag')} {data.online}/{data.nodes.length} {t('onlineTag')}</span>
       <span>{t('footer')}</span>
     </footer>}
-    {discovering && <PairModal close={() => setDiscovering(false)} onNotice={setNotice}
+    {discovering && <PairModal close={() => setDiscovering(false)} onNotice={onNotice}
       onOpenColab={() => { setDiscovering(false); setColabOpen(true); }}/>}
-    {colabOpen && <ColabModal close={() => setColabOpen(false)} onNotice={setNotice}/>}
+    {colabOpen && <ColabModal close={() => setColabOpen(false)} onNotice={onNotice}/>}
     {computeNode && <ComputeModal nodeId={computeNode} close={() => setComputeNode('')}/>}
     {data.localSetup && agentNode && <AgentManagerModal nodeId={agentNode} close={() => setAgentNode('')}/>}
     {qrOpen && <QrModal close={() => setQrOpen(false)}/>}

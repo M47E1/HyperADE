@@ -16,6 +16,12 @@ const pts = {
   dl: [[108, 280], [246, 308], [336, 266]], dp: [[682, 84], [826, 108], [670, 304], [836, 290]],
 } as const;
 
+export function hubLabel(data: TopologyProps['data']) {
+  const linked = (node: typeof data.local) => node?.transport === 'tailscale' && nodeIsOnline(node);
+  if (!data.demo && (linked(data.local) || data.remotes.some(linked))) return 'Tailscale';
+  return data.singleNode ? t('localCore') : t('meshHub');
+}
+
 export function meshGraph(data: TopologyProps['data'], mobile: boolean) {
   const roster = [...(data.local ? [data.local] : []), ...data.remotes];
   const polar = !mobile && roster.length >= 3;
@@ -24,7 +30,7 @@ export function meshGraph(data: TopologyProps['data'], mobile: boolean) {
   const cy = mobile ? 94 : polar ? 212 : 184;
   const nodes: GraphNode[] = [
     {
-      id: 'ts', x: cx, y: cy, label: polar ? t('meshHub') : 'Tailscale',
+      id: 'ts', x: cx, y: cy, label: polar ? t('meshHub') : hubLabel(data),
       info: data.tsLink, sub: data.tsLink, color: 'var(--agy-inner)', live: meshLive, host: true,
     },
   ];

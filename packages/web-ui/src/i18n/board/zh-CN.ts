@@ -40,7 +40,7 @@ export default {
   "verified": "签名已核验",
   "createQr": "点击生成移动端扫码接入二维码",
   "ready": "就绪",
-  "standbyLink": "待连",
+  "standbyLink": "未启用",
   "liveRoute": "活跃路由",
   "directReady": "本机直连就绪",
   "idleRoute": "空闲默认路由",

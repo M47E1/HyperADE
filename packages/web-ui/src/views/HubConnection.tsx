@@ -27,10 +27,10 @@ export default function HubConnection() {
       const detail = (event as CustomEvent).detail;
       if (!detail || typeof detail.managed !== 'boolean' ||
           (detail.status !== 'connected' && !Object.hasOwn(text, detail.status))) return;
-      const previous = status;
+      const reconnecting = !!pending || status !== 'connected';
       status = detail.status; setState(detail);
       if (status === 'connected' || status === 'exited' || status === 'error') finish(status === 'connected');
-      if (status === 'connected' && previous !== 'connected') {
+      if (status === 'connected' && reconnecting) {
         void refreshMesh();
         void refreshTheme();
         window.dispatchEvent(new Event('online'));

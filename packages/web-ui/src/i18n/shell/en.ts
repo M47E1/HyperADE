@@ -93,7 +93,7 @@ export default {
   "readOnly": "Read-only mode. Refresh and retry.",
   "modeFailed": "Gateway did not switch modes.",
   "turnFailed": "Agent reported a failed turn.",
-  "meshFailed": "Mesh refresh failed. Reconnecting…",
+  "meshFailed": "Can't reach the Hub. Check your network. Reconnecting…",
   "meshTimeout": "Mesh refresh timed out after 30 seconds. Check the Hub and network, then reconnect.",
   "direct": "127.0.0.1 · Direct",
   "noOnline": "No peer confirmed online",

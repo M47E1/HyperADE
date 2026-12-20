@@ -40,7 +40,7 @@ export default {
   "verified": "Verified",
   "createQr": "Generate a QR code for mobile access",
   "ready": "Ready",
-  "standbyLink": "Pending",
+  "standbyLink": "Not enabled",
   "liveRoute": "Live route",
   "directReady": "Local link ready",
   "idleRoute": "Idle route",

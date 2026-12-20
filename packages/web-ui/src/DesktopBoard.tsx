@@ -7,7 +7,7 @@ import { ArrowLeftRight, ArrowUpRight, Cable, ChevronDown, Cloud, Cpu, Monitor, 
 import { OrbitRipple, Section, Topology, useThemeTone } from './Effects';
 import { ExtensionHost, extensionSlots, getExtLinks, subscribeExtLinks } from './extensions';
 import { agentDensityMode, fleetNodeSummary, formatTtl, isEphemeralNode, transportBadge } from './fleetSeats';
-import { focusFleetNode, nodeIsOnline, pinFleetSeat, swapFleetSeats } from './state';
+import { focusFleetNode, mobileIngress, mobileSnapshot, nodeIsOnline, pinFleetSeat, swapFleetSeats, useStore } from './state';
 import { availableLocalAgents, countAvailableAgents } from './onboarding';
 import { availability, cardId, type TopologyNode, type TopologyProps } from './topologyData';
 import { AgentCard, MicroAgentCard } from './UnitCards';
@@ -79,15 +79,27 @@ function ComputeStage({ node, nodes, onColab, onCompute }: {
   </>;
 }
 
-export function DesktopBoard({ data, onPair, onQr, onColab, onCompute, onManage, pairOpen }: TopologyProps & {
+export function DesktopBoard({ data, onPair, onQr, onColab, onCompute, onManage, pairOpen, qrOpen }: TopologyProps & {
   onManage?: (id: string) => void;
-  pairOpen: boolean; onQr?: () => void; onColab?: () => void; onCompute?: (id: string) => void;
+  pairOpen: boolean; qrOpen?: boolean; onQr?: () => void; onColab?: () => void; onCompute?: (id: string) => void;
 }) {
   const tone = useThemeTone();
   const [extLinks, setExtLinks] = useState(getExtLinks);
   useEffect(() => subscribeExtLinks(() => setExtLinks(getExtLinks())), []);
   const relayRef = useRef<HTMLElement>(null);
   const local = data.local;
+  const snapshot = useStore(mobileSnapshot);
+  const [phone, setPhone] = useState<Awaited<ReturnType<typeof mobileIngress>>>('unknown');
+  useEffect(() => {
+    setPhone('unknown');
+    if (!snapshot || qrOpen) return;
+    const abort = new AbortController();
+    void mobileIngress(abort.signal).catch(() => 'unknown' as const).then(status => {
+      if (!abort.signal.aborted) setPhone(status);
+    });
+    return () => abort.abort();
+  }, [snapshot, qrOpen]);
+  const ingress = snapshot && !qrOpen ? phone : 'unknown';
   const pairDisabled = !data.ready || data.demo;
   const patchExtSlots = !data.demo ? extensionSlots(data.extensions, { kind: 'patch_bay_item' }) : [];
 
@@ -260,10 +272,10 @@ export function DesktopBoard({ data, onPair, onQr, onColab, onCompute, onManage,
     </section>;
   };
 
-  const orbTitle = single ? t('coreTag')
+  const orbTitle = data.singleNode ? t('coreTag')
     : data.pairHasEphemeral ? t('colabLink')
     : rightNode && transportBadge(rightNode, false) === 'LAN' ? t('lanDirect')
-    : 'Tailscale';
+    : !data.demo && rightNode?.transport === 'tailscale' && nodeIsOnline(rightNode) ? 'Tailscale' : t('mesh');
 
   return <>
     {data.fleetMode && <div class="fleet-strip" role="region" aria-label={t('fleet')}>
@@ -304,11 +316,11 @@ export function DesktopBoard({ data, onPair, onQr, onColab, onCompute, onManage,
         </div>
 
         <div className="lift">
-          <button type="button" className={'leaf phone-hop' + (data.meshOnline ? ' on' : '')} data-node="mobile-ingress" title={t('createQr')} onClick={onQr}>
+          <button type="button" className={'leaf phone-hop' + (ingress === 'ready' ? ' on' : '')} data-node="mobile-ingress" title={t('createQr')} onClick={onQr}>
             <span className="tile-glyph"><Smartphone size={22}/></span>
             <div className="leaf-text">
               <strong>{t('mobile')}</strong>
-              <span><i/>{data.meshOnline ? t('ready') : t('standbyLink')}</span>
+              <span><i/>{data.demo ? 'SIM' : t(ingress)}</span>
             </div>
           </button>
           <div className="thin-stem" aria-hidden="true"/>

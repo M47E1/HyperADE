@@ -93,7 +93,7 @@ export default {
   "readOnly": "当前模式不可写，请刷新后再试。",
   "modeFailed": "网关未切换到请求的模式。",
   "turnFailed": "代理回报本轮失败。",
-  "meshFailed": "网格快照刷新失败，等待重连。",
+  "meshFailed": "暂时无法连接 Hub，正在重连。请检查网络连接。",
   "meshTimeout": "获取节点状态已超时（30 秒）。请检查 Hub 和网络后重连。",
   "direct": "127.0.0.1 · 直连",
   "noOnline": "尚无已确认在线的对端",

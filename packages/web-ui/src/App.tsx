@@ -55,6 +55,7 @@ export function pushTarget(hash: unknown) {
 }
 
 export interface SetupActions {
+  onNotice: (message: string) => void;
   onAddCompute: () => void;
   onAddPeripheral: () => void;
   onOpenColab: () => void;
@@ -179,6 +180,7 @@ export default function App() {
     location.hash = '#settings/extensions';
   };
   const setupActions: SetupActions = {
+    onNotice: setNotice,
     onAddCompute: () => setDialog('compute'),
     onAddPeripheral: openExtensionSetup,
     onOpenColab: () => setDialog('colab'),
@@ -286,7 +288,7 @@ export default function App() {
   }, [opening]);
   useEffect(() => {
     if (demo && location.hash.startsWith('#ext/')) syncRoute();
-    if (demo) setInbox(false);
+    if (demo) { setInbox(false); setNotice(''); }
   }, [demo]);
   useEffect(() => {
     if (connection !== 'live' || !getState().extensionsError) return;
@@ -325,10 +327,11 @@ export default function App() {
       root.classList.remove('is-vv-kbd'); root.style.removeProperty('--vv-h'); root.style.removeProperty('--vv-top'); };
   }, [mobile]);
 
-  const nav = (compact = false) => {
-    const tabs = roomNavTabs(compact, { mobileClient: isMobileClient(), ready, demo, canCheck, roomsUnavailable });
-    const items = navLayout([...tabs, ...navSlots], compact);
-    return <nav class={compact ? 'mobile-tabs' : undefined}
+  const compact = mobile;
+  const tabs = roomNavTabs(compact, { mobileClient: isMobileClient(), ready, demo, canCheck, roomsUnavailable });
+  const items = navLayout([...tabs, ...navSlots], compact);
+  const nav = (
+    <nav class={compact ? 'mobile-tabs' : undefined}
       style={compact ? { '--tab-count': items.length } : undefined} aria-label={t('mainNav')}>
       {items.map(item => {
         if (typeof item !== 'string') {
@@ -347,15 +350,15 @@ export default function App() {
           {id === 'commander' && pending > 0 && <b class="nav-count" aria-label={t('approvalsPending', { pending })}>{pending}</b>}
         </button>;
       })}
-    </nav>;
-  };
+    </nav>
+  );
 
   return <div class={'app' + shellMode(tab)
     + (mobile ? ' is-mobile' : '') + (native ? ' desktop-shell' : '')} data-wallpaper={Boolean(wallpaper)}>
     <a href="#main" class="skip-link" onClick={event => { event.preventDefault(); document.getElementById('main')?.focus(); }}>{t('skip')}</a>
     <header class={native ? 'top native-top' : 'top'} onMouseDown={e => titleMouse(e, 'drag')} onDblClick={e => titleMouse(e, 'maximize')}>
       <a class="brand" href="#topology"><img src="/pick.svg" alt=""/><b>Hyper <span>ADE</span></b><small>v1.0.0</small></a>
-      {!mobile && nav()}
+      {!mobile && nav}
       <div class="top-right">
         {showShortcut && <button type="button" class="chip" aria-haspopup="dialog" aria-keyshortcuts="Control+k Meta+k"
           title={t('commandPalette')} aria-label={t('commandPalette')} onClick={() => setPalette(true)}>
@@ -386,7 +389,7 @@ export default function App() {
     <main id="main" tabIndex={-1}>
         {waiting && !switching && <button class="approval-jump" type="button" onClick={() => jumpToApproval(waiting)}>{t('waiting')}</button>}
         {(modeError || themeError) && <Notice error>{modeError || themeError}</Notice>}
-        {notice && !demo && <Notice>{notice}</Notice>}
+        {notice && !demo && <Notice>{notice} <button type="button" class="chip" onClick={() => setNotice('')}>{t('close')}</button></Notice>}
         {meshError && <div class="row wrap"><Notice error>{meshError}</Notice><button type="button" onClick={() => void refreshMesh()}>{t('reconnect')}</button></div>}
         {switching ? <Notice>{t('switching')}</Notice> : opening ? null : <ViewBoundary key={`${tab}:${epoch}`}>
           {Active ? <Active {...setupActions}/>
@@ -394,12 +397,12 @@ export default function App() {
             : <Notice>{t('tabUnavailable')}<a href="#topology">{t('backMap')}</a></Notice>}
         </ViewBoundary>}
     </main>
-    {mobile && nav(true)}
+    {mobile && nav}
     {inbox && ready && !demo && !switching &&
       <DecisionInbox revision={pending} localSetup={localSetup} onCount={notifyCount} close={() => setInbox(false)}/>}
     {palette && !switching &&
       <CommandPalette close={() => setPalette(false)} chooseTheme={chooseTheme} disabled={!ready || themeBusy}
-        setup={canAdd ? setupActions : undefined} slots={navSlots}/>}
+        setup={canAdd ? setupActions : undefined} slots={items}/>}
     {canAdd && <>
       {!onboarded && <OnboardingModal open={!dialog && !inbox} onComplete={finishOnboarding} disabled={themeBusy} chooseTheme={chooseTheme}
         onAddCompute={setupActions.onAddCompute} onOpenPair={setupActions.onOpenPair}/>}

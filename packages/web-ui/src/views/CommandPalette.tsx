@@ -1,7 +1,6 @@
 import { lazy } from '../kit';
 import { useEffect, useRef, useState } from 'preact/hooks';
-import type { SetupActions } from '../App';
-import type { extensionSlots } from '../extensions';
+import type { navLayout, SetupActions } from '../App';
 import { t } from '../i18n';
 import { readThreads } from '../routeApi';
 import { getCommanderBusy, getState, selectCommander, useStore, type KnownNode, type Selection } from '../state';
@@ -12,7 +11,7 @@ import './commandPalette.css';
 
 const GlobalSearchModal = lazy(() => import('./GlobalSearchModal'));
 type Command = { label: string; run: () => void; keywords?: string; keepOpen?: boolean };
-type Props = SwitchProps & { close: () => void; setup?: SetupActions; slots: ReturnType<typeof extensionSlots> };
+type Props = SwitchProps & { close: () => void; setup?: SetupActions; slots: ReturnType<typeof navLayout> };
 
 export function matchCommands(commands: Command[], query: string) {
   const compact = (s: string) => s.toLowerCase().replace(/\s/g, '');
@@ -72,7 +71,10 @@ export function commandsFor(nodes: KnownNode[], selection: Selection, recent: Th
   }
   add(t('settings'), () => { location.hash = '#settings'; });
   add(t('paletteModules'), () => { location.hash = '#settings/extensions'; });
-  for (const { key, ext, slot } of slots) add(slot.label || ext.name, () => { location.hash = '#' + key; });
+  for (const item of slots) {
+    if (typeof item === 'string') add(t(item), () => { location.hash = '#' + item; }, item);
+    else add(item.slot.label || item.ext.name, () => { location.hash = '#' + item.key; });
+  }
   if (!busy) for (const row of recent) {
     add(t('paletteRecent', { title: row.title || t('untitled') }),
       () => open({ ...selection, thread: row.id, workspace: row.id === selection.thread ? selection.workspace : '', intent: 'chat' }));

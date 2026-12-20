@@ -1,6 +1,6 @@
 import { t } from './i18n';
 import { useSyncExternalStore } from './kit';
-import { controlTurn, errorText, frameEvents, readExtensions, readMesh, readTheme, readThread, recoverSession, toggleDemo, watchEvents } from './api';
+import { apiFetch, controlTurn, errorText, frameEvents, readExtensions, readMesh, readTheme, readThread, recoverSession, toggleDemo, watchEvents } from './api';
 import { loadFleetSeats, pickFleetSeat, reconcileFleetSeats, saveFleetSeats, swapFleetSeatsState, togglePinSeatState } from './fleetSeats';
 import { hasAvailableAgents, isAvailableAgent } from './onboarding';
 import type { FleetSeatsState } from './fleetSeats';
@@ -110,6 +110,23 @@ export const getState = () => current;
 export const nodeIsOnline = (node: Pick<MeshNode, 'online'>) => node.online === true;
 export const nodeAvailability = (node: Pick<MeshNode, 'online'>) =>
   node.online === true ? t('online') : node.online === false ? t('offline') : t('unknown');
+
+const localSession = (s: State) => s.mesh?.local_setup === true && !s.demo && !s.mesh.demo_mode && !s.switching;
+export const mobileSnapshot = (s: State) => localSession(s) && s.connection === 'live' && !s.meshError ? s.mesh : undefined;
+
+// A paired peer (including a reverse compute tunnel) is not a phone listener.
+export async function mobileIngress(signal: AbortSignal): Promise<'unknown' | 'ready' | 'standbyLink' | 'offline'> {
+  const mesh = mobileSnapshot(current);
+  if (!mesh || signal.aborted) return 'unknown';
+  if ('reachable_from_phone' in mesh && mesh.reachable_from_phone === true) return 'ready';
+  const tunnel = await apiFetch<{ demo_mode: boolean; config?: { enabled: boolean }; listener_running: boolean }>(
+    '/api/onboarding/cloudflare', { signal });
+  if (signal.aborted || mesh !== mobileSnapshot(current) ||
+      tunnel.demo_mode !== false || typeof tunnel.config?.enabled !== 'boolean') return 'unknown';
+  if (!tunnel.config.enabled) return 'standbyLink';
+  return tunnel.listener_running === true ? 'ready' : tunnel.listener_running === false ? 'offline' : 'unknown';
+}
+
 export function observedRunning(state: State, key: string) {
   const live = state.threads.get(key);
   if (live?.redirect) return false;
@@ -290,7 +307,11 @@ async function loadMesh(controller: AbortController, request: number) {
     applyMesh(value, undefined, Math.round(performance.now() - start));
     return value;
   } catch (error) {
-    if (request === meshRead) update({ meshError: errorText(error) });
+    if (request === meshRead) {
+      const message = errorText(error);
+      const network = /^(?:TypeError: )?(?:Failed to fetch|Fetch failed|Load failed|Network request failed|Network ?Error(?: when attempting to fetch resource)?)\.?$/i;
+      update({ meshError: network.test(message) ? t('meshFailed') : message });
+    }
   } finally {
     if (request === meshRead) {
       meshInFlight = undefined;
@@ -686,10 +707,32 @@ export function subscribePeerPaired(listener: (peer: PairedPeer, seq: number) =>
 export const deferredListeners = new Set<(event: AgentEvent) => void>();
 
 export function connectEvents(epoch: number) {
-  const active = () => current.epoch === epoch && !current.switching;
   const abort = new AbortController();
+  const active = () => !abort.signal.aborted && current.epoch === epoch && !current.switching;
   const replayReads = new Map<string, Promise<ThreadDetail | void>>();
-  let disconnects = 0;
+  let disconnects = 0, renewing = false;
+  const renew = async () => {
+    if (renewing || !active() || !localSession(current)) return;
+    renewing = true;
+    try { await recoverSession(); }
+    catch { /* Leave retries to the stream's backoff. */ }
+    finally { renewing = false; }
+  };
+  // The stream callback reports liveness only. Match the existing same-origin
+  // request in WebView2; never open a second stream or intercept global fetch.
+  let auth: PerformanceObserver | undefined;
+  if (typeof window !== 'undefined' && typeof window.PerformanceObserver === 'function' && localSession(current)) {
+    auth = new window.PerformanceObserver(batch => {
+      if (!active() || current.connection === 'live') return;
+      for (const entry of batch.getEntries() as PerformanceResourceTiming[]) {
+        if (entry.initiatorType === 'fetch' && entry.responseStatus >= 400 && entry.name.split('?')[0] === location.origin + '/api/events') {
+          disconnects = 0;
+          if (entry.responseStatus === 401) void renew();
+        }
+      }
+    });
+    auth.observe({ entryTypes: ['resource'] });
+  }
   const close = watchEvents((event, replay) => {
     if (!active()) return;
     const { type, node_id: node, adapter_id: adapter, thread_id: thread } = event;
@@ -736,7 +779,7 @@ export function connectEvents(epoch: number) {
     if (live) disconnects = 0;
     else {
       flushDeltas();
-      if (++disconnects === 3) void recoverSession();
+      if (++disconnects % 3 === 0) void renew();
     }
     update({ connection: live ? 'live' : 'offline' });
   }, async (signal, continuous) => {
@@ -747,7 +790,7 @@ export function connectEvents(epoch: number) {
     await recoverThreads(signal, continuous);
     return mesh.event_cursor;
   }, current.mesh?.event_cursor);
-  return () => { close(); abort.abort(); clearDeltas(); };
+  return () => { abort.abort(); auth?.disconnect(); close(); clearDeltas(); };
 }
 
 export async function refreshThread(target: AgentTarget, id: string, epoch: number, signal: AbortSignal, retry = 0) {

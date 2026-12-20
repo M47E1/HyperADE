@@ -44,7 +44,7 @@ export const DesktopCloud = memo(function DesktopCloud({ data, onPair, onSelectH
             <line className="cloud-sector-rule" x1="352" y1="24" x2="352" y2="408"/>
             <line className="cloud-sector-rule" x1="608" y1="24" x2="608" y2="408"/>
             <text className="cloud-sector-lbl" x="24" y="416">{t('sectorA')} {data.local?.name ?? t('localTag')}</text>
-            <text className="cloud-sector-lbl" x="480" y="28" textAnchor="middle">{t('backbone')} {data.singleNode ? t('coreTag') : 'TAILSCALE'}</text>
+            <text className="cloud-sector-lbl" x="480" y="28" textAnchor="middle">{t('backbone')} {by.ts.label}</text>
             <text className="cloud-sector-lbl" x="936" y="416" textAnchor="end">{t('sectorB')} {data.remotes[0]?.name ?? t('remoteTag')}</text>
           </>}
         </g>
@@ -97,7 +97,7 @@ export const DesktopCloud = memo(function DesktopCloud({ data, onPair, onSelectH
         </g>
       </svg>
       <div className="net-cue">
-        <span className="net-label"><i/><strong>{polar ? t('fleetMesh') : data.singleNode ? t('localCore') : 'Tailscale'}</strong> {tsLink}</span>
+        <span className="net-label"><i/><strong>{polar ? t('fleetMesh') : by.ts.label}</strong> {tsLink}</span>
         <span>{polar ? t('cloudHint') : t('selectAgent')}</span>
       </div>
       {selectedNode && <div className="cloud-popover" role="region" aria-label={t('nodeInfo')}>
