@@ -2343,12 +2343,12 @@ class RoomRunnerTests(unittest.TestCase):
     def test_exact_page_boundary_and_clamping(self):
         self.room()
         with self.hub.store.transaction() as db:
-            for n in range(101):
+            for n in range(201):
                 rooms.append_message(db, self.rid, root_id="pages", kind="system", body=str(n))
         path = self.path + "/messages"
         self.assertEqual(len(self.api("GET", path + "?limit=-3")["messages"]), 1)
         first = self.api("GET", path + "?limit=999")
-        self.assertEqual(len(first["messages"]), 100)
+        self.assertEqual(len(first["messages"]), 200)
         self.assertTrue(first["has_more"])
         last = self.api("GET", path + "?limit=1&before_id=" + str(first["messages"][-1]["id"]))
         self.assertFalse(last["has_more"])
@@ -2593,7 +2593,7 @@ class RoomRunnerTests(unittest.TestCase):
         for path in (self.path, self.seat_path(a)):
             self.api("DELETE", path, {"fake": True}, 400)
             self.api("DELETE", path + "?force=1", status=400)
-        for query in ("?limit=9&limit=8", "?status=paused", "?limit=NaN", "?bogus=x"):
+        for query in ("?limit=9&limit=8", "?status=deleted", "?limit=NaN", "?bogus=x"):
             self.api("GET", query, status=400)
         for path in ("/../rooms", "/%2e%2e", "/abc%2Ftasks", self.path + "?force=1",
                      self.path + "/tasks?limit=8", self.path + "/messages?before_id=0"):

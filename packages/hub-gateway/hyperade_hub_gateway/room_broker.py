@@ -63,6 +63,13 @@ def _require_visible(room):
         raise AdapterError(403, "blind_phase_isolated", "Peer messages are isolated during blind collection")
 
 
+def effective_seat(seat):
+    """A read-only seat uses its source even for legacy rows with a checkout."""
+    if seat["permission_tier"] == "read_only":
+        return dict(seat, worktree_task_id=None, worktree_branch=None)
+    return seat
+
+
 def _peers(db, room_id):
     now = time()
     peers = []
@@ -367,6 +374,7 @@ class RoomBroker:
                 with self._cv:
                     self._revision += 1
                     self._cv.notify_all()
+                self._hub.room_runner.updated(scope.room_id, "message.sent")
                 return result
         except rooms.RoomError as exc:
             raise AdapterError(exc.status, exc.code, str(exc)) from None
@@ -395,7 +403,8 @@ class RoomBroker:
                     if prepared is None:
                         task_id, task_epoch = _work_target(db, scope, args)
                     elif local is not self._hub.local or any(seat[k] != original[k] for k in (
-                            "node_id", "adapter_id", "workspace_id", "worktree_task_id", "worktree_branch")):
+                            "node_id", "adapter_id", "workspace_id", "worktree_task_id", "worktree_branch",
+                            "permission_tier")):
                         raise made.BindingChanged()
                     check_files = prepared is None and (paths is not None or (
                         claim and context["is_local_embedded"] and _has_prior_binding(db, task_id, seat)))
@@ -426,11 +435,12 @@ class RoomBroker:
                         scope.task_epochs.pop(task_id, None)
                     else:
                         scope.task_epochs[task_id] = task["epoch"]
+                    self._hub.room_runner.work_committed(scope, action, task, task_epoch)
                     for key in ("title", "description", "result_summary"):
                         if task.get(key):
                             task[key] = scope.text(task[key])
                     return {"task": task, "artifacts": artifacts}
-            prepared = prepare_room_artifacts(local, original, task_id, paths)
+            prepared = prepare_room_artifacts(local, effective_seat(original), task_id, paths)
 
     def _edges(self, db, ticket, scope, ids, pending, expires):
         # The DDL shares an edge across concurrent calls waiting for the same message.
