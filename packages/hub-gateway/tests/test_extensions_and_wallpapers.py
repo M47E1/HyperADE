@@ -16,7 +16,7 @@ from hyperade_artifact_sandbox import SVG_CSP
 from hyperade_hub_gateway.gateway import Gateway
 from hyperade_hub_gateway.local import UnavailableNode
 from hyperade_hub_gateway.remote import PREFIX, RemoteNode
-from hyperade_hub_gateway.server import GatewayServer
+from hyperade_hub_gateway.server import GatewayServer, Handler
 from hyperade_hub_gateway.theme import DEFAULT_THEME, ThemeStore
 from hyperade_node_agent import NodeApp, NodeServer
 from hyperade_mesh_auth import format_public_key
@@ -244,6 +244,20 @@ def register_hub(ctx):
             self.assertTrue((hub.data / "ext" / clean.name / "closed").is_file())
 
     def test_demo_hides_manifest_and_rejects_extensions_before_dispatch(self):
+        drained = []
+
+        class RecordingHandler(Handler):
+            def _drain_reject(self, *args, **kwargs):
+                stream = self.rfile
+
+                def read(size):
+                    data = stream.read(size)
+                    drained.append((self.path, data))
+                    return data
+
+                with patch.object(self, "rfile", SimpleNamespace(read=read)):
+                    super()._drain_reject(*args, **kwargs)
+
         with tempfile.TemporaryDirectory() as tmp:
             hub = Gateway(data_dir=tmp, local_node=UnavailableNode(), ext_dirs=(SAMPLE,))
             with running(GatewayServer(("127.0.0.1", 0), hub, token=TOKEN)) as server:
@@ -259,14 +273,19 @@ def register_hub(ctx):
                 status, _, raw = request(port, "GET", listing)
                 self.assertEqual((status, json.loads(raw)), (200, []))
                 self.assertEqual(request(port, "GET", hub_ext + "ping", auth=False)[0], 401)
-                with (patch.object(hub.extensions, "dispatch") as dispatch,
+                with (patch.object(server, "RequestHandlerClass", RecordingHandler),
+                      patch.object(hub.extensions, "dispatch") as dispatch,
                       patch.object(hub.local, "request") as local_request):
-                    for method, path in (("GET", hub_ext + "ping"), ("POST", hub_ext + "echo"),
-                                         ("GET", node_ext), ("POST", node_ext), ("GET", remote_ext),
-                                         ("POST", remote_ext), ("GET", assets)):
-                        with self.subTest(method=method, path=path):
-                            status, _, raw = request(port, method, path, {"echo": 1} if method == "POST" else None)
-                            self.assertEqual((status, json.loads(raw)), (409, {"error": "extensions_disabled_in_demo"}))
+                    gets = (hub_ext + "ping", node_ext, remote_ext, assets)
+                    posts = (hub_ext + "echo", node_ext, remote_ext) * 3
+                    payload = {"echo": 1}
+                    expected = (409, {"error": "extensions_disabled_in_demo"})
+                    for method, paths, body in (("GET", gets, None), ("POST", posts, payload)):
+                        for path in paths:
+                            with self.subTest(method=method, path=path):
+                                status, _, raw = request(port, method, path, body)
+                                self.assertEqual((status, json.loads(raw)), expected)
+                    self.assertEqual(drained, [(path, json.dumps(payload).encode()) for path in posts])
                     dispatch.assert_not_called()
                     local_request.assert_not_called()
                 hub.toggle_demo(False)

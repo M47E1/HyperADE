@@ -839,6 +839,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not loop or scoped is not None:
                     return self._deny(403, "local_setup_only")
                 if hub.demo_mode:
+                    self._drain_reject()
                     return self._deny(409, "extensions_disabled_in_demo")
                 if url.query or path != url.path:
                     return self._deny(400, "invalid_request")
@@ -854,6 +855,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not loop or scoped is not None:
                     return self._deny(403, "local_setup_only")
                 if hub.demo_mode:
+                    self._drain_reject()
                     return self._deny(409, "setup_disabled_in_demo")
                 if not self._primary_local(peer):
                     return self._deny(403, "local_setup_only")
@@ -910,6 +912,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self._send(hub.ephemeral.exec_command(ephem_exec[1], exec_body))
             if share := OUTBOX_NOTIFY.fullmatch(path):
                 if hub.demo_mode:
+                    self._drain_reject()
                     return self._deny(403, "outbox_disabled_in_demo")
                 if not loop or scoped is not None or not self._primary_local(peer) or self._mobile():
                     return self._deny(403, "drop_notify_local_only")
@@ -924,6 +927,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self._send(hub.notify_drop_share(*share.groups()))
             if re.fullmatch(r"/api/nodes/[a-z0-9][a-z0-9_-]{0,31}" + AGENT_MANAGEMENT.pattern, path):
                 if hub.demo_mode and not tunnel:
+                    self._drain_reject()
                     return self._deny(409, "setup_disabled_in_demo")
                 if not loop or scoped is not None:
                     return self._deny(403, "local_setup_only")
@@ -1103,6 +1107,8 @@ class Handler(BaseHTTPRequestHandler):
         parts = path.split("/", 5)
         node_extension = len(parts) >= 5 and parts[1:3] == ["api", "nodes"] and parts[4] == "ext"
         if path.startswith(("/api/ext/", "/api/ext-assets/")) or node_extension:
+            if hub.demo_mode:
+                self._drain_reject()
             hub.require_live_extensions()
         if method == "GET":
             if path == "/api/events":
@@ -1199,6 +1205,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(reply(hub.theme_store.preferences(payload)))
         if method == "POST" and path in ("/api/notify/config", "/api/notify/test"):
             if hub.demo_mode:
+                self._drain_reject()
                 return self._deny(409, "notify_disabled_in_demo")
             if url.query:
                 raise ValueError("Unexpected notification query")
@@ -1234,6 +1241,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(hub.second_look(*sl_match.groups(), raw, expected_epoch=epoch))
         if method == "POST" and path in _HANDOFF:
             if scoped is not None or hub.demo_mode:
+                self._drain_reject()
                 return self._deny(403, "forbidden")
             if url.query or url.path != path:
                 raise ValueError("Unexpected handoff target")
