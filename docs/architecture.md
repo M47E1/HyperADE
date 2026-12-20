@@ -114,7 +114,9 @@ SQLite v16 adds policy fields to tasks and room seats and a `worktree_slots` tab
 
 ### Project Beacon
 
-- **BEACON-1 · Verify.** T3 loopback owner only. `PUT /api/verify-profiles` requires explicit `argv` (`null` or `[]` deletes); `0 < timeout_s <= 600` (default 120). Profiles stay in private `<data_dir>/verify-profiles.json`. `GET /api/verify-profiles?workspace_id=…&adapter_id=…&thread_id=…` includes the two-round breaker, persisted per thread in `verify-state.json` until a green pass or explicit reset. `POST /api/nodes/{node}/agents/{adapter}/verify` returns redacted output or resets without running (`thread_id`, `reset_only: true`).
+- **BEACON-1 · Verify.** T3 loopback owner only. `PUT /api/verify-profiles` requires explicit `argv` (`null` or `[]` deletes); `0 < timeout_s <= 600` (default 120). Profiles stay in private `<data_dir>/verify-profiles.json`. `POST /api/nodes/{node}/agents/{adapter}/verify` returns redacted output or resets without running (`thread_id`, `reset_only: true`).
+  - For a thread, POST reports the current zero-based round. Before returning `retry_turn`, the Hub saves `round_idx + 1` in `verify-state.json`. `GET /api/verify-profiles?workspace_id=…&adapter_id=…&thread_id=…` reports that next round. Round 2 can verify the second repair but never issues a third prompt.
+  - The 256-entry LRU never evicts a broken circuit. Only a green result or explicit reset clears it. If a new failure cannot be recorded, the Hub returns `409 verify_state_full` without changing the file or issuing a repair prompt.
 - **BEACON-2 · Usage and handoff.** Thread detail can include `usage_summary` (reported metrics only; absent token counts show N/A) and `quota_hint`. Commander offers handoff review only for an online suggestion; otherwise the quota notice remains.
 - **BEACON-3 · Live preview.** Live direct desktop loopback HTML allows `frame-src 'self' http://127.0.0.1:*` for `LivePreviewDrawer`. Its sandboxed iframe connects directly to a worktree slot (`port_base` through `port_base + 9`), without a Hub proxy. Sharing sends only the validated URL and optional note.
 

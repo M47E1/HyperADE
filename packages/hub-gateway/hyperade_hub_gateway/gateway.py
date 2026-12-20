@@ -1241,7 +1241,7 @@ class Gateway(SetupOnboarding):
                     with self.store.transaction() as db:
                         metrics = db.execute("""SELECT payload_json FROM events
                                                 WHERE node_id=? AND adapter_id=? AND thread_id=? AND node_generation=?
-                                                  AND type='turn.metrics' ORDER BY seq ASC LIMIT 500""", key).fetchall()
+                                                  AND type='turn.metrics' ORDER BY seq ASC""", key).fetchall()
             if not self.demo_mode and not self.closed.is_set() and self._node(node_id, False) is node:
                 if rest:
                     detail = {"id": thread, **data}

@@ -37,9 +37,10 @@ export const resetVerifyRounds = (target: AgentTarget, workspace_id: string, thr
   post<{ ok: true; round_idx: 0; circuit_broken: false }>(agentPath(target) + '/verify',
     { workspace_id, thread_id, reset_only: true }, signal);
 
-export const verifyLocked = (roundIdx: number, result?: VerifyRunResponse) =>
+export const verifyLocked = (roundIdx: number, result?: VerifyRunResponse, circuitBroken = false) =>
+  Boolean(circuitBroken) ||
   result?.next_step === 'circuit_broken_needs_human' ||
-  (result?.next_step !== 'verified_green' && Math.max(roundIdx, result?.round_idx ?? 0) >= 2);
+  (Boolean(result) && result?.next_step !== 'verified_green' && Math.max(roundIdx, result?.round_idx ?? 0) >= 2);
 
 export function parseVerifyArgv(raw: string): string[] | null {
   const value = raw.trim();

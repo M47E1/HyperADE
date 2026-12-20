@@ -15,6 +15,7 @@ export default {
   "verifyInvalidCwd": "This working directory is not allowed for verification.",
   "verifyMissing": "Save a verification profile first.",
   "verifyExecFailed": "Could not start the verification command.",
+  "verifyStateFull": "Too many locked verification threads. Reset a resolved thread first.",
   "verifyInvalid": "Check the command and timeout.",
   "slotPreviewTitle": "Worktree preview",
   "slotPreviewPort": "Slot port",

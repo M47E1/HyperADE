@@ -36,7 +36,8 @@ function mount(ctx, fn) {
   let tree;
   function Probe() { tree = fn(); return null; }
   const paint = () => { act(() => render(h(Probe), root)); return tree; };
-  ctx.after(() => act(() => render(null, root)));
+  paint.unmount = () => act(() => render(null, root));
+  ctx.after(paint.unmount);
   paint();
   return paint;
 }
@@ -95,11 +96,17 @@ test('verify reads and saves the profile, runs only saved argv, shows green and 
     input(paint(), 1, value);
     assert.ok(button(paint(), 'Save profile').disabled);
   }
-  assert.equal(find(paint(), 'input')[1].step, 'any');
-  input(paint(), 1, '2.5');
-  await click('Save profile');
-  assert.deepEqual(calls.at(-1), ['/api/verify-profiles', 'PUT', { workspace_id: 'w 1', argv: ['pytest', '-q'], timeout_s: 2.5 }]);
-  assert.equal(find(paint(), 'input')[1].value, '2.5');
+  const timeout = find(paint(), 'input')[1];
+  assert.equal(timeout.min, undefined);
+  assert.equal(timeout.step, 'any');
+  for (const value of ['2.5', '0.05']) {
+    input(paint(), 1, value);
+    await click('Save profile');
+    assert.deepEqual(calls.at(-1), ['/api/verify-profiles', 'PUT', {
+      workspace_id: 'w 1', argv: ['pytest', '-q'], timeout_s: Number(value),
+    }]);
+    assert.equal(find(paint(), 'input')[1].value, value);
+  }
   await click('Run verify');
   assert.deepEqual(calls.at(-1), ['/api/nodes/desk/agents/codex/verify', 'POST', { workspace_id: 'w 1', round_idx: 0, max_rounds: 2 }]);
   assert.match(text(paint()), /VERIFIED.*124 ms.*Exit 0/);
@@ -145,6 +152,45 @@ test('a reloaded thread stays locked until the Hub accepts its reset-only reques
   assert.equal(props.circuitBroken, false);
   assert.equal(props.result, undefined);
   assert.doesNotMatch(text(paint()), /NEEDS HUMAN|Reset round counter/);
+});
+
+test('reopening after each repair restores the next attempt without locking before the third failure', async ctx => {
+  const persisted = { round_idx: 0, circuit_broken: false };
+  const { paint, click, props, calls, repairs } = await verify(ctx, () => {
+    const idx = persisted.round_idx;
+    if (idx < 2) persisted.round_idx++;
+    else persisted.circuit_broken = true;
+    return { ...green, exit_code: 1, round_idx: idx, next_step: idx < 2 ? 'retry_turn' : 'circuit_broken_needs_human',
+      repair_prompt: idx < 2 ? 'fix ' + idx : null };
+  }, 't', persisted);
+  async function reopen() {
+    paint.unmount();
+    Object.assign(props, { roundIdx: 0, circuitBroken: false, result: undefined });
+    paint();
+    await flush();
+    assert.deepEqual(calls.at(-1), ['/api/verify-profiles?workspace_id=w+1&adapter_id=codex&thread_id=t', 'GET', undefined]);
+    assert.equal(props.roundIdx, persisted.round_idx);
+    assert.equal(props.circuitBroken, persisted.circuit_broken);
+  }
+  for (const idx of [0, 1]) {
+    await click('Run verify');
+    assert.equal(calls.at(-1)[2].round_idx, idx);
+    assert.equal(props.result.round_idx, idx);
+    assert.deepEqual(persisted, { round_idx: idx + 1, circuit_broken: false });
+    await click('Send repair to thread');
+    await reopen();
+    assert.doesNotMatch(text(paint()), /NEEDS HUMAN/);
+    assert.ok(button(paint(), 'Reset round counter'));
+  }
+  assert.deepEqual(repairs, [['fix 0', 1], ['fix 1', 2]]);
+  await click('Run verify');
+  assert.equal(calls.at(-1)[2].round_idx, 2);
+  assert.deepEqual(persisted, { round_idx: 2, circuit_broken: true });
+  assert.match(text(paint()), /NEEDS HUMAN/);
+  assert.equal(button(paint(), 'Send repair to thread'), undefined);
+  await reopen();
+  assert.match(text(paint()), /NEEDS HUMAN/);
+  assert.equal(button(paint(), 'Send repair to thread'), undefined);
 });
 
 test('two confirmed repair turns only, then human reset even if a retry is suggested again', async ctx => {
@@ -230,7 +276,17 @@ test('Commander restores the header, retains per-thread results and counts only 
   thread = 'b';
   const second = paint().modal;
   assert.equal(second.roundIdx, 1);
-  act(() => { second.onSyncState(1, true); });
+  act(() => { second.onSendRepair('repair again', 2); pending.delivered(); });
+  const waiting = paint();
+  assert.equal(waiting.modal.roundIdx, 2);
+  assert.equal(waiting.modal.result, undefined);
+  assert.doesNotMatch(text(waiting.header), /NEEDS HUMAN/);
+  act(() => { waiting.modal.onResult({ ...green, round_idx: 2 }); });
+  const passed = paint();
+  assert.match(text(passed.header), /VERIFIED/);
+  assert.equal(passed.modal.roundIdx, 0);
+  assert.equal(passed.modal.circuitBroken, false);
+  act(() => { passed.modal.onSyncState(1, true); });
   const locked = paint();
   assert.match(text(locked.header), /NEEDS HUMAN/);
   act(() => { locked.modal.onReset(); });
@@ -249,6 +305,7 @@ test('verify maps Hub error codes instead of showing raw details or a stale succ
   for (const [status, error, key] of [
     [403, 'owner_loopback_required', 'verifyOwnerOnly'], [403, 'invalid_verify_cwd', 'verifyInvalidCwd'],
     [404, 'verify_profile_not_found', 'verifyMissing'], [400, 'verify_exec_failed', 'verifyExecFailed'],
+    [409, 'verify_state_full', 'verifyStateFull'],
     [400, 'invalid_request', 'verifyInvalid'],
   ]) {
     response = Response.json({ error, message: 'raw detail' }, { status });
@@ -271,9 +328,9 @@ test('Commander offers a quota handoff on live errors and idle reloads, with the
   const { alert } = await import(await moduleUrl('views/CommanderView.tsx', deps, src => [
     "import { t } from '../i18n'; import { agentDisplay } from '../types';",
     src.slice(src.indexOf('function isOfflineError('), src.indexOf('function threadListStatus(')),
-    "export function alert(onOpenHandoff, quota_hint, {error, running=false, demo=false, thread='t'}={}) {",
+    "export function alert(onOpenHandoff, quota_hint, {error, running=false, demo=false, thread='t', online}={}) {",
     "const live={error,detail:{quota_hint,title:'Title'}}, target={node:'desk',adapter:'codex'}, busy=false;",
-    "const node={adapters:[{id:'other',online:false},{id:'opencode',online:true}]}, offlineHint='offline';",
+    "const node={online,adapters:[{id:'other',online:false},{id:'opencode',online:true}]}, offlineHint='offline';",
     "const activeWorkspaceId='w', activeWorkspaceName='Workspace', listedThread=null;",
     src.slice(src.indexOf('  const openHandoff ='), src.indexOf('  const globalSearchButton =')),
     'return threadAlert; }',
@@ -282,6 +339,9 @@ test('Commander offers a quota handoff on live errors and idle reloads, with the
   const show = (hint, options) => alert(value => { sent = value; }, hint, options);
   const quota = { is_quota_error: true, suggested_adapters: ['other', 'opencode'] };
   for (const options of [{ error: '429' }, {}]) {
+    const offline = show(quota, { ...options, online: false });
+    assert.match(text(offline), options.error ? /429/ : /rate limit/);
+    assert.equal(find(offline, 'button').length, 0);
     const bar = show(quota, options);
     assert.match(text(bar), options.error ? /429/ : /rate limit/);
     button(bar, 'Handoff → OpenCode').onClick();

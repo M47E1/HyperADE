@@ -12,6 +12,7 @@ function verifyError(error: unknown) {
     case 'invalid_verify_cwd': return t('verifyInvalidCwd');
     case 'verify_profile_not_found': return t('verifyMissing');
     case 'verify_exec_failed': return t('verifyExecFailed');
+    case 'verify_state_full': return t('verifyStateFull');
     case 'invalid_request': return t('verifyInvalid');
     default: return errorText(error);
   }
@@ -35,7 +36,7 @@ export default function VerifyModal({ target, workspaceId, threadId, roundIdx, c
   const seconds = Number(timeout || 120);
   const valid = !!argv?.length && Number.isFinite(seconds) && seconds > 0 && seconds <= 600;
   const saved = !!profile && seconds === profile.timeout_s && JSON.stringify(argv) === JSON.stringify(profile.argv);
-  const locked = verifyLocked(roundIdx, result) || Boolean(circuitBroken);
+  const locked = verifyLocked(roundIdx, result, circuitBroken);
 
   function populate(next: VerifyProfile | null) {
     setProfile(next);
@@ -90,7 +91,7 @@ export default function VerifyModal({ target, workspaceId, threadId, roundIdx, c
         <input value={raw} disabled={busy} placeholder='["pytest", "-q"]' onInput={e => setRaw(e.currentTarget.value)}/>
       </label>
       <label class="field">{t('verifyTimeout')}
-        <input type="number" min="0.1" max="600" step="any" placeholder="120" disabled={busy}
+        <input type="number" max="600" step="any" placeholder="120" disabled={busy}
           value={timeout} onInput={e => setTimeoutValue(e.currentTarget.value)}/>
       </label>
       {raw.trim() && !valid && <span role="alert">{t('verifyInvalid')}</span>}

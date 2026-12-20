@@ -22,7 +22,7 @@ EMPTY = {"round_idx": 0, "circuit_broken": False}
 
 
 @contextmanager
-def _records(hub, name):
+def _records(hub, name, *, protect=None):
     path = hub.data / name
     with hub._verify_lock:
         hub._instance_lock.verify_dir(hub.data)
@@ -37,9 +37,15 @@ def _records(hub, name):
         # Entries are replaced, never mutated. Order records LRU touches too.
         before = list(rows.items())
         yield rows
-        if name == STATE:
-            while len(rows) > 256:
-                del rows[next(iter(rows))]
+        if name == STATE and len(rows) > 256:
+            for old, state in list(rows.items()):
+                if old == protect or (isinstance(state, dict) and state.get("circuit_broken")):
+                    continue
+                del rows[old]
+                if len(rows) <= 256:
+                    break
+            else:
+                raise AdapterError(409, "verify_state_full", "Too many circuit-broken verify threads")
         if before != list(rows.items()):
             hub._instance_lock.verify_dir(hub.data)
             write_private(path, encode_json(rows))
@@ -137,13 +143,14 @@ def run(hub, app, adapter, wid, body):
     except OSError:
         raise AdapterError(400, "verify_exec_failed", "Cannot execute verification") from None
     # A concurrent failure may have advanced the breaker while the process ran.
-    with (_records(hub, STATE) if key is not None else nullcontext({})) as rows:
+    with (_records(hub, STATE, protect=key) if key is not None else nullcontext({})) as rows:
         for entry in (saved, rows.pop(key, EMPTY)):
             idx = max(idx, entry["round_idx"], limit if entry["circuit_broken"] else 0)
         step = decide_next_step(result.exit_code, result.timed_out, idx, limit)
         if key is not None and step != "verified_green":
             broken = step == "circuit_broken_needs_human"
-            rows[key] = dict(round_idx=limit if broken else idx, circuit_broken=broken)
+            next_round = limit if broken else idx + 1
+            rows[key] = dict(round_idx=next_round, circuit_broken=broken)
     prompt = format_repair_prompt(result, idx + 1, limit) if step == "retry_turn" else None
     return dict(exit_code=result.exit_code, timed_out=result.timed_out, duration_ms=result.duration_ms,
                 output_tail=result.output_tail, next_step=step, repair_prompt=prompt, round_idx=idx, max_rounds=limit)

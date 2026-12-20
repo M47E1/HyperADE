@@ -203,23 +203,28 @@ class BeaconRoutes(unittest.TestCase):
 
     def test_thread_breaker_persists_across_switch_and_reset(self):
         profile = self.api("PUT", PROFILES, PUT)
-        thread = dict(WS, thread_id="t")
+        thread = dict(WS, thread_id="t", round_idx=0)
         query = GET + "&adapter_id=codex&thread_id=t"
         empty = dict(profile, round_idx=0, circuit_broken=False)
         self.assertEqual(self.api("GET", query), empty)
         self.assertEqual(self.api("GET", GET + "&adapter_id=codex"), profile)
         failed = VerifyResult(False, 1, False, 3, "failure", False, ("tool",))
         with patch.object(verify, "run_verify", return_value=failed) as run:
-            self.api("POST", RUN, dict(thread, round_idx=1))
-            self.assertEqual(self.api("POST", RUN, thread)["round_idx"], 1)
-            self.assertEqual(self.api("POST", RUN, dict(thread, round_idx=2))["next_step"],
-                             "circuit_broken_needs_human")
+            # Simulate a freshly opened client sending zero on every attempt.
+            for idx in (0, 1):
+                result = self.api("POST", RUN, thread)
+                self.assertEqual((result["round_idx"], result["next_step"]), (idx, "retry_turn"))
+                self.assertIn(f"round {idx + 1}/2", result["repair_prompt"])
+                self.assertEqual(self.api("GET", query), dict(profile, round_idx=idx + 1, circuit_broken=False))
+            result = self.api("POST", RUN, thread)
+            self.assertEqual((result["round_idx"], result["next_step"], result["repair_prompt"]),
+                             (2, "circuit_broken_needs_human", None))
             self.assertEqual(self.api("GET", query), dict(profile, round_idx=2, circuit_broken=True))
             self.assertEqual(self.api("GET", query + "2"), empty)
             self.assertEqual(self.api("GET", query.replace("codex", "opencode")), empty)
             self.assertEqual(self.api("GET", GET), profile)
             self.assertEqual(self.api("POST", RUN, WS)["next_step"], "retry_turn")
-            result = self.api("POST", RUN, dict(thread, round_idx=0))
+            result = self.api("POST", RUN, thread)
             self.assertEqual((result["round_idx"], result["next_step"], result["repair_prompt"]),
                              (2, "circuit_broken_needs_human", None))
             state = json.loads((self.hub.data / "verify-state.json").read_bytes())
@@ -229,24 +234,65 @@ class BeaconRoutes(unittest.TestCase):
                              dict(ok=True, round_idx=0, circuit_broken=False))
             run.assert_not_called()
             self.assertEqual(self.api("GET", query), empty)
-            self.api("POST", RUN, dict(thread, max_rounds=0))
-            self.assertIsNone(self.api("POST", RUN, thread)["repair_prompt"])
-            self.assertEqual(self.api("POST", RUN, dict(thread, reset_rounds=True))["next_step"], "retry_turn")
-            self.api("POST", RUN, dict(thread, round_idx=2))
+            result = self.api("POST", RUN, dict(thread, max_rounds=0))
+            self.assertEqual((result["round_idx"], result["next_step"], result["repair_prompt"]),
+                             (0, "circuit_broken_needs_human", None))
+            self.assertEqual(self.api("GET", query), dict(profile, round_idx=0, circuit_broken=True))
+            result = self.api("POST", RUN, thread)
+            self.assertEqual((result["round_idx"], result["next_step"], result["repair_prompt"]),
+                             (2, "circuit_broken_needs_human", None))
+            result = self.api("POST", RUN, dict(thread, reset_rounds=True))
+            self.assertEqual((result["round_idx"], result["next_step"]), (0, "retry_turn"))
+            self.assertEqual(self.api("GET", query), dict(profile, round_idx=1, circuit_broken=False))
+            self.assertEqual(self.api("POST", RUN, thread)["round_idx"], 1)
             run.return_value = VerifyResult(True, 0, False, 3, "ok", False, ("tool",))
-            self.assertEqual(self.api("POST", RUN, thread)["next_step"], "verified_green")
+            result = self.api("POST", RUN, thread)
+            self.assertEqual((result["round_idx"], result["next_step"], result["repair_prompt"]),
+                             (2, "verified_green", None))
             self.assertEqual(self.api("GET", query), empty)
+            self.assertEqual(json.loads((self.hub.data / "verify-state.json").read_bytes()), {})
 
     def test_breaker_lru_preserves_recently_read_thread(self):
         self.api("PUT", PROFILES, PUT)
         path = self.hub.data / "verify-state.json"
         keys = [json.dumps(["codex", "ws", str(i)]) for i in range(257)]
-        state = {"round_idx": 2, "circuit_broken": True}
-        write_private(path, json.dumps(dict.fromkeys(keys[:-1], state)).encode())
-        self.assertTrue(self.api("GET", GET + "&adapter_id=codex&thread_id=0")["circuit_broken"])
-        with patch.object(verify, "run_verify", return_value=VerifyResult(False, 1, False, 1, "", False, ("tool",))):
+        broken = dict(round_idx=2, circuit_broken=True)
+        retry = dict(round_idx=1, circuit_broken=False)
+        rows = dict.fromkeys(keys[:-1], broken)
+        rows[keys[1]] = rows[keys[2]] = retry
+        write_private(path, json.dumps(rows).encode())
+        # Thread 0 is pinned; touching 1 makes 2 the oldest eligible entry.
+        self.assertFalse(self.api("GET", GET + "&adapter_id=codex&thread_id=1")["circuit_broken"])
+        failed = VerifyResult(False, 1, False, 1, "", False, ("tool",))
+        with patch.object(verify, "run_verify", return_value=failed):
             self.api("POST", RUN, dict(WS, thread_id="256"))
-        self.assertEqual(list(json.loads(path.read_bytes())), [*keys[2:-1], keys[0], keys[-1]])
+        del rows[keys[2]]
+        rows[keys[-1]] = retry
+        self.assertEqual(json.loads(path.read_bytes()), rows)
+
+    def test_full_breaker_store_rejects_unrecorded_retry_but_allows_green_and_reset(self):
+        self.api("PUT", PROFILES, PUT)
+        path = self.hub.data / "verify-state.json"
+        keys = [json.dumps(["codex", "ws", str(i)]) for i in range(257)]
+        rows = dict.fromkeys(keys[:-1], dict(round_idx=2, circuit_broken=True))
+        original = json.dumps(rows).encode()
+        write_private(path, original)
+        incoming = dict(WS, thread_id="256")
+        failed = VerifyResult(False, 1, False, 1, "", False, ("tool",))
+        green = VerifyResult(True, 0, False, 1, "", False, ("tool",))
+        with patch.object(verify, "run_verify", side_effect=[failed, green, failed, green]):
+            self.assertEqual(self.api("POST", RUN, incoming, 409), {"error": "verify_state_full"})
+            self.assertEqual(path.read_bytes(), original)
+            self.assertEqual(self.api("POST", RUN, incoming)["next_step"], "verified_green")
+            self.assertEqual(path.read_bytes(), original)
+            self.api("POST", RUN, dict(WS, thread_id="0", reset_only=True))
+            self.assertEqual(self.api("POST", RUN, incoming)["next_step"], "retry_turn")
+            del rows[keys[0]]
+            rows[keys[-1]] = dict(round_idx=1, circuit_broken=False)
+            self.assertEqual(json.loads(path.read_bytes()), rows)
+            self.assertEqual(self.api("POST", RUN, dict(WS, thread_id="1"))["next_step"], "verified_green")
+            del rows[keys[1]]
+            self.assertEqual(json.loads(path.read_bytes()), rows)
 
     def test_exec_errors_sanitized_and_no_hub_lock(self):
         self.api("PUT", PROFILES, PUT)
@@ -321,6 +367,19 @@ class BeaconRoutes(unittest.TestCase):
         for message in ("not rate limited", "disk quota exceeded", "exit code 429", "404 not found"):
             log("turn.failed", message=message)
             self.assertEqual(self.api("GET", path)["quota_hint"], clear)
+
+    def test_metrics_fallback_includes_all_505_turns(self):
+        self.hub.local.request = lambda *_: reply(dict(id="long", messages=[]))
+        with self.hub.store.transaction() as db:
+            for i in range(1, 506):
+                payload = dict(turn_id=str(i), input_tokens=i, output_tokens=2, duration_ms=3)
+                events.append(db, dict(node_id="local", adapter_id="codex", thread_id="long",
+                                       type="turn.metrics", payload=payload), node_generation="")
+        usage = self.api("GET", AGENT + "/threads/long")["usage_summary"]
+        self.assertEqual(usage["turns_with_metrics"], 505)
+        self.assertEqual(usage["total_input_tokens"], sum(range(1, 506)))
+        self.assertEqual(usage["total_output_tokens"], 505 * 2)
+        self.assertEqual(usage["total_duration_ms"], 505 * 3)
 
     def test_storeless_detail_and_snapshot(self):
         node = UnavailableNode()

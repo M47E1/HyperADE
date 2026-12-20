@@ -15,6 +15,7 @@ export default {
   "verifyInvalidCwd": "不允许在此工作目录运行校验。",
   "verifyMissing": "请先保存校验配置。",
   "verifyExecFailed": "无法启动校验命令。",
+  "verifyStateFull": "已熔断的校验会话过多，请先重置已处理的会话。",
   "verifyInvalid": "请检查命令和超时秒数。",
   "slotPreviewTitle": "工作树预览",
   "slotPreviewPort": "槽位端口",

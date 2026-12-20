@@ -1461,7 +1461,9 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
   const quota = live.detail?.quota_hint;
   const quotaError = !demo && !!thread && quota?.is_quota_error;
   const suggestions = quotaError ? quota.suggested_adapters : [];
-  const quotaFallbackAdapter = suggestions.find(id => node.adapters.some(a => a.id === id && a.online !== false));
+  const quotaFallbackAdapter = node.online !== false
+    ? suggestions.find(id => node.adapters.some(a => a.id === id && a.online !== false))
+    : undefined;
   const threadAlert = (live.error || (!running && quotaError)) && <div class="cmd-alert">
     <span role="alert">{live.error ? (isOfflineError(live.error) ? offlineHint : live.error) : t('cmdQuotaLimit')}</span>
     {quotaFallbackAdapter && <button type="button" class="cmd-quota-switch" disabled={!!busy}
@@ -1654,7 +1656,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
             title={t('madeTitle')} onClick={() => setMadeScope(scope)}>{t('madeOpen')}</button>}
           {canVerify && <button type="button" class="war-mini-btn" aria-haspopup="dialog"
             onClick={() => setVerifyOpen(diffScope)}>{t('cmdVerify')}
-            {circuitBroken || verifyLocked(roundIdx, result) ? <span class="badge danger">{t('cmdVerifyHuman')}</span>
+            {verifyLocked(roundIdx, result, circuitBroken) ? <span class="badge danger">{t('cmdVerifyHuman')}</span>
               : result?.next_step === 'verified_green' && <span class="badge good">{t('cmdVerifyGreen')}</span>}
           </button>}
           {canPreview && <button type="button" class="war-mini-btn" aria-haspopup="dialog"
