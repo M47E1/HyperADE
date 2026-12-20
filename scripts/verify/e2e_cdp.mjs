@@ -886,7 +886,7 @@ async function persistence(c) {
 
 async function surfaces(c) {
   await chat(c);
-  await c.click('.conversation-header button[title="Local terminal"]');
+  await c.click('.conversation-header button[title="Embedded terminal"]');
   await c.see('dialog.terminal-drawer[open] .terminal-screen', 'Sample project ready');
   await c.see('.terminal-drawer header [role=status]', 'Exited · code 0');
   await cleanSurface(c);
@@ -1040,7 +1040,7 @@ async function commanderHero(c) {
   await c.see('.cmd-turns form.approval p', reason);
   await c.see('.cmd-turns form.approval button.primary:enabled', en ? 'Approve once' : '仅批准本次');
   await c.see('.cmd-turns form.approval button:not(.primary):enabled', en ? 'Decline' : '拒绝');
-  await c.see('.cmd-turns [data-role="assistant"] .war-mini-btn', en ? 'Second Look' : '叫别的 Agent 看看');
+  await c.see('.cmd-turns [data-role="assistant"] .war-mini-btn', en ? 'Second Look' : '请其他 Agent 复核');
   await settled(c);
   for (const preset of ['light', 'dark']) {
     await c.click('.theme-dot.' + preset);

@@ -240,7 +240,8 @@ type Snapshot = { items: DecisionItem[]; count?: number; loading: boolean; error
 const emptyInbox: Snapshot = { items: [], loading: true, error: '', busyId: null };
 const subscribers = new Set<(value: Snapshot) => void>();
 let inbox = emptyInbox;
-let reading: AbortController | undefined;
+let readSeq = 0;
+let sessionAbort: AbortController | undefined;
 let resolving: DecisionItem | undefined;
 
 function publish(patch: Partial<Snapshot>) {
@@ -261,15 +262,15 @@ function inboxUpdated(event: Event) {
 
 function reloadInbox() {
   if (!subscribers.size) return;
-  reading?.abort();
-  const { signal } = reading = new AbortController();
+  const seq = ++readSeq;
   publish({ loading: true, error: '' });
-  // One read for all invalidations in this turn. Never apply a superseded count.
+  // Coalesce this turn's invalidations. Supersede earlier reads without aborting the session.
   queueMicrotask(async () => {
-    if (signal.aborted) return;
+    if (seq !== readSeq || !sessionAbort || sessionAbort.signal.aborted) return;
+    const isCurrent = () => seq === readSeq && subscribers.size > 0 && !sessionAbort?.signal.aborted;
     try {
-      const res = await apiFetch<InboxResponse>('/api/inbox?status=pending&limit=50', { signal });
-      if (signal.aborted) return;
+      const res = await apiFetch<InboxResponse>('/api/inbox?status=pending&limit=50', { signal: sessionAbort.signal });
+      if (!isCurrent()) return;
       const items = new Map<string, DecisionItem>();
       if (Array.isArray(res.items)) for (const row of res.items) {
         if (row?.id && (!row.status || row.status === 'pending')) items.set(row.id, row);
@@ -277,7 +278,7 @@ function reloadInbox() {
       const count = validCount(res.pending_count) ? res.pending_count : items.size;
       publish({ items: [...items.values()], count, loading: false });
     } catch (err) {
-      if (!signal.aborted) publish({ error: errorText(err), loading: false });
+      if (isCurrent()) publish({ error: errorText(err), loading: false });
     }
   });
 }
@@ -285,6 +286,7 @@ function reloadInbox() {
 function subscribeInbox(notify: (value: Snapshot) => void) {
   subscribers.add(notify);
   if (subscribers.size === 1) {
+    sessionAbort = new AbortController();
     window.addEventListener('inbox.updated', inboxUpdated);
     reloadInbox();
   } else notify(inbox);
@@ -292,7 +294,9 @@ function subscribeInbox(notify: (value: Snapshot) => void) {
     subscribers.delete(notify);
     if (subscribers.size) return;
     window.removeEventListener('inbox.updated', inboxUpdated);
-    reading?.abort();
+    sessionAbort?.abort();
+    sessionAbort = undefined;
+    readSeq++;
     resolving = undefined;
     inbox = emptyInbox;
   };

@@ -233,7 +233,9 @@ test('two inboxes share one listener, one latest read and one write; stale MCP c
   assert.deepEqual(b.counts, [52, 51]);
   act(() => { emit(); });
   await flush();
-  assert.ok(reads[1].aborted);
+  assert.equal(reads.length, 3);
+  assert.equal(reads[1].aborted, false);
+  assert.equal(reads[2], reads[1]);
   late.resolve(Response.json({ items: [], pending_count: 0 }));
   await flush();
   for (const view of [a, b]) assert.deepEqual(view.counts, [52, 51]);
@@ -250,7 +252,9 @@ test('two inboxes share one listener, one latest read and one write; stale MCP c
   assert.deepEqual(a.counts, b.counts);
   a.close();
   assert.equal(getEventListeners(window, 'inbox.updated').length, 1);
+  assert.equal(reads[1].aborted, false);
   b.close();
+  assert.ok(reads[1].aborted);
   assert.equal(getEventListeners(window, 'inbox.updated').length, 0);
 });
 

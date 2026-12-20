@@ -377,6 +377,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
   const [choice, setChoice] = useState(() => readChoice(modelKey(target)));
   const [modelError, setModelError] = useState('');
   const [modelRefresh, setModelRefresh] = useState(0);
+  const modelRefreshedTarget = useRef('');
   const [projectError, setProjectError] = useState('');
   const [listError, setListError] = useState('');
   const [workspaceError, setWorkspaceError] = useState('');
@@ -979,7 +980,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
     setCatalog(undefined);
     setChoice(readChoice(modelKey(target)));
     setModelError('');
-    setModelRefresh(0);
+    modelRefreshedTarget.current = '';
     setProjectError('');
     setListError('');
     setWorkspaceError('');
@@ -1200,7 +1201,10 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
         if (getState().epoch !== epoch) return;
         const id = saveReceipt(target, receipt, fullPrompt, request, readAt);
         if (isCurrent()) {
-          if (supportsModels && modelRefresh === 0) setModelRefresh(1);
+          if (supportsModels && modelRefreshedTarget.current !== primaryTargetKey) {
+            modelRefreshedTarget.current = primaryTargetKey;
+            setModelRefresh(value => value + 1);
+          }
           if (!delivered) { setMedia(undefined); setMediaError(''); clearContexts(); }
           if (prepared) {
             setCreated({ ...prepared, thread: id, targetKey: reqTargetKey });
