@@ -2,6 +2,28 @@
 
 ## [Unreleased]
 
+#### Windows desktop
+
+- **Hub ownership.** `--external-hub` or `ExternalHubOnly` makes the shell wait for an external Hub without starting a managed one. Explicit `--demo` ignores the `ExternalHubOnly` preference. Outside external-only mode, `start_managed_hub` lets the user explicitly switch to a managed Hub.
+- **Recovery and diagnostics.** The shell automatically restarts a managed Hub at most twice in a rolling 60-second window. It records sanitized stderr summaries, not raw output, in a 256 KiB log with one rotating backup. `F5` and `Ctrl+R` reload the desktop view.
+
+#### Hub and launchers
+
+- **Web assets.** `GET /api/mesh/state` exposes `AssetCache.build_id` as `web_build_id`. Expected client disconnects no longer print server tracebacks.
+- **Hub launch.** With the default flags and the same interpreter, `relaunch_hub` stays in process and preserves access to `site-packages`.
+
+#### Codex and Commander
+
+- **Workspaces.** Codex lists workspaces across multiple roots. Commander matches projects by ID or path and reports validation errors when creating a project.
+- **Host permissions.** Only the exact host setting `HYPERADE_CODEX_FULL_ACCESS=1` starts new resident and Room Codex processes with `danger-full-access` and `approval_policy=never`. This also affects requests from paired devices. Regression tests check that other values leave Codex defaults intact.
+
+#### Web UI
+
+- **Controls.** Five CSS cascade layers (`@layer reset, tokens, base, components, views;`) replace hand-minified rules and give buttons and dialogs a consistent style order. Non-landing form styles load on demand to keep initial JS + CSS below the 60 KiB gzip budget.
+- **First run and navigation.** Onboarding retains its step when paused for setup. The desktop uses one disconnect banner and one trailing `[+]` extension slot in the navigation bar. `UpdateModal` and `DecisionInbox` render outside the page header.
+- **Stale assets.** If a lazy chunk returns 404 after a build change, the connected UI uses `sessionStorage` to limit automatic reloads to one per new build per tab.
+- **Visual checks.** Chrome DevTools Protocol tests check computed styles for horizontal overflow, left accent borders, button surfaces, text contrast and short Chinese labels. Coverage includes English and Chinese onboarding, desktop Topology screenshots in `dark`, `light` and `geek`, Commander approvals, the Decision Inbox and a 390 × 844 mobile viewport.
+
 ## [1.0.1] — 2026-12-20
 
 **Upgrade notes**

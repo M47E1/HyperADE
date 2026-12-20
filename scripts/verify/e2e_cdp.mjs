@@ -417,7 +417,7 @@ function lifecycle(c, r) {
     if (r.failedAction === 'reload' && r === c.reloadStream && c.freshStream?.generation === r.generation + 1 &&
         c.freshStream.stream > r.stream) return 'page reload';
   }
-  if (!['s2-chat-diff-second-look', 'commander-hero'].includes(c.name) ||
+  if (!['s2-chat-diff-second-look', 's3-inbox-approvals', 'commander-hero'].includes(c.name) ||
       !['sample', 'send', 'open-review'].includes(r.action) || r.failedAction !== r.action ||
       r.route !== (r.action === 'open-review' ? c.reviewThread : sampleThread) + '/checkpoints') return;
   const replacement = [...c.requests.values()].find(next => next.order > r.order && next.generation === r.generation &&
@@ -645,12 +645,98 @@ async function send(c, text) {
   await c.see('.cmd-turns [data-role="user"]', text);
 }
 
+async function assertSurfaceInvariants(c, label) {
+  await settled(c);
+  await c.eval(async function checkSurface(label) {
+    await document.fonts.ready;
+    const root = document.documentElement;
+    const { scrollWidth, clientWidth } = root;
+    if (label.startsWith('mobile-') && (innerWidth !== 390 || innerHeight !== 844))
+      throw Error(label + ': expected 390x844, got ' + innerWidth + 'x' + innerHeight);
+    if (scrollWidth > window.innerWidth + 1 || scrollWidth > clientWidth + 1)
+      throw Error(label + ': html overflow: scrollWidth=' + scrollWidth +
+        ', innerWidth=' + window.innerWidth + ', clientWidth=' + clientWidth);
+
+    // Chromium serializes color-mix(in srgb, ...) as color(srgb ...), not rgb(...).
+    // Normalize computed channels to [0, 1]; never treat an unknown color as transparent.
+    function color(value, fail) {
+      const match = /^(rgba?\(|color\(srgb\s+)([^)]+)\)$/.exec(value);
+      if (!match) fail('unsupported color ' + value);
+      const scale = match[1].startsWith('rgb') ? 255 : 1;
+      const parts = match[2].trim().split(/[\s,/]+/).map((part, i) =>
+        part.endsWith('%') ? parseFloat(part) / 100 : Number(part) / (i === 3 ? 1 : scale));
+      if (parts.length === 3) parts.push(1);
+      if (parts.length !== 4 || !parts.every(Number.isFinite)) fail('invalid color ' + value);
+      return parts.map(v => Math.max(0, Math.min(1, v)));
+    }
+
+    // Paint back to front so the backdrop passed to over() is always opaque.
+    function over(fg, bg) {
+      return bg.map((v, i) => fg[i] * fg[3] + v * (1 - fg[3]));
+    }
+
+    function background(el, surface, fail) {
+      const layers = [surface];
+      for (let p = el.parentElement; p && layers.at(-1)[3] < 1; p = p.parentElement)
+        layers.push(color(getComputedStyle(p).backgroundColor, fail));
+      const base = root.dataset.theme === 'light' ? [1, 1, 1] : [0, 0, 0];
+      return layers.reduceRight((bg, layer) => over(layer, bg), base);
+    }
+
+    function luminance(rgb) {
+      const [r, g, b] = rgb.map(v => v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4);
+      return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    }
+
+    const actions = ':is(dialog[open], .panel, .notice, .onboarding-banner, .hub-connection, form.approval) button,' +
+      ' .add-menu-wrap > button, button.approval-jump';
+    let buttons = 0;
+    for (const el of document.querySelectorAll('*')) {
+      if (!el.offsetWidth || !el.offsetHeight || !el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) continue;
+      const s = getComputedStyle(el);
+      const fail = reason => {
+        const selector = el.localName + (el.id ? '#' + el.id : '') + [...el.classList].map(k => '.' + k).join('');
+        const text = el.innerText.trim().slice(0, 48) || el.getAttribute('aria-label');
+        throw Error(label + ': ' + selector + ' ' + JSON.stringify(text) + ': ' + reason);
+      };
+      const top = parseFloat(s.borderTopWidth);
+      const checkBorder = (side, width, ink) => {
+        const px = parseFloat(width);
+        if (px >= 3 && px > top && color(ink, fail)[3] > 0)
+          fail(side + '=' + width + ' ' + ink + ', border-top=' + s.borderTopWidth);
+      };
+      checkBorder('border-left', s.borderLeftWidth, s.borderLeftColor);
+      if (s.direction === 'ltr')
+        checkBorder('border-inline-start', s.borderInlineStartWidth, s.borderInlineStartColor);
+
+      if (!el.matches(actions) || el.matches('.theme-dot, .preset-card')) continue;
+      buttons++;
+      const surface = color(s.backgroundColor, fail);
+      if (!surface[3] && !(top >= 1 && color(s.borderTopColor, fail)[3] > 0.2))
+        fail('background=' + s.backgroundColor + ', border-top=' + s.borderTopWidth + ' ' + s.borderTopColor);
+      const text = el.innerText.trim();
+      if (/^[\u4e00-\u9fff]{2,4}$/.test(text) && el.clientHeight > el.clientWidth * 1.6)
+        fail('squeezed CJK: ' + el.clientWidth + 'x' + el.clientHeight);
+      if (!text || el.disabled) continue;
+      const bg = background(el, surface, fail);
+      const a = luminance(over(color(s.color, fail), bg)), b = luminance(bg);
+      const ratio = (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+      if (ratio < 3)
+        fail('contrast=' + ratio.toFixed(3) + ', color=' + s.color + ', background=' + s.backgroundColor +
+          ', effective rgb=' + bg.map(v => Math.round(v * 255)).join(','));
+    }
+    if (!buttons) throw Error(label + ': no visible action buttons matched ' + actions);
+  }, label);
+}
+
 async function onboarding(c) {
-  await c.see('dialog .onboarding h3', 'Check local agents');
+  await c.see('html[lang="en"] dialog[open] .onboarding h3', 'Check local agents');
   await c.see('.onboarding-agents', 'Codex');
+  await assertSurfaceInvariants(c, 'onboarding-en');
   await c.click('.onboarding button[aria-label="Switch to Chinese"]');
   await c.see('html[lang="zh-CN"] .onboarding h3', '确认本机 Agent');
   await c.see('dialog .dialog-heading', '欢迎使用 HyperADE');
+  await assertSurfaceInvariants(c, 'onboarding-zh');
   await c.click('.onboarding button[aria-label="切换到英文"]');
   await c.see('html[lang="en"] .onboarding h3', 'Check local agents');
   for (const title of ['Add compute or pair computers', 'Desktop integration']) {
@@ -660,22 +746,28 @@ async function onboarding(c) {
   await c.click('.onboarding footer button.primary', 'Finish');
   await c.wait(gone, '.onboarding');
   assert(await c.eval(() => localStorage.getItem('hyperade-onboarded-v1') === '1'));
+  const choose = async preset => {
+    await c.click('.theme-dot.' + preset);
+    await c.see('html[data-theme=' + preset + '] .theme-dot.' + preset + '[aria-pressed=true]:enabled');
+    await c.call('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 0, y: 0 });
+  };
+  for (const preset of ['dark', 'light', 'geek']) {
+    await choose(preset);
+    await c.see('.topology-page .view-deck');
+    await assertSurfaceInvariants(c, 'topology-' + preset);
+    await c.shot('s1-topology-' + preset + '.png');
+  }
+  await choose('dark');
   await viewport(c, 390, 844, 2, true);
   await c.see('.app.is-mobile .mobile-topology');
-  const check = async () => {
-    const metrics = await c.eval(() => [innerWidth, innerHeight, document.documentElement.scrollWidth,
-      document.documentElement.clientWidth]);
-    assert.deepEqual(metrics.slice(0, 2), [390, 844]);
-    assert(metrics[2] <= metrics[3] + 1, 'Horizontal overflow: ' + metrics.join(', '));
-  };
-  await check();
-  await c.shot();
+  await assertSurfaceInvariants(c, 'mobile-topology');
+  await c.shot('s1-mobile-topology.png');
   await c.click('.mobile-tabs button.is-center-cmd');
   await c.see('.mobile-tabs button.is-center-cmd[aria-current=page]');
   await openSample(c);
   await c.click('.cmd-input-wrap textarea');
   assert(await c.eval(() => document.activeElement.matches('.cmd-input-wrap textarea')));
-  await check();
+  await assertSurfaceInvariants(c, 'mobile-commander');
 }
 
 async function diff(c) {
@@ -776,6 +868,8 @@ async function approvals(c) {
   await c.click('button.shell-inbox');
   const ordinary = 'dialog[open] .inbox-card:not(.inbox-card-filtered)';
   await c.see(ordinary + ' strong', normal.title);
+  await c.see(ordinary + ' .inbox-actions button.primary:enabled', 'Accept');
+  await assertSurfaceInvariants(c, 'inbox-ordinary');
   await c.click(ordinary + ' .inbox-actions button.primary', 'Accept');
   await c.wait(gone, '.inbox-card');
   await c.see('dialog[open] .notice', 'Nothing waiting for your decision.');
@@ -793,6 +887,7 @@ async function approvals(c) {
   await c.see(actions + '.primary:disabled', 'Accept');
   await c.see(actions + ':enabled', 'Decline');
   assert(!await c.eval(t => document.body.innerText.includes(t), sample), 'Unredacted sensitive sample');
+  await assertSurfaceInvariants(c, 'inbox-filtered');
   assert.match(filtered.id, /^ext-[a-f0-9]{24}$/);
   const url = external + '/' + filtered.id;
   for (const [route, decision] of [['/api/inbox/' + item.id + '/resolve', 'accept'], [url + '/respond', 'approve']]) {
@@ -808,6 +903,23 @@ async function approvals(c) {
   await c.see('dialog[open] .notice', 'Nothing waiting for your decision.');
   assert.equal((await c.api(external + '/' + filtered.id)).status, 'denied');
   await approvalEvent(c, stream, filtered.id, 'denied', sample);
+  assert.equal((await c.api('/api/inbox')).pending_count, 0);
+
+  await settled(c);
+  await c.click('dialog[open] .dialog-heading button');
+  await c.wait(gone, 'dialog[open]');
+  await chat(c);
+  await send(c, 'Please approve release verification.');
+  const card = '.cmd-turns form.approval';
+  await c.see(card + ' button.primary:enabled', 'Approve once');
+  await c.see(card + ' button:not(.primary):enabled', 'Decline');
+  await assertSurfaceInvariants(c, 'commander-approval');
+  await c.shot('s3-commander-approval.png');
+  c.action = undefined;
+  await c.click(card + ' button', 'Decline');
+  await c.wait(gone, card);
+  await c.see('.cmd-turns [data-role="assistant"]', 'Simulated action declined.');
+  assert.deepEqual((await c.api(sampleThread)).pending_approvals, []);
   assert.equal((await c.api('/api/inbox')).pending_count, 0);
 }
 
