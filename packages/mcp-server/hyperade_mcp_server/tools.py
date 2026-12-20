@@ -877,7 +877,10 @@ class ToolRegistry:
                 st_resp = self._expect_ok(*self.hub.request_json(
                     "POST", f"{base}/status", body={"session_id": session_id},
                     timeout=10.0, cancel_event=cancel_event))
-                if (st_resp.keys() != _DROP_STATUS_KEYS
+                prefix = st_resp.get("prefix_sha256")
+                if (st_resp.keys() - {"prefix_sha256"} != _DROP_STATUS_KEYS
+                        or ("prefix_sha256" in st_resp and (
+                            not isinstance(prefix, str) or not re.fullmatch(r"[0-9a-f]{64}", prefix)))
                         or st_resp["ok"] is not True
                         or not isinstance(st_resp["session_id"], str)
                         or st_resp["session_id"].lower() != session_id

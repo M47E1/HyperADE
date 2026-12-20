@@ -40,7 +40,7 @@ from hyperade_hub_gateway.extensions import (
 from hyperade_hub_gateway.paths import default_data_dir
 from hyperade_hub_gateway.setup import SetupStore, merge_dirs
 from hyperade_hub_gateway.updater import DOWNLOAD_HOSTS, RELEASES, Redirect, assert_url
-from hyperade_loopback_auth import DEFAULT_HOST, ENV_TOKEN, HEADER_TOKEN, checked, current, verify_peer
+from hyperade_loopback_auth import DEFAULT_HOST, DEFAULT_PORT, ENV_TOKEN, HEADER_TOKEN, checked, current, verify_peer
 from hyperade_loopback_auth.fs import write_private
 from hyperade_protocol import DEFAULT_MAX_JSON_BYTES, decode_json, encode_json
 from hyperade_protocol._extension_runtime import resolve_ext_dirs
@@ -54,7 +54,6 @@ MAX_ARCHIVE_DEPTH, MAX_ARCHIVE_PATH_LEN = 32, 512
 TEMPLATES = ("rag", "feed", "compute", "api")
 RESERVED_EXT_IDS = frozenset({"catalog", "install", "scaffold", "reload"})
 ENV_REGISTRY_URL = "HYPERADE_EXT_REGISTRY_URL"
-_DEFAULT_HUB_PORT = 18089
 _CHUNK, _TIMEOUT, _MAX_REDIRECT_BODY, _MAX_COMPILE_BYTES = 64 << 10, 15, 4096, MAX_EXTRACT_BYTES
 _LOG = logging.getLogger(__name__)
 _VERSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$")
@@ -822,6 +821,8 @@ def safe_extract(archive_bytes: bytes, filename: str, dest_dir: Path, *, ext_id:
 def _hub_endpoint(host, port):
     if not isinstance(host, str) or "%" in host or type(port) is not int or not 1 <= port <= 65535:
         raise ValueError("Invalid Hub endpoint")
+    if host.startswith("[") and host.endswith("]") and ":" in host:
+        host = host[1:-1]
     address = ipaddress.ip_address(DEFAULT_HOST if host == "localhost" else host)
     if not address.is_loopback:
         raise ValueError("Expected a loopback Hub")
@@ -829,7 +830,23 @@ def _hub_endpoint(host, port):
     return str(address), authority
 
 
-def _notify_hub_reload(hub_port: int = _DEFAULT_HUB_PORT, hub_token: str | None = None, *,
+def _reload_after_change(data, host, port, token):
+    # Only discover a complete endpoint when neither component was overridden.
+    # The caller has validated the data directory and released the state lock.
+    if host is None and port is None:
+        with suppress(OSError, ValueError, KeyError, TypeError, RecursionError):
+            with Directory(data) as directory:
+                listen = directory.read_json("nodes.json", DEFAULT_MAX_JSON_BYTES)["hub"]["listen"]
+            match = re.fullmatch(r"(localhost|[0-9.]{1,15}|\[[0-9a-fA-F:]{2,39}\]):([0-9]{1,5})", listen)
+            if match:
+                configured_port = int(match[2])
+                host, _ = _hub_endpoint(match[1], configured_port)
+                port = configured_port
+    return _notify_hub_reload(DEFAULT_PORT if port is None else port, token,
+                              hub_host=DEFAULT_HOST if host is None else host)
+
+
+def _notify_hub_reload(hub_port: int = DEFAULT_PORT, hub_token: str | None = None, *,
                        hub_host: str = DEFAULT_HOST, timeout: float = 2.0) -> bool:
     conn = None
     try:
@@ -1192,7 +1209,7 @@ def install_extension(ext_id: str, *, data_dir, release_tag: str | None = None,
                       expected_version: str | None = None, expected_sha256: str | None = None,
                       trust: bool = False, accept_warnings: bool = False,
                       registry_url: str | None = None, fetch=None, notify_hub: bool = True,
-                      hub_port: int = _DEFAULT_HUB_PORT, hub_token: str | None = None, hub_host: str = DEFAULT_HOST,
+                      hub_port: int | None = None, hub_token: str | None = None, hub_host: str | None = None,
                       commit_lock=None, on_commit=None, external_dirs=None) -> dict:
     ext_id = _check_ext_id(ext_id)
     if type(trust) is not bool:
@@ -1380,7 +1397,7 @@ def install_extension(ext_id: str, *, data_dir, release_tag: str | None = None,
     return {
         "ok": True, "id": ext_id, "version": module["version"], "path": str(dest), "sha256": scan["sha256"],
         "archive_sha256": actual_sha, "enabled": trust, "trusted": trust,
-        "reloaded": _notify_hub_reload(hub_port, hub_token, hub_host=hub_host) if notify_hub else False,
+        "reloaded": _reload_after_change(data, hub_host, hub_port, hub_token) if notify_hub else False,
         "findings": scan["findings"],
     }
 
@@ -1800,8 +1817,8 @@ def list_extensions(data_dir, *, remote: bool = False, registry_url: str | None 
 
 
 def enable_extension(ext_id: str, data_dir, *, accept_warnings: bool = False,
-                     notify_hub: bool = True, hub_port: int = _DEFAULT_HUB_PORT, hub_token: str | None = None,
-                     hub_host: str = DEFAULT_HOST) -> dict:
+                     notify_hub: bool = True, hub_port: int | None = None, hub_token: str | None = None,
+                     hub_host: str | None = None) -> dict:
     ext_id = _check_ext_id(ext_id)
     if type(accept_warnings) is not bool:
         raise ExtCliError(400, "invalid_request", "accept_warnings must be a boolean")
@@ -1839,13 +1856,13 @@ def enable_extension(ext_id: str, data_dir, *, accept_warnings: bool = False,
             ) from None
         except (TrustRequired, ValueError, OSError):
             raise ExtCliError(409, "enable_failed", "Unable to enable extension") from None
-    reloaded = _notify_hub_reload(hub_port, hub_token, hub_host=hub_host) if notify_hub else False
+    reloaded = _reload_after_change(store.data, hub_host, hub_port, hub_token) if notify_hub else False
     return {"ok": True, "id": ext_id, "enabled": True, "trusted": True, "sha256": scan["sha256"], "reloaded": reloaded}
 
 
 def disable_extension(ext_id: str, data_dir, *, notify_hub: bool = True,
-                      hub_port: int = _DEFAULT_HUB_PORT, hub_token: str | None = None,
-                      hub_host: str = DEFAULT_HOST) -> dict:
+                      hub_port: int | None = None, hub_token: str | None = None,
+                      hub_host: str | None = None) -> dict:
     ext_id = _check_ext_id(ext_id)
     if type(notify_hub) is not bool:
         raise ExtCliError(400, "invalid_request", "notify_hub must be a boolean")
@@ -1867,13 +1884,13 @@ def disable_extension(ext_id: str, data_dir, *, notify_hub: bool = True,
             store.toggle(ext_id, path, {"enabled": False})
         except (ValueError, OSError):
             raise ExtCliError(409, "disable_failed", "Unable to disable extension") from None
-    reloaded = _notify_hub_reload(hub_port, hub_token, hub_host=hub_host) if notify_hub else False
+    reloaded = _reload_after_change(store.data, hub_host, hub_port, hub_token) if notify_hub else False
     return {"ok": True, "id": ext_id, "enabled": False, "reloaded": reloaded}
 
 
 def remove_extension(ext_id: str, data_dir, *, notify_hub: bool = True,
-                     hub_port: int = _DEFAULT_HUB_PORT, hub_token: str | None = None,
-                     hub_host: str = DEFAULT_HOST) -> dict:
+                     hub_port: int | None = None, hub_token: str | None = None,
+                     hub_host: str | None = None) -> dict:
     ext_id = _check_ext_id(ext_id)
     if type(notify_hub) is not bool:
         raise ExtCliError(400, "invalid_request", "notify_hub must be a boolean")
@@ -1903,7 +1920,7 @@ def remove_extension(ext_id: str, data_dir, *, notify_hub: bool = True,
                 raise ExtCliError(exc.status, exc.code, exc.message) from None
     finally:
         if revoked_persisted and notify_hub:
-            reloaded = _notify_hub_reload(hub_port, hub_token, hub_host=hub_host)
+            reloaded = _reload_after_change(store.data, hub_host, hub_port, hub_token)
     return {"ok": True, "id": ext_id, "removed": True, "reloaded": reloaded}
 
 
@@ -1940,7 +1957,6 @@ def main(argv=None) -> int:
     for options in (parser, common):
         options.add_argument("--hub-host", default=argparse.SUPPRESS, help="Loopback Hub address for live reload")
         options.add_argument("--hub-port", type=int, default=argparse.SUPPRESS, help="Hub port for live reload")
-    parser.set_defaults(hub_host=DEFAULT_HOST, hub_port=_DEFAULT_HUB_PORT)
     sub = parser.add_subparsers(dest="command", required=True)
     p_list = sub.add_parser("list", parents=[common])
     p_list.add_argument("--remote", action="store_true")
@@ -1963,9 +1979,9 @@ def main(argv=None) -> int:
     for name in ("disable", "remove"):
         sub.add_parser(name, parents=[common]).add_argument("id")
     args = parser.parse_args(argv)
-    hub = dict(hub_host=args.hub_host, hub_port=args.hub_port)
+    hub = {key: value for key, value in vars(args).items() if key in ("hub_host", "hub_port")}
     try:
-        _hub_endpoint(args.hub_host, args.hub_port)
+        _hub_endpoint(hub.get("hub_host", DEFAULT_HOST), hub.get("hub_port", DEFAULT_PORT))
     except ValueError:
         parser.error("Expected a loopback --hub-host and --hub-port between 1 and 65535")
     try:

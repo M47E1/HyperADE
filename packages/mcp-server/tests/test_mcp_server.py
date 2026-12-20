@@ -18,7 +18,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, call, patch
 
-from hyperade_drop import HEADER_OFFSET, HEADER_SESSION
+from hyperade_drop import HEADER_OFFSET, HEADER_SESSION, DropSessionStore
 from hyperade_loopback_auth import HEADER_NONCE, HEADER_PROOF, HEADER_TOKEN, proof
 from hyperade_loopback_auth.fs import write_private
 from hyperade_mcp_server import (
@@ -1352,6 +1352,52 @@ class DropTests(ServerCase):
             self.send(hub2.client, self.file)
         self.assertEqual([c.args[:2] for c in hub2.reply.call_args_list],
                          [("POST", DROP + "/init"), ("POST", DROP + "/cancel")])
+
+    def test_drop_renew_accepts_store_prefix_sha256_and_finishes(self):
+        dest = self.root / "received"
+        dest.mkdir()
+        store = DropSessionStore(dest, node_id="peer")
+        self.addCleanup(store.close)
+        hub = self.listener()
+        prefixes = []
+
+        def reply(method, path, headers, body):
+            if path == DROP + "/chunk":
+                return store.chunk(headers[HEADER_SESSION], int(headers[HEADER_OFFSET]), len(body), BytesIO(body))
+            if path == DROP + "/init":
+                return store.init(json.loads(body))
+            sid = json.loads(body)["session_id"]
+            if path == DROP + "/status":
+                code, receipt = store.status(sid)
+                prefixes.append(receipt.get("prefix_sha256"))
+                return code, receipt
+            return {DROP + "/finish": store.finish, DROP + "/cancel": store.cancel}[path](sid)
+
+        hub.reply.side_effect = reply
+        with patch.object(mcp_tools_mod, "_DROP_RENEW_INTERVAL", 0):
+            result = self.send(hub.client, self.file)
+        self.assertEqual(set(prefixes), {hashlib.sha256(b"").hexdigest()})
+        self.assertEqual(result["sha256"], hashlib.sha256(self.data).hexdigest())
+        self.assertEqual((dest / self.file.name).read_bytes(), self.data)
+        self.assertNotIn(DROP + "/cancel", [c.args[1] for c in hub.reply.call_args_list])
+
+    def test_drop_renew_rejects_invalid_prefix_or_keys_before_upload(self):
+        status = dict(self._init_ok(), ok=True, received=0, busy=False)
+        bad = [dict(status, prefix_sha256=value) for value in (
+            None, False, 123, [], "", "a" * 63, "a" * 65, "A" * 64, "g" * 64, "a" * 64 + "\n")]
+        valid = dict(status, prefix_sha256="f" * 64)
+        bad.extend((dict(status, extra=1), dict(valid, extra=1),
+                    {k: v for k, v in valid.items() if k != "busy"}))
+        for receipt in bad:
+            hub = Mock(spec=HubClient)
+            hub.request_json.side_effect = [(201, self._init_ok()), (200, receipt), (200, {"ok": True})]
+            with self.subTest(receipt=receipt), patch.object(mcp_tools_mod, "_DROP_RENEW_INTERVAL", 0):
+                with self.tool_error(502, "invalid_hub_response"):
+                    self.send(hub, self.file)
+                hub.send_chunk.assert_not_called()
+                self.assertEqual([c.args[1] for c in hub.request_json.call_args_list],
+                                 [DROP + "/init", DROP + "/status", DROP + "/cancel"])
+                self.assertEqual(hub.request_json.call_args.kwargs["body"], {"session_id": SESSION})
 
     def test_drop_rejects_expanded_sensitive_parent_or_short_name_alias(self):
         hub = Mock(spec=HubClient)

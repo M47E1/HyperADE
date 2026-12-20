@@ -1793,6 +1793,7 @@ class InstallAndCliTests(_TempCase):
     def test_cli_reload_endpoint_flows_to_all_mutating_commands(self):
         archive = _make_zip(_sample_files())
         fetch = self._fetcher(_catalog_bytes(archive), archive)
+        write_private(self.data / "nodes.json", encode_json({"hub": {"listen": "[::1]:23457"}}))
         with (patch.object(ext_cli, "_download", side_effect=lambda url, limit, **_: fetch(url, limit)),
               patch.object(ext_cli, "_notify_hub_reload", return_value=True) as notify):
             for cmd in ("install", "enable", "disable", "remove"):
@@ -1804,6 +1805,49 @@ class InstallAndCliTests(_TempCase):
                     self.assertTrue(json.loads(out.getvalue())["reloaded"])
                     notify.assert_called_once_with(23456, None, hub_host="127.0.0.2")
                     notify.reset_mock()
+
+    def test_cli_reload_reads_current_nodes_listen_when_no_flags_are_given(self):
+        managed = self.data / "extensions"
+        managed.mkdir()
+        init_extension("demo-ext", "api", managed / "demo-ext")
+        for listen, host, port in (("127.0.0.2:23456", "127.0.0.2", 23456), ("[::1]:23457", "::1", 23457)):
+            write_private(self.data / "nodes.json", encode_json({"hub": {"listen": listen}}))
+            with (self.subTest(listen=listen), patch.dict(os.environ, {ext_cli.ENV_TOKEN: TOKEN}),
+                  patch.object(ext_cli.http.client, "HTTPConnection") as http,
+                  patch.object(ext_cli, "verify_peer") as verify, redirect_stdout(io.StringIO()) as out):
+                conn = http.return_value
+                conn.sock.fileno.return_value = 10
+                conn.getresponse.return_value.__enter__.return_value.status = 200
+                rc = ext_main(["disable", "demo-ext", "--data-dir", str(self.data), "--json"])
+                self.assertEqual(rc, 0, out.getvalue())
+                self.assertTrue(json.loads(out.getvalue())["reloaded"])
+                http.assert_called_once_with(host, port, timeout=2.0)
+                verify.assert_called_once_with(conn, TOKEN, host=listen)
+                self.assertEqual(conn.request.call_args.kwargs["headers"]["Host"], listen)
+                self.assertEqual(conn.auto_open, 0)
+
+    def test_reload_invalid_or_missing_listen_falls_back_as_a_pair(self):
+        config = self.data / "nodes.json"
+        cases = [None, b"{", b"[]", b"{}", b'{"hub":null}']
+        cases.extend(encode_json({"hub": {"listen": value}}) for value in (
+            None, 1234, [], "remote.invalid:1234", "192.0.2.1:1234", "0.0.0.0:1234", "[::]:1234",
+            "[::1%zone]:1234", "::1:1234", "[127.0.0.1]:1234", "127.0.0.1:１２３４",
+            "127.0.0.2:0", "[::1]:65536", "127.0.0.1:+1234", "127.0.0.1:1234\n", "127.0.0.1:1234/x"))
+        for raw in cases:
+            if raw is not None:
+                write_private(config, raw)
+            with self.subTest(raw=raw), patch.object(ext_cli, "_notify_hub_reload") as notify:
+                ext_cli._reload_after_change(self.data, None, None, TOKEN)
+                notify.assert_called_once_with(18089, TOKEN, hub_host="127.0.0.1")
+
+    def test_partial_reload_override_does_not_mix_in_config(self):
+        with (patch.object(Directory, "read_json", side_effect=AssertionError("unexpected config read")),
+              patch.object(ext_cli, "_notify_hub_reload") as notify):
+            ext_cli._reload_after_change(self.data, None, 23456, TOKEN)
+            notify.assert_called_once_with(23456, TOKEN, hub_host="127.0.0.1")
+            notify.reset_mock()
+            ext_cli._reload_after_change(self.data, "::1", None, TOKEN)
+            notify.assert_called_once_with(18089, TOKEN, hub_host="::1")
 
     def test_reload_rejects_invalid_endpoints_before_connect_or_mutation(self):
         with (patch.object(ext_cli.http.client, "HTTPConnection") as http,
@@ -1870,8 +1914,9 @@ class InstallAndCliTests(_TempCase):
         data2 = self.root / "hub-data-2"
         data2.mkdir(mode=0o700)
         with _running(ThreadingHTTPServer(("127.0.0.1", 0), FakeHandler)) as fake:
+            write_private(data2 / "nodes.json", encode_json({"hub": {"listen": f"127.0.0.1:{fake.server_port}"}}))
             res2 = install_extension("demo-ext", data_dir=data2, fetch=self._fetcher(_catalog_bytes(arc1), arc1),
-                                     notify_hub=True, hub_port=fake.server_port, hub_token=TOKEN)
+                                     notify_hub=True, hub_token=TOKEN)
         self.assertFalse(res2["reloaded"])
         self.assertEqual([(m, p) for m, p, _ in seen], [("GET", "/api/health")])
         self.assertTrue(all(HEADER_TOKEN.lower() not in hdrs for _, _, hdrs in seen))
