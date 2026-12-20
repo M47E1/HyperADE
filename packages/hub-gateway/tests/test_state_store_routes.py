@@ -1325,6 +1325,28 @@ class StateRoutes(unittest.TestCase):
             hub.toggle_demo(True)
             self.assertEqual(self.tasks(), [])
 
+    def test_extension_status_window_reaches_sql_without_limiting_the_regular_board(self):
+        from hyperade_hub_gateway.extensions import HubExtensionContext
+
+        with self.hub() as hub:
+            ctx = SimpleNamespace(_hub=hub, _require=Mock())
+            sql = []
+            with hub.store.transaction() as db:
+                for i in range(4):
+                    task = tasks.create(db, "local", "codex", str(i))
+                    if i in (0, 3):
+                        tasks.transition(db, task, "RUNNING")
+                db.execute("UPDATE tasks SET updated_at=100")
+                db.set_trace_callback(sql.append)
+            try:
+                result = HubExtensionContext.status_counts(ctx, limit=2)
+            finally:
+                with hub.store.transaction() as db:
+                    db.set_trace_callback(None)
+            self.assertEqual((result["tasks"], result["running"]), (2, 1))
+            self.assertTrue(any("ORDER BY updated_at DESC, id DESC LIMIT 2" in stmt for stmt in sql))
+            self.assertEqual(len(hub.list_tasks({})["tasks"]), 4)
+
     def test_replay_across_restart_and_beyond_hot_cache_keeps_local_scope(self):
         with self.hub() as hub:
             hub.log.add(turn("started"))

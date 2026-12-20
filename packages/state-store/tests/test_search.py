@@ -93,6 +93,99 @@ class SearchTests(unittest.TestCase):
             db.execute("UPDATE messages_index SET body='fallback'")
             self.assertEqual(search.query(db, "fallback")[0]["thread_id"], "t")
 
+    def test_partial_fts_objects_rebuild_on_reopen_without_rebinding_ssh(self):
+        for kind, name in (("view", "search_content"), ("table", "messages_fts"),
+                           ("trigger", "messages_ai"), ("trigger", "messages_ad"), ("trigger", "messages_au"),
+                           ("table", "messages_fts_data"), ("table", "messages_fts_idx"),
+                           ("table", "messages_fts_docsize"), ("table", "messages_fts_config")):
+            with self.subTest(name=name):
+                old = self.database()
+                if not any(row[0] == "fts5" for row in old.execute("PRAGMA module_list")):
+                    self.skipTest("SQLite build has no FTS5")
+                with old:
+                    self.assertTrue(search.claim_ssh(old, "box", "original", "stamp"))
+                    search.index_thread(old, "box", "codex", dict(id="t", title="Harbor café"))
+                    search.quarantine_nodes(old, ("box", "retired"))
+                    old.execute("INSERT INTO ssh_search_retirements VALUES ('retired')")
+                    old.execute(f"DROP {kind} {name}")
+                with self.upgrade_on_disk(old).transaction() as db:
+                    self.assertEqual(search.ssh_owner(db, "box"), ("original", "stamp"))
+                    self.assertFalse(db.execute("SELECT 1 FROM ssh_search_upgrade").fetchone())
+                    self.assertEqual({r[0] for r in db.execute("SELECT node_id FROM search_quarantine")},
+                                     {"box", "retired"})
+                    self.assertEqual(db.execute("SELECT node_id FROM ssh_search_retirements").fetchone()[0], "retired")
+                    self.assertEqual(search.query(db, "cafe")[0]["snippet"], "Harbor café")
+                    self.assertFalse(search.query(db, "cafe", nodes={"other": None}))
+                    db.execute("UPDATE messages_index SET body='updated'")
+                    self.assertFalse(search.query(db, "Harbor"))
+                    self.assertTrue(search.query(db, "updated"))
+                    db.execute("DELETE FROM messages_index")
+                    matches = db.execute("SELECT rowid FROM messages_fts WHERE messages_fts MATCH 'updated'")
+                    self.assertIsNone(matches.fetchone())
+
+    def test_orphaned_fts_triggers_do_not_break_a_pending_flush(self):
+        db = self.database()
+        if not any(row[0] == "fts5" for row in db.execute("PRAGMA module_list")):
+            self.skipTest("SQLite build has no FTS5")
+        with db:
+            search.index_event(db, dict(type="turn.delta", node_id="desk", adapter_id="codex",
+                                        thread_id="t", payload={"delta": "Harbor café"}), 1)
+            db.execute("DROP TABLE messages_fts")
+            self.assertEqual(search.query(db, "Harbor")[0]["snippet"], "Harbor café")
+        with db:
+            _migrate(db)
+            self.assertEqual(search.query(db, "cafe")[0]["thread_id"], "t")
+
+    def test_fts_rechecks_trigger_body_and_postings_but_keeps_healthy_index(self):
+        db = self.database()
+        if not any(row[0] == "fts5" for row in db.execute("PRAGMA module_list")):
+            self.skipTest("SQLite build has no FTS5")
+        with db:
+            search.index_thread(db, "desk", "codex", dict(id="t", title="café"))
+            db.execute("DROP TRIGGER messages_au")
+            db.execute("CREATE TRIGGER messages_au AFTER UPDATE ON messages_index BEGIN SELECT 1; END")
+        with db:
+            _migrate(db)
+            db.execute("UPDATE messages_index SET body='façade'")
+            self.assertTrue(search.query(db, "facade"))
+            db.execute("INSERT INTO messages_fts(messages_fts) VALUES ('delete-all')")
+        with db:
+            _migrate(db)
+            self.assertEqual(search.query(db, "facade")[0]["snippet"], "façade")
+        sql = []
+        db.set_trace_callback(sql.append)
+        with db:
+            _migrate(db)
+        self.assertFalse(any("DROP " in stmt or "'rebuild'" in stmt for stmt in sql))
+
+    def test_fts_failed_rebuild_detaches_triggers_then_recovers_from_authoritative_rows(self):
+        class FailingRebuild(sqlite3.Connection):
+            broken = False
+
+            def execute(self, sql, *args):
+                if self.broken and "'rebuild'" in sql:
+                    raise sqlite3.OperationalError("unavailable")
+                return super().execute(sql, *args)
+
+        db = self.database(FailingRebuild)
+        if not any(row[0] == "fts5" for row in db.execute("PRAGMA module_list")):
+            self.skipTest("SQLite build has no FTS5")
+        with db:
+            search.index_thread(db, "desk", "codex", dict(id="t", title="Original"))
+            db.execute("DROP TRIGGER messages_ad")
+        db.broken = True
+        with db, self.assertLogs(search.__name__, "WARNING"):
+            _migrate(db)
+            triggers = db.execute("SELECT 1 FROM sqlite_master WHERE type='trigger' AND tbl_name='messages_index'")
+            self.assertIsNone(triggers.fetchone())
+            db.execute("UPDATE messages_index SET body='New café'")
+            self.assertEqual(search.query(db, "New")[0]["snippet"], "New café")
+        db.broken = False
+        with db:
+            _migrate(db)
+            self.assertTrue(search.query(db, "cafe"))
+            self.assertFalse(search.query(db, "Original"))
+
     def test_early_v8_repaired_before_activity_index(self):
         legacy = self.legacy_store(7)
         with legacy:

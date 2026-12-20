@@ -107,10 +107,25 @@ def _settings(patch):
     return patch
 
 
-def _channels(rows, *, stored=False):
+def _channels(rows, *, stored=False, legacy=False):
     if not isinstance(rows, list) or len(rows) > 16:
         raise ValueError("Expected at most 16 notification channels")
-    return [_channel(row, stored=stored) for row in rows]
+    return [_channel(row, stored=stored or (legacy and isinstance(row, dict) and "id" in row)) for row in rows]
+
+
+def _preferences(saved, *, legacy=False):
+    if legacy and isinstance(saved, list):
+        saved = {"channels": saved}
+    if (not isinstance(saved, dict) or saved.keys() - _DEFAULT.keys()
+            or legacy and "channels" not in saved):
+        raise ValueError("Invalid notification preferences")
+    cfg = deepcopy(_DEFAULT) | _settings(saved)
+    channels = cfg["channels"] = _channels(cfg["channels"], stored=not legacy, legacy=legacy)
+    if legacy and any(row["config"].keys() - _CHANNEL_KEYS for row in channels):
+        raise ValueError("Invalid legacy notification channel")
+    if len({row["id"] for row in channels}) != len(channels):
+        raise ValueError("Duplicate notification channel IDs")
+    return cfg
 
 
 def _file_version(info):
@@ -169,6 +184,34 @@ def _save(directory, temp):
         raise OSError("Notification preferences changed during publication")
 
 
+def _link_new(directory, name):
+    if os.name == "nt":
+        os.link(directory.path / name, directory.path / _FILENAME)
+    else:
+        os.link(name, _FILENAME, src_dir_fd=directory.fd, dst_dir_fd=directory.fd, follow_symlinks=False)
+
+
+def _migrate_channels(root):
+    # Only the old Hub-level document, never an extension's private channels.
+    source = root / "channels.json"
+    try:
+        version = _revision(source)
+        if version is None:
+            return
+        raw = read_private(source, max_bytes=NOTIFY_LIMIT)
+        cfg = _preferences(decode_json(raw, max_bytes=NOTIFY_LIMIT), legacy=True)
+        with Directory(root) as directory, _stage(directory, encode_json(cfg)) as temp:
+            directory.same_location()
+            if _revision(source) != version:
+                raise OSError("Legacy notification preferences changed")
+            # Publish without replacing a concurrent winner. _stage unlinks
+            # only our temporary name; the original is left intact.
+            with suppress(FileExistsError):
+                _link_new(directory, temp.name)
+    except (OSError, ValueError, RecursionError, NotifyDeliveryError):
+        logger.warning("Legacy notification preferences unavailable; manual migration required")
+
+
 def _delete_posix(parent, version):
     # A writer can change the same inode after open_read. Recheck the full
     # published version on the entry actually moved into our private directory.
@@ -209,11 +252,7 @@ def _rollback(directory, temp, previous):
     directory.same_location()
     path = directory.path / _FILENAME
     if previous is not None:
-        if os.name == "nt":
-            os.link(directory.path / previous.name, path)
-        else:
-            os.link(previous.name, _FILENAME, src_dir_fd=directory.fd, dst_dir_fd=directory.fd,
-                    follow_symlinks=False)
+        _link_new(directory, previous.name)
     restored = previous.version if previous is not None else None
     if _revision(path) != restored:
         raise OSError("Notification preferences changed during recovery")
@@ -234,16 +273,14 @@ class NotifyStore:
         self._vapid_path = self.root / ".hyperade-private" / "vapid.key"
         path = self.root / _FILENAME
         self._revision = _revision(path)
+        if self._revision is None:
+            _migrate_channels(self.root)
+            self._revision = _revision(path)
         if self._revision is not None:
             saved = decode_json(safe_read(path, NOTIFY_LIMIT), max_bytes=NOTIFY_LIMIT)
         else:
             saved = {}
-        if not isinstance(saved, dict) or saved.keys() - _DEFAULT.keys():
-            raise ValueError("Invalid notification preferences")
-        cfg = deepcopy(_DEFAULT) | _settings(saved)
-        cfg["channels"] = _channels(cfg["channels"], stored=True)
-        if len({row["id"] for row in cfg["channels"]}) != len(cfg["channels"]):
-            raise ValueError("Duplicate notification channel IDs")
+        cfg = _preferences(saved)
         self._state = cfg, self._dispatcher(cfg)
 
     def bind_store(self, store):

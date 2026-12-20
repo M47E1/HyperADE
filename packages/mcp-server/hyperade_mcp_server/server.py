@@ -8,7 +8,7 @@ import re
 import select
 import socket
 import sys
-from threading import BoundedSemaphore, Event, Lock, Thread, current_thread, local
+from threading import BoundedSemaphore, Condition, Event, Lock, Thread, current_thread, local
 import time
 from urllib.parse import urlsplit
 
@@ -200,7 +200,9 @@ def serve_stdio(server: McpServer, *, stdin=None, stdout=None, stop_event: Event
     """Serve newline-delimited JSON-RPC 2.0 on stdin/stdout; cancel approvals on EOF."""
     reader = sys.stdin.buffer if stdin is None else stdin
     writer = sys.stdout.buffer if stdout is None else stdout
-    write_lock = Lock()
+    write_turn = Condition()
+    issued = serving = 0
+    broken = False
     threads_lock = Lock()
     workers: set[Thread] = set()
     slots = BoundedSemaphore(16)
@@ -210,15 +212,37 @@ def serve_stdio(server: McpServer, *, stdin=None, stdout=None, stop_event: Event
         return
 
     def write_frame(data: bytes) -> bool:
-        with write_lock:
-            try:
-                writer.write(data + b"\n")
-                writer.flush()
-                return True
-            except OSError:
-                disconnect.set()
-                server._cancel_inflight(scope=scope)  # The reader may still be blocked on stdin.
+        nonlocal issued, serving, broken
+        frame = data + b"\n"
+        # A ticket owns stdout through flush, not the mutex. EOF cancels calls
+        # but must still drain their replies; only a failed write poisons stdout.
+        with write_turn:
+            ticket = issued
+            issued += 1
+            write_turn.wait_for(lambda: broken or ticket == serving)
+            if broken:
                 return False
+        sent = False
+        try:
+            while frame:
+                count = writer.write(frame)
+                if count is None or count == len(frame):
+                    break
+                if not 0 < count < len(frame):
+                    raise OSError("Incomplete stdio write")
+                frame = memoryview(frame)[count:]
+            writer.flush()
+            sent = True
+        except (OSError, ValueError):
+            disconnect.set()
+        finally:
+            with write_turn:
+                broken = not sent
+                serving += 1
+                write_turn.notify_all()
+        if not sent:
+            server._cancel_inflight(scope=scope)  # The reader may still be blocked on stdin.
+        return sent
 
     def run_call(msg: dict, req_cancel: Event):
         try:

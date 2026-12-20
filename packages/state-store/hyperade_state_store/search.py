@@ -15,11 +15,87 @@ _KEY = "node_id=? AND adapter_id=? AND thread_id=?"
 _PUT = """INSERT INTO messages_index(thread, slot, body, seq) VALUES (?, ?, ?, ?)
           ON CONFLICT(thread, slot) DO UPDATE SET body=excluded.body, seq=excluded.seq
           WHERE body != excluded.body"""
+_INSERT = "INSERT INTO messages_fts(rowid, body) VALUES (new.id, fts_text(new.body));"
+_DELETE = "INSERT INTO messages_fts(messages_fts, rowid, body) VALUES ('delete', old.id, fts_text(old.body));"
+_FTS_TRIGGERS = {
+    "messages_ai": f"CREATE TRIGGER messages_ai AFTER INSERT ON messages_index BEGIN {_INSERT} END",
+    "messages_ad": f"CREATE TRIGGER messages_ad AFTER DELETE ON messages_index BEGIN {_DELETE} END",
+    "messages_au": f"CREATE TRIGGER messages_au AFTER UPDATE OF body ON messages_index BEGIN {_DELETE} {_INSERT} END",
+}
+_FTS_DDL = {
+    "search_content": """CREATE VIEW search_content AS
+                  SELECT id, fts_text(body) AS body FROM messages_index""",
+    "messages_fts": """CREATE VIRTUAL TABLE messages_fts
+                  USING fts5(body, content='search_content', content_rowid='id', tokenize='unicode61')""",
+    **_FTS_TRIGGERS,
+}
+_FTS_SHADOWS = tuple("messages_fts_" + suffix for suffix in ("data", "idx", "docsize", "config"))
+_FTS_NAMES = (*_FTS_DDL, *_FTS_SHADOWS)
+_FTS_SCHEMA = "SELECT name, type, sql FROM sqlite_master WHERE name IN (" + ",".join("?" for _ in _FTS_NAMES) + ")"
 
 
 def fts_text(text):
     # Split adjoining Han and Latin tokens with ASCII unit separators (31) in FTS only.
     return text if text.isascii() else _CJK.sub(r"\037\g<0>\037", text)
+
+
+def _check_fts_schema(db):
+    """Never leave partial triggers attached to writes by flush()."""
+    objects = {name: (kind, sql) for name, kind, sql in db.execute(_FTS_SCHEMA, _FTS_NAMES)}
+    if (all(name in objects and objects[name][1] == ddl for name, ddl in _FTS_DDL.items())
+            and all(name in objects and objects[name][0] == "table" for name in _FTS_SHADOWS)):
+        return True
+    if _FTS_TRIGGERS.keys() & objects.keys():
+        detach_fts(db)
+    return False
+
+
+def detach_fts(db):
+    for name in _FTS_TRIGGERS:
+        db.execute("DROP TRIGGER IF EXISTS " + name)
+
+
+def _rebuild_fts(db):
+    try:
+        db.execute("DROP TABLE IF EXISTS messages_fts")
+    except sqlite3.OperationalError:
+        # A missing/corrupt config can prevent FTS5 even opening the table
+        # for DROP. Borrow this SQLite build's format solely for disposal.
+        db.execute("CREATE VIRTUAL TABLE temp.fresh_fts USING fts5(body)")
+        db.execute("DROP TABLE IF EXISTS messages_fts_config")
+        db.execute("CREATE TABLE messages_fts_config AS SELECT * FROM temp.fresh_fts_config")
+        db.execute("DROP TABLE temp.fresh_fts")
+        db.execute("DROP TABLE messages_fts")
+    for name in _FTS_SHADOWS:  # An absent virtual table can leave orphan shadows.
+        db.execute("DROP TABLE IF EXISTS " + name)
+    db.execute("DROP VIEW IF EXISTS search_content")
+    for ddl in _FTS_DDL.values():
+        db.execute(ddl)
+    db.execute("INSERT INTO messages_fts(messages_fts) VALUES ('rebuild')")
+
+
+def configure_fts(db):
+    if not any(row[0] == "fts5" for row in db.execute("PRAGMA module_list")):
+        detach_fts(db)
+        return
+    if _check_fts_schema(db):
+        try:
+            # Also compare the external content: intact objects can contain stale postings.
+            db.execute("INSERT INTO messages_fts(messages_fts, rank) VALUES ('integrity-check', 1)")
+            return
+        except sqlite3.DatabaseError:
+            if not db.in_transaction:
+                raise
+            detach_fts(db)
+    # Roll back a failed rebuild without reconnecting broken triggers. The
+    # authoritative rows and SSH ownership are outside this derived index.
+    db.execute("SAVEPOINT rebuild_fts")
+    try:
+        _rebuild_fts(db)
+    except sqlite3.DatabaseError:
+        db.execute("ROLLBACK TO rebuild_fts")
+        logger.warning("Search index unavailable; using literal search")
+    db.execute("RELEASE rebuild_fts")
 
 
 def update(store, project, *args):
@@ -495,11 +571,11 @@ def query(db, q, *, node_id=None, adapter_id=None, limit=30, nodes=None):
     q = q.replace("\0", " ").strip()
     if not q:
         return []
+    ready = _check_fts_schema(db)
     flush(db)
     # One quoted FTS phrase, never a user-supplied expression. unicode61 treats
     # whole CJK runs as tokens, so use literal substring matching for those.
-    fts = not _CJK.search(q) and db.execute(
-        "SELECT 1 FROM sqlite_master WHERE name='messages_ai'").fetchone()
+    fts = ready and not _CJK.search(q)
     if fts:
         source = "messages_fts JOIN messages_index m ON m.id=messages_fts.rowid"
         where = "messages_fts MATCH ?"

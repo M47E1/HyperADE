@@ -2,6 +2,8 @@
 
 import json
 import logging
+from contextlib import contextmanager
+from contextvars import ContextVar
 from time import time
 
 from .artifacts import strip_artifacts
@@ -18,6 +20,7 @@ _FAILED = ("failed", "cancelled", "canceled", "interrupted", "aborted", "stopped
 _END_EVENTS = ("turn.completed", "turn.failed", "turn.stopped")
 _TASK_EVENTS = ("turn.started", "turn.approval_required", "thread.updated", *_END_EVENTS)
 _KEY = "node_id=? AND adapter_id=? AND thread_id=?"
+_RECENT_WINDOW = ContextVar("task_recent_window", default=None)
 logger = logging.getLogger(__name__)
 
 
@@ -114,7 +117,24 @@ def transition(db, task_id, state, *, new_turn=False, turn_id=None, started_seq=
                 starting, next_inferred, task_id))
 
 
-def list_tasks(db, *, node_id=None, adapter_id=None, state=None, include_revoked=False):
+def _bounded_limit(limit):
+    if type(limit) is not int:
+        raise ValueError("Expected an integer task limit")
+    return max(1, min(limit, _RECENT_WINDOW.get() or 500))
+
+
+@contextmanager
+def recent_window(limit):
+    """Cap the current projection even through a Hub that doesn't forward limit."""
+    bounded = _bounded_limit(limit)
+    token = _RECENT_WINDOW.set(bounded)
+    try:
+        yield bounded
+    finally:
+        _RECENT_WINDOW.reset(token)
+
+
+def list_tasks(db, *, node_id=None, adapter_id=None, state=None, include_revoked=False, limit=None):
     if state is not None and state not in _ALLOWED:
         raise ValueError("Invalid task state")
     filters = {"node_id": node_id, "adapter_id": adapter_id, "state": state}
@@ -122,7 +142,12 @@ def list_tasks(db, *, node_id=None, adapter_id=None, state=None, include_revoked
     if not include_revoked:
         where.append("revoked=0")
     sql = "SELECT * FROM tasks" + (" WHERE " + " AND ".join(where) if where else "")
-    return [dict(row) for row in db.execute(sql + " ORDER BY updated_at DESC, id DESC", filters)]
+    sql += " ORDER BY updated_at DESC, id DESC"
+    window = _RECENT_WINDOW.get() if limit is None else _bounded_limit(limit)
+    if window is not None:
+        sql += " LIMIT :limit"
+        filters["limit"] = window
+    return [dict(row) for row in db.execute(sql, filters)]
 
 
 def _current(db, key, node_generation=None):

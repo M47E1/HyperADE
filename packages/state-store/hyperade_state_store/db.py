@@ -434,11 +434,6 @@ def _apply_v8(db):
         db.execute(statement)
 
 
-def _drop_search_triggers(db):
-    for name in ("messages_ai", "messages_ad", "messages_au"):
-        db.execute("DROP TRIGGER IF EXISTS " + name)
-
-
 def _migrate(db):
     db.create_function("strip_artifacts", 1, artifacts.strip_artifacts)
     db.create_function("strip_event", 1, artifacts.strip_event)
@@ -450,7 +445,7 @@ def _migrate(db):
         raise ValueError("State database requires a newer Hub")
     if current < 7:
         # v7 rewrites indexed bodies. Detach old triggers even on builds without FTS5.
-        _drop_search_triggers(db)
+        search.detach_fts(db)
     if current >= 8:
         # Early v8 stores lack events.node_generation, required by the v10 index.
         _apply_v8(db)
@@ -481,24 +476,7 @@ def _configure_search(db):
     db.execute("CREATE TABLE IF NOT EXISTS search_quarantine (node_id TEXT PRIMARY KEY NOT NULL)")
     db.execute("""CREATE TABLE IF NOT EXISTS ssh_search_retirements (
                   node_id TEXT PRIMARY KEY NOT NULL REFERENCES search_quarantine(node_id) ON DELETE CASCADE)""")
-    # Keep the ordinary table authoritative if a database moves between SQLite builds.
-    if not any(row[0] == "fts5" for row in db.execute("PRAGMA module_list")):
-        _drop_search_triggers(db)
-        return
-    if db.execute("SELECT 1 FROM sqlite_master WHERE name='messages_ai'").fetchone():
-        return
-    db.execute("DROP TABLE IF EXISTS messages_fts")
-    db.execute("DROP VIEW IF EXISTS search_content")
-    db.execute("""CREATE VIEW search_content AS
-                  SELECT id, fts_text(body) AS body FROM messages_index""")
-    db.execute("""CREATE VIRTUAL TABLE messages_fts
-                  USING fts5(body, content='search_content', content_rowid='id', tokenize='unicode61')""")
-    insert = "INSERT INTO messages_fts(rowid, body) VALUES (new.id, fts_text(new.body));"
-    delete = "INSERT INTO messages_fts(messages_fts, rowid, body) VALUES ('delete', old.id, fts_text(old.body));"
-    db.execute(f"CREATE TRIGGER messages_ai AFTER INSERT ON messages_index BEGIN {insert} END")
-    db.execute(f"CREATE TRIGGER messages_ad AFTER DELETE ON messages_index BEGIN {delete} END")
-    db.execute(f"CREATE TRIGGER messages_au AFTER UPDATE OF body ON messages_index BEGIN {delete} {insert} END")
-    db.execute("INSERT INTO messages_fts(messages_fts) VALUES ('rebuild')")
+    search.configure_fts(db)
 
 
 class StateStore:

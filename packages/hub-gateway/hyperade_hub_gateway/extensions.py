@@ -35,6 +35,7 @@ from hyperade_protocol import (
 )
 from hyperade_protocol._extension_runtime import ExtensionContext, ExtensionRegistry, resolve_ext_dirs
 from hyperade_protocol.extensions import extension_subpath, validate_config_value
+from hyperade_state_store import tasks as task_store
 
 from .assets import TEXT_TYPES, THEME_TYPES, _gzip_ok, safe_read
 from .remote import reply
@@ -44,11 +45,13 @@ _ASSET_TYPES = {ext: TEXT_TYPES[ext] for ext in (".js", ".mjs", ".css", ".json")
 _ASSET_TYPES.update(THEME_TYPES)
 _ASSET_TYPES[".woff2"] = "font/woff2"
 _ASSET_LIMIT = 4 << 20
+_TRACKER_LIMIT = 16 << 10
 EXTENSION_DELETE = re.compile(r"/api/extensions/([a-z0-9][a-z0-9_-]{0,31})")
 _SETTINGS = re.compile(EXTENSION_DELETE.pattern + r"/(config|toggle|scan)")
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 _EMPTY_SNAPSHOT = MappingProxyType({})
 _INVALID_SNAPSHOT = MappingProxyType({})  # Unlike missing state, never grants implicit CLI consent.
+_DISABLED_RECORD = MappingProxyType({"enabled": False, "trusted_sha256": ""})
 _GENERATION = "_generation"  # Manifest field keys must start with a letter.
 _ORIGINS = "_origins"
 _UNBOUND = "_unbound_secrets"
@@ -123,16 +126,23 @@ def extension_tree_sha256(ext_dir: Path) -> str:
     return _tree_hash(Path(ext_dir).absolute(), {})
 
 
+def _private_object(raw, *, limit=DEFAULT_MAX_JSON_BYTES):
+    try:
+        value = decode_json(raw, max_bytes=limit)
+    except RecursionError:
+        raise ValueError("Invalid private extension file") from None
+    if not isinstance(value, dict):
+        raise ValueError("Invalid private extension file")
+    return value
+
+
 def _read_private_object(path):
     try:
         path.lstat()  # Missing state need not have a private parent yet.
         raw = read_private(path, max_bytes=DEFAULT_MAX_JSON_BYTES)
     except FileNotFoundError:
         return {}
-    value = decode_json(raw)
-    if not isinstance(value, dict):
-        raise ValueError("Invalid private extension file")
-    return value
+    return _private_object(raw)
 
 
 def _private_bytes(value):
@@ -442,7 +452,7 @@ class ExtensionStateStore:
             slot.lock.release()
 
     @staticmethod
-    def _validate_state(state):
+    def _validate_state(state, *, isolate=False):
         for ext_id, entry in state.items():
             validate_ext_id(ext_id)
             if (not isinstance(entry, dict)
@@ -455,18 +465,19 @@ class ExtensionStateStore:
                         not isinstance(entry["privileged_grants"], str)
                         or not _SHA256_RE.fullmatch(entry["privileged_grants"])))
                     or ("warnings_accepted" in entry and type(entry["warnings_accepted"]) is not bool)):
-                raise ValueError("Invalid extension state")
+                if not isolate:
+                    raise ValueError("Invalid extension state")
+                # Never turn damaged consent into a missing (implicitly trusted) record.
+                state[ext_id] = _DISABLED_RECORD
 
-    def _read_raw_state(self):
+    def _read_raw_state(self, *, isolate=False):
         try:
             self.path.lstat()  # Missing state need not have a private parent yet.
             raw = read_private(self.path, max_bytes=DEFAULT_MAX_JSON_BYTES)
         except FileNotFoundError:
             return None, {}
-        value = decode_json(raw)
-        if not isinstance(value, dict):
-            raise ValueError("Invalid private extension file")
-        self._validate_state(value)
+        value = _private_object(raw)
+        self._validate_state(value, isolate=isolate)
         return raw, value
 
     def load(self):
@@ -474,11 +485,14 @@ class ExtensionStateStore:
 
     def read_snapshot(self):
         try:
-            raw, state = self._read_raw_state()
+            raw, state = self._read_raw_state(isolate=True)
         except ValueError:
             logging.getLogger(__name__).warning("Invalid extensions.state.json; all extensions disabled until repaired")
             return _INVALID_SNAPSHOT, self.fingerprint()
-        frozen = MappingProxyType({k: MappingProxyType(dict(v)) for k, v in state.items()})
+        if any(v is _DISABLED_RECORD for v in state.values()):
+            logging.getLogger(__name__).warning("Invalid extensions.state.json entries; implicit consent disabled")
+        frozen = MappingProxyType({k: _DISABLED_RECORD if v is _DISABLED_RECORD else MappingProxyType(v)
+                                   for k, v in state.items()})
         return frozen, ("missing" if raw is None else sha256(raw).hexdigest())
 
     def fingerprint(self):
@@ -845,6 +859,8 @@ class _LoadPolicy:
         self._manifests, self._pins, self._scan_cache = {}, {}, {}
         self.granted_capabilities: dict[str, tuple[str, ...]] = {}
         self._snapshot = snapshot
+        self._implicit_ok = snapshot is not _INVALID_SNAPSHOT and not any(
+            entry is _DISABLED_RECORD for entry in (snapshot or {}).values())
         self._implicit_digests: dict[tuple[str, str], str] = dict(implicit_digests) if implicit_digests else {}
         self._implicit_sealed = bool(implicit_sealed)
 
@@ -881,7 +897,7 @@ class _LoadPolicy:
         fingerprints = {}
         snapshot = self._snapshot
         record = snapshot.get(ext_id) if snapshot is not None else None
-        allow_implicit = snapshot is not _INVALID_SNAPSHOT and (explicit or declaration_only)
+        allow_implicit = self._implicit_ok and (explicit or declaration_only)
         allowed, meta = trust_check(
             ext_id, path, manifest, self.store,
             explicit=allow_implicit,
@@ -1063,9 +1079,19 @@ class HubExtensionContext(ExtensionContext):
                                       state="DONE" if kind == "turn.completed" and not failed else "ABORTED"))
         return turns
 
-    def status_counts(self):
+    def status_counts(self, *, limit: int = 200):
+        """Count recent, visible tasks; node counts still cover the entire mesh."""
         self._require("status.read")
-        tasks = self._hub.list_tasks({})["tasks"]
+        with task_store.recent_window(limit) as bounded:
+            try:
+                result = self._hub.list_tasks({"limit": str(bounded)})
+            except (ValueError, AdapterError) as exc:
+                # Older Hubs reject unknown filters. Keep their visibility checks
+                # and the same SQL cap, rather than reading the store directly.
+                if isinstance(exc, AdapterError) and exc.status != 400:
+                    raise
+                result = self._hub.list_tasks({})
+        tasks = result["tasks"][:bounded]
         nodes = self._hub.state()["nodes"]
         return {"tasks": len(tasks), "running": sum(t["state"] == "RUNNING" for t in tasks),
                 "nodes": len(nodes), "online": sum(n.get("online") is True for n in nodes)}
@@ -1118,9 +1144,11 @@ class HubExtensionContext(ExtensionContext):
         return root, root / name
 
     def read_private(self, name: str, *, max_bytes: int = DEFAULT_MAX_JSON_BYTES) -> bytes:
+        if type(max_bytes) is not int or max_bytes < 0:
+            raise ValueError("Invalid private file size limit")
         root, path = self._private_file(name, create=False)
         with private_directory(root, create=False):
-            return read_private(path, max_bytes=max_bytes)
+            return read_private(path, max_bytes=min(max_bytes, DEFAULT_MAX_JSON_BYTES))
 
     def write_private(self, name: str, data: bytes) -> None:
         if not isinstance(data, (bytes, bytearray)):
@@ -1167,7 +1195,8 @@ def _migrate_legacy_private(legacy_dir: Path, private_dir: Path, filename: str) 
         return
     try:
         with private_directory(legacy_dir, create=False):
-            raw = read_private(legacy, max_bytes=65536)
+            raw = read_private(legacy, max_bytes=_TRACKER_LIMIT)
+        _private_object(raw, limit=_TRACKER_LIMIT)
         write_private(dest, raw)
     except (OSError, ValueError) as exc:
         raise RuntimeError(f"Legacy {filename} requires manual migration to private storage") from exc

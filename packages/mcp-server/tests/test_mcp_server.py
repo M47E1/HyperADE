@@ -13,7 +13,7 @@ import socket
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
-from threading import BoundedSemaphore, Event, Lock, Thread
+from threading import BoundedSemaphore, Condition, Event, Lock, Thread
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, call, patch
@@ -184,6 +184,86 @@ class CliAndStdioTests(unittest.TestCase):
         self.assertEqual(ok["result"]["structuredContent"], {"ok": True})
         self.assertEqual(err["error"]["code"], -32600)
         self.assertEqual(ping, {"jsonrpc": "2.0", "id": 3, "result": {}})
+
+    def test_stdio_short_writes_and_slow_flush_keep_fifo_without_holding_mutex(self):
+        first_flush, waiting, release = Event(), Event(), Event()
+        mutex, out, observations = Lock(), BytesIO(), []
+
+        class Turns(Condition):
+            def wait(self, timeout=None):
+                waiting.set()
+                return super().wait(timeout)
+
+        class Writer:
+            def write(self, data):
+                observations.append(("write", mutex.locked()))
+                return out.write(data[:7])
+
+            def flush(self):
+                observations.append(("flush", mutex.locked()))
+                if not first_flush.is_set():
+                    first_flush.set()
+                    release.wait(5)
+
+        def frames():
+            yield tool("list_tasks", 0, note="一\ntwo")
+            try:
+                self.assertTrue(first_flush.wait(2))
+                yield tool("list_tasks", 1, note="three")
+                self.assertTrue(waiting.wait(2), "second writer could not reserve a turn")
+                self.assertEqual([r["id"] for r in replies(out)], [0])
+            finally:
+                release.set()
+            yield b""  # EOF must not discard queued replies.
+
+        registry, reader = Mock(), Mock()
+        registry.call.side_effect = lambda name, args, **kw: args
+        reader.readline.side_effect = frames()
+        with patch.object(mcp_server_mod, "Condition", return_value=Turns(mutex)):
+            serve_stdio(McpServer(registry), stdin=reader, stdout=Writer())
+        rows = replies(out)
+        self.assertEqual([(r["id"], r["result"]["structuredContent"]["note"]) for r in rows],
+                         [(0, "一\ntwo"), (1, "three")])
+        self.assertEqual(observations.count(("flush", False)), 2)
+        self.assertFalse(any(held for _, held in observations))
+
+    def test_stdio_output_failure_cancels_outside_mutex_and_never_appends_a_new_frame(self):
+        for failure in ("zero", "closed", "flush"):
+            with self.subTest(failure=failure):
+                server, writer, mutex = McpServer(Mock()), Mock(), Lock()
+                writer.write.return_value = None
+                if failure == "zero":
+                    writer.write.return_value = 0
+                elif failure == "closed":
+                    writer.write.side_effect = ValueError("closed")
+                else:
+                    writer.flush.side_effect = BrokenPipeError()
+                cancelled = []
+                with (patch.object(mcp_server_mod, "Condition", return_value=Condition(mutex)),
+                      patch.object(server, "_cancel_inflight",
+                                   side_effect=lambda **kw: cancelled.append(mutex.locked()))):
+                    serve_stdio(server, stdin=BytesIO(frame("ping", 1) + frame("ping", 2)), stdout=writer)
+                self.assertEqual(writer.write.call_count, 1)
+                self.assertEqual(writer.flush.call_count, int(failure == "flush"))
+                self.assertTrue(cancelled)
+                self.assertFalse(any(cancelled))
+
+    def test_room_stdio_large_send_exception_remains_scoped(self):
+        registry = Mock(_room_token="room")
+        registry.call.return_value = {"ok": True}
+        server, out = McpServer(registry), BytesIO()
+        send = tool("room_send", "room")
+        exact = sized(send, mcp_server_mod.MAX_ROOM_SEND_BYTES)
+        over = sized(send, mcp_server_mod.MAX_ROOM_SEND_BYTES + 1)
+        serve_stdio(server, stdin=BytesIO(exact + over + frame("ping", 2)), stdout=out)
+        rows = replies(out)
+        self.assertEqual(len(rows), 3)
+        self.assertEqual([r["result"]["structuredContent"] for r in rows if "structuredContent" in r.get("result", {})],
+                         [{"ok": True}])
+        self.assertEqual([r["error"]["code"] for r in rows if "error" in r], [-32600])
+        registry.call.assert_called_once()
+        registry._room_token = None
+        self.assertEqual(json.loads(server.handle_raw(exact[:-1]))["error"]["code"], -32600)
 
     def test_stdio_17th_call_rejected_without_blocking_cancel_or_eof(self):
         started_lock = Lock()

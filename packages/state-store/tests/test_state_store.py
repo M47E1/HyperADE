@@ -112,6 +112,38 @@ class StoreTests(unittest.TestCase):
             self.assertIsNone(push.get(db, new)["last_used_at"])
             self.assertEqual(len(push.ids(db)), 32)
 
+    def test_task_window_is_sql_limited_ordered_and_filters_before_limit(self):
+        with self.store.transaction() as db:
+            db.executemany("""INSERT INTO tasks(node_id, adapter_id, thread_id, state, created_at, updated_at, revoked)
+                              VALUES (?, 'codex', ?, 'DONE', 0, ?, ?)""",
+                           (("local" if i != 502 else "peer", str(i), i // 2, i == 503) for i in range(504)))
+            sql = []
+            db.set_trace_callback(sql.append)
+            rows = tasks.list_tasks(db, node_id="local", state="DONE", limit=2)
+            self.assertEqual([row["thread_id"] for row in rows], ["501", "500"])
+            self.assertIn("ORDER BY updated_at DESC, id DESC LIMIT 2", sql[-1])
+            self.assertEqual(len(tasks.list_tasks(db, limit=10**30)), 500)
+            self.assertEqual(tasks.list_tasks(db, limit=-1)[0]["thread_id"], "502")
+            self.assertEqual(tasks.list_tasks(db, limit=0, include_revoked=True)[0]["thread_id"], "503")
+            self.assertEqual(len(tasks.list_tasks(db)), 503)
+            for bad in (True, 1.5, "1; DELETE FROM tasks"):
+                with self.subTest(limit=bad), self.assertRaises(ValueError):
+                    tasks.list_tasks(db, limit=bad)
+
+    def test_task_window_survives_legacy_projection_without_leaking_to_other_calls(self):
+        from contextvars import Context
+
+        with self.store.transaction() as db:
+            for i in range(4):
+                tasks.create(db, "local", "codex", str(i))
+            with self.assertRaises(RuntimeError), tasks.recent_window(2):
+                self.assertEqual(len(tasks.list_tasks(db)), 2)
+                self.assertEqual(len(tasks.list_tasks(db, limit=3)), 2)
+                self.assertEqual(len(tasks.list_tasks(db, limit=1)), 1)
+                self.assertEqual(len(Context().run(tasks.list_tasks, db)), 4)
+                raise RuntimeError("projection failed")
+            self.assertEqual(len(tasks.list_tasks(db)), 4)
+
     def test_all_transitions_and_explicit_restarts(self):
         allowed = {"IDLE": {"RUNNING"}, "RUNNING": {"WAITING_APPROVAL", "DONE", "ABORTED"},
                    "WAITING_APPROVAL": {"RUNNING", "ABORTED"}, "DONE": set(), "ABORTED": set()}

@@ -1438,6 +1438,52 @@ def register_hub(ctx):
                 self.assertNotIn("secret", warnings)
                 self.assertEqual(path.read_bytes(), raw)
 
+    def test_damaged_record_keeps_valid_pins_but_never_grants_implicit_consent(self):
+        clean = fixture(self.managed, "clean", target="both", backend=BACKEND)
+        damaged = fixture(self.root, "damaged", target="both", backend=BACKEND)
+        unrecorded = fixture(self.root, "unrecorded", target="both")
+        store = ExtensionStateStore(self.data)
+        raw = encode_json({
+            "clean": {"enabled": True, "trusted_sha256": extension_tree_sha256(clean)},
+            "damaged": {"enabled": True, "trusted_sha256": extension_tree_sha256(damaged),
+                        "privileged_grants": "private-detail"},
+        })
+        write_private(store.path, raw)
+        with self.assertLogs(hub_extensions.__name__, "WARNING") as logs:
+            self.start(damaged, unrecorded, embedded=True)
+            for rows in self.hub._extension_state().values():
+                self.assertEqual({row["id"]: row["status"] for row in rows},
+                                 {"clean": "active", "damaged": "disabled", "unrecorded": "disabled"})
+            snapshot, fingerprint = store.read_snapshot()
+        self.assertNotIn("private-detail", str(logs.output))
+        self.assertEqual(fingerprint, hashlib.sha256(raw).hexdigest())
+        self.assertEqual(dict(snapshot["damaged"]), {"enabled": False, "trusted_sha256": ""})
+        with self.assertRaises(TypeError):
+            snapshot["clean"]["enabled"] = False
+        with self.assertRaises(ValueError):
+            store.toggle("clean", clean, {"enabled": False})
+        self.assertEqual(store.path.read_bytes(), raw)
+
+    def test_unreadable_backend_config_does_not_abort_peer_registration(self):
+        backend = "def register_hub(ctx):\n    ctx.get_config()\n"
+        clean = fixture(self.root, "clean", backend=backend)
+        broken = fixture(self.root, "broken", backend=backend)
+        large = fixture(self.root, "large", backend=backend)
+        store = ExtensionStateStore(self.data)
+        config = store._config_paths("broken")[0]
+        secret = store._config_paths("large")[1]
+        write_private(config, b'{"private-detail":')
+        oversized = b"{}".ljust(DEFAULT_MAX_JSON_BYTES + 1)
+        write_private(secret, oversized)
+        self.start(clean, broken, large)
+        rows = {row["id"]: row for row in self.hub.extensions.listing()}
+        self.assertEqual(rows["clean"]["status"], "active")
+        for name in ("broken", "large"):
+            self.assertEqual(rows[name]["error"], "backend_register_failed")
+        self.assertNotIn("private-detail", str(rows))
+        self.assertEqual(config.read_bytes(), b'{"private-detail":')
+        self.assertEqual(secret.read_bytes(), oversized)
+
     def test_implicit_cli_forbids_unhashable_and_carries_pins_across_initial_retry(self):
         # Unhashable explicit CLI extension (contains .env) must not be implicitly loaded.
         bad_dir = fixture(self.root / "bad-cli", "unhashable", target="both", backend=BACKEND)
