@@ -18,7 +18,7 @@
       "name": "Bot Bridge",
       "version": "0.1.0",
       "url": "https://github.com/M47E1/HyperADE/releases/latest/download/hyperade-mod-bot-bridge-0.1.0.tar.gz",
-      "sha256": "d3f55cdd020fa273a699f7e5840df9666d34d84df959626ba384931eb178c11e",
+      "sha256": "c3ed67eb40247d39ca68bf64ad303dbd9185e049fcf501ab345b9f3371e6ff4d",
       "description": "Opt-in Telegram and Feishu webhook bridge for status, pending decision metadata and one-time responses.",
       "author": "HyperADE",
       "slots": [

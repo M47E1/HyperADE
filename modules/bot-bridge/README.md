@@ -20,7 +20,7 @@ The sole cookie-free route is the literal **POST /api/ext/bot-bridge/inbound** o
 | `/approve <id>` | One-time accept only. No options, answers or persistent grants. Filtered accepts are blocked. |
 | `/decline <id> [reason]` | Decline with an optional single-line reason (up to 1,000 characters). Reasons go to the Hub inbox, not the bridge audit. |
 
-Use the **inbox ID**, not an upstream request ID. Both actions use the Hub's shared decision settlement. `already_settled: true` includes an in-progress claim; check the Hub for the final outcome. Other commands (including `/ask`) return `400`, never a write.
+Use the **inbox ID**, not an upstream request ID. Both actions use the Hub's shared decision settlement. An in-progress claim returns `409` (`approval_in_progress`), while a settled item returns `200` with `already_settled: true`; check the Hub for the final outcome. Other commands (including `/ask`) return `400`, never a write.
 
 ## Owner routes
 
