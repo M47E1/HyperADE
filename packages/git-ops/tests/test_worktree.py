@@ -96,6 +96,74 @@ class WorktreeTests(unittest.TestCase):
         self.assertEqual(self.error(409, "dirty_worktree", self.remove)["dirty_paths"], ["vendor"])
         self.assertTrue(path.exists())
 
+    def test_gone_checkout_unregisters_only_its_own_git_entry(self):
+        path = Path(self.create()["path"])
+        sibling = Path(self.create("other")["path"])
+        shutil.rmtree(path)
+        shutil.rmtree(sibling)
+        with (patch.object(worktree, "_dirty", side_effect=AssertionError("no checkout")),
+              patch.object(worktree, "_force_remove", side_effect=AssertionError("no force"))):
+            result = self.remove(force=True)
+        self.assertTrue(result["ok"])
+        self.assertFalse(result["branch_deleted"])
+        self.assertFalse(worktree._baseline(path).exists())
+        self.assertTrue(worktree._baseline(sibling).is_file())
+        self.assertEqual([r["branch"] for r in list_worktrees(self.repo, self.data)], ["main", "hyperade/other"])
+        self.assertEqual(git(self.repo, "branch", "--list", "hyperade/job-1"), "hyperade/job-1")
+
+    def test_baseline_cleanup_failure_after_removal_can_be_retried(self):
+        unlink = Path.unlink
+        for external in (False, True):
+            task = "gone" if external else "normal"
+            path = Path(self.create(task)["path"])
+            baseline = worktree._baseline(path)
+            if external:
+                shutil.rmtree(path)
+
+            def busy(file, *args, **kwargs):
+                if file == baseline:
+                    raise PermissionError("in use")
+                return unlink(file, *args, **kwargs)
+
+            with self.subTest(external=external), patch.object(Path, "unlink", busy):
+                result = self.remove(task)
+            self.assertTrue(result["ok"] and result["baseline_cleanup_pending"])
+            self.assertFalse(path.exists())
+            self.assertTrue(baseline.is_file())
+            self.assertEqual(len(list_worktrees(self.repo, self.data)), 1)
+            retried = self.remove(task, delete_branch=True)
+            self.assertNotIn("baseline_cleanup_pending", retried)
+            self.assertFalse(retried["branch_deleted"])
+            self.assertFalse(baseline.exists())
+            self.error(403, "unmanaged_worktree", self.remove, task)
+
+    def test_missing_git_pointer_or_replaced_checkout_is_not_a_gone_worktree(self):
+        path = Path(self.create()["path"])
+        pointer = path / ".git"
+        pointer.unlink()
+        (path / "tracked").write_bytes(b"keep")
+        self.error(403, "unmanaged_worktree", self.remove, force=True)
+        self.assertEqual((path / "tracked").read_bytes(), b"keep")
+        outside = self.root / "elsewhere"
+        path.rename(outside)
+        link_directory(path, outside)
+        self.error(403, "unsafe_path", self.remove, force=True)
+        self.assertTrue(worktree._baseline(path).is_file())
+        self.assertEqual((outside / "tracked").read_bytes(), b"keep")
+
+    def test_orphan_cleanup_rejects_invalid_baseline_or_moved_branch(self):
+        path = Path(self.create()["path"])
+        baseline = worktree._baseline(path)
+        git(self.repo, "worktree", "remove", str(path))
+        baseline.write_text('{"tracked":"invalid"}')
+        self.error(403, "unmanaged_worktree", self.remove, force=True)
+        baseline.write_text("{}")
+        moved = self.root / "moved"
+        git(self.repo, "worktree", "add", str(moved), "hyperade/job-1")
+        self.error(403, "unmanaged_worktree", self.remove, force=True, delete_branch=True)
+        self.assertTrue(baseline.is_file())
+        self.assertTrue((moved / "tracked").exists())
+
     def test_unmerged_commits_keep_the_branch_even_with_force(self):
         path = Path(self.create()["path"])
         git(path, "commit", "--allow-empty", "-m", "work in progress")

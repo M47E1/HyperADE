@@ -7,6 +7,7 @@ import re
 import secrets
 import stat
 import time
+from collections import OrderedDict
 from contextlib import ExitStack
 from functools import cached_property
 from http.client import HTTPException
@@ -22,6 +23,7 @@ DEFAULT_TTL = 86400
 MAX_TTL = 604800
 _INDEX = "index.json"
 _INDEX_LIMIT = 4 << 20
+_VERIFIED_LIMIT = 32  # At most 25 MiB of block digests for 100 GiB grants.
 _PREVIEWS = {"image/jpeg", "image/png", "image/webp", "image/gif", "text/plain",
              "text/markdown", "application/pdf", "application/json"}
 
@@ -272,7 +274,7 @@ class Outbox:
     def __init__(self, directory, drop_dir, *, sensitive_segment, clock=time.time):
         self.directory, self.drop_dir = Path(directory), Path(drop_dir)
         self.sensitive_segment, self.clock, self._lock = sensitive_segment, clock, Lock()
-        self._verified: dict[str, _Verified] = {}
+        self._verified: OrderedDict[str, _Verified] = OrderedDict()
         if not is_plain_local(self.directory.parent):
             raise DropError(400, "Unsafe outbox parent")
         self.directory.mkdir(mode=0o700, exist_ok=True)
@@ -447,6 +449,9 @@ class Outbox:
                     check()
                     body = _VerifiedRangeStream(stream, entry, start, length, evict)
                     check()
+                    with self._lock:
+                        if self._verified.get(sid) is entry:
+                            self._verified.move_to_end(sid)
                 else:
                     evict()
                     _, _, blocks = _fingerprint(stream, row)
@@ -455,6 +460,9 @@ class Outbox:
                         if stamp is not None and blocks is not None:
                             entry = _Verified(row["sha256"], tuple(expected), stamp, blocks)
                             self._verified[sid] = entry
+                            self._verified.move_to_end(sid)
+                            if len(self._verified) > _VERIFIED_LIMIT:
+                                self._verified.popitem(last=False)
                     stream.seek(start)
                     body = _EvictingStream(stream, length, evict) if entry is not None else stream
                 return status, headers, Download(stack.pop_all(), body, length, verify, on_error=evict)

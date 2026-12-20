@@ -32,6 +32,28 @@ class StandaloneTests(unittest.TestCase):
         exec(compile(code, "worker.py", "exec"), namespace)
         self.assertIn("Worker", namespace)
 
+    def test_ttl_exits_process_even_with_a_stalled_poll_resolver(self):
+        script = """
+import runpy, socket, sys, threading, time
+mod = runpy.run_path(sys.argv[1])
+key = mod["_key_text"](mod["public_key"](bytes(32)))
+worker = mod["Worker"]("http://127.0.0.1:10000", "00" * 32, "hub", key)
+worker.sid, worker.key = "a" * 32, bytes(32)
+worker.telemetry = lambda: {}
+def stall(*args, **kwargs):
+    if not worker.sid:
+        raise OSError("disconnect offline")
+    worker._session_deadline = time.monotonic()
+    threading.Event().wait(30)
+    return []
+socket.getaddrinfo = stall
+worker.run()
+assert worker.stopping.is_set() and worker.sid is None and worker.key is None
+"""
+        result = subprocess.run([sys.executable, "-I", "-B", "-S", "-c", script, str(worker_path())],
+                                capture_output=True, timeout=8)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_rfc8032_key_and_signature(self):
         seed = bytes.fromhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
         public = bytes.fromhex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
@@ -59,6 +81,69 @@ class StandaloneTests(unittest.TestCase):
 class WorkerTests(unittest.TestCase):
     def worker(self, **opts):
         return w.Worker("http://127.0.0.1:10000", "00" * 32, "hub", w._key_text(w.public_key(bytes(32))), **opts)
+
+    def connect(self, worker, scopes):
+        info = dict(node_id=worker.node_id, session_id="a" * 32, scopes=scopes,
+                    server_hello={"ttl_seconds": 60})
+        with (patch.object(worker, "_post", return_value=info),
+              patch.object(w, "finish_hello", return_value=(info["session_id"], bytes(32)))):
+            return worker.connect()
+
+    def test_compute_only_never_touches_default_drop_directory(self):
+        worker = self.worker(probe=lambda: {})
+        with (patch.object(w, "_default_drop_dir", side_effect=PermissionError) as default,
+              patch.object(w, "Drop") as drop, patch.object(worker, "_http"),
+              patch.object(worker, "_local", return_value=(200, {}, b'{"data":[]}'))):
+            self.connect(worker, ["compute"])
+            self.assertTrue(worker.telemetry()["openai_proxy_ready"])
+            self.assertFalse(worker.telemetry()["drop_enabled"])
+            job = dict(task_id="00" * 16, kind="drop_recent", headers={}, body_b64="")
+            self.assertEqual(worker.task(job)["status"], 404)
+            worker.disconnect()
+        default.assert_not_called()
+        drop.assert_not_called()
+
+    def test_drop_failure_disconnects_verified_session_without_fallback(self):
+        worker = self.worker()
+        with (patch.object(w, "_default_drop_dir", side_effect=PermissionError),
+              patch.object(worker, "_http") as http, self.assertRaises(PermissionError)):
+            self.connect(worker, ["compute", "drop"])
+        self.assertEqual(http.call_args.args[1], w.API + "disconnect")
+        self.assertIsNone(worker.sid)
+        self.assertIsNone(worker.drop)
+
+    def test_session_ttl_stops_retries_and_rejects_late_poll_results(self):
+        for outcome in ("late", "offline"):
+            worker = self.worker(allow_commands=True)
+
+            def expire(**_):
+                self.assertTrue(worker._session_exec)
+                self.assertFalse(worker._stopped())
+                now.return_value = 160
+                if outcome == "offline":
+                    raise OSError("offline")
+                return {"task": {"kind": "exec"}}
+
+            with (self.subTest(outcome=outcome), patch.object(w.time, "monotonic", return_value=100) as now,
+                  patch.object(w, "_default_drop_dir", return_value="default") as default,
+                  patch.object(w, "Drop") as drop, patch.object(worker, "telemetry", return_value={}),
+                  patch.object(worker, "poll_once", side_effect=expire) as poll,
+                  patch.object(worker, "task", side_effect=AssertionError("expired work")),
+                  patch.object(worker.stopping, "wait", side_effect=AssertionError("expired retry")),
+                  patch.object(worker, "_http") as http):
+                self.connect(worker, ["compute", "drop", "exec"])
+                default.assert_called_once_with()
+                drop.assert_called_once_with("default", worker.node_id)
+                now.return_value = 159
+                worker.run()
+                poll.assert_called_once()
+                self.assertTrue(worker.stopping.is_set())
+                self.assertEqual(http.call_args.args[1], w.API + "disconnect")
+                self.assertEqual(http.call_args.kwargs["timeout"], 0.5)
+                drop.return_value.close.assert_called_once()
+                self.assertIsNone(worker.sid)
+                self.assertIsNone(worker.key)
+                self.assertFalse(worker._session_exec)
 
     def test_loopback_only_probe_and_compute(self):
         worker = self.worker(openai_port=9090, probe=lambda: {"gpu_name": "GPU", "vram_used_mb": 42})
@@ -446,6 +531,17 @@ class WorkerTests(unittest.TestCase):
                 patch.object(worker, "task", return_value=result):
             worker.run()
             poll.assert_called_once()
+        self.assertIsNone(worker.sid)
+
+    def test_gone_poll_is_terminal_even_before_the_local_deadline(self):
+        worker = self.worker()
+        self.connect(worker, ["compute"])
+        with (patch.object(worker, "telemetry", return_value={}),
+              patch.object(worker, "poll_once", side_effect=w.TunnelRejected(410)) as poll,
+              patch.object(worker, "_wait", side_effect=AssertionError("expired retry")),
+              patch.object(worker, "_http")):
+            worker.run()
+        poll.assert_called_once()
         self.assertIsNone(worker.sid)
 
     def test_compute_does_not_advertise_or_forward_streaming(self):

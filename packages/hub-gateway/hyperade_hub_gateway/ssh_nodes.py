@@ -43,7 +43,7 @@ _SHA256 = re.compile(r"[0-9a-f]{64}")
 _PYZ_NAME = "hyperade-node.pyz"
 _MAX_PYZ_BYTES = 8 << 20
 _INPUT_FIELDS = {"id", "host", "port", "user", "name"}
-_STORED_FIELDS = _INPUT_FIELDS | {"registration_id", "pending_removal", "last_good_pyz_sha256"}
+_STORED_FIELDS = _INPUT_FIELDS | {"registration_id", "pending_removal", "pending_cleanup", "last_good_pyz_sha256"}
 _LOOPBACK = "127.0.0.1"
 _BACKOFF = (2, 5, 15, 30)
 _GRACE = 120
@@ -104,12 +104,17 @@ def local(path):
         fail("cache_unsafe")
     return path
 
+def private_file(info):
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        return False
+    if posix:
+        return info.st_uid == os.geteuid() and not info.st_mode & 0o077
+    return not getattr(info, "st_file_attributes", 0) & 0x400
+
 def opened(name, mode=os.O_RDONLY, *, base=None):
     file = cache_io(os.open, name, mode | nofollow | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0),
                     0o600, dir_fd=fd if base is None else base)
-    info = os.fstat(file)
-    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
-            or posix and (info.st_uid != os.geteuid() or info.st_mode & 0o077)):
+    if not private_file(os.fstat(file)):
         fail("cache_unsafe")
     return file
 
@@ -231,7 +236,39 @@ def cached():
     except FileNotFoundError:
         return "missing"
 """
-_CHECK = _DIGEST + """\
+_REAP_LIVE = """\
+import re
+
+def reap_live():
+    # Live pins contain a digest, not a node ID. Under pyz.lock no new agent
+    # can start; a single busy node guard makes ALL such pins ambiguous.
+    live = [name for name in os.listdir(fd if posix else directory)
+            if re.fullmatch("run-[0-9a-f]{32}[.]live", name)]
+    if not live:
+        return
+    for name in os.listdir(parent if posix else directory.parent):
+        if re.fullmatch("node-[a-z0-9_-]+[.]lock", name.casefold()):
+            lock = name if posix else directory.parent / name
+            if not private_file(os.lstat(lock, dir_fd=parent)):
+                return
+            with os.fdopen(opened(lock, os.O_RDWR, base=parent), "r+b") as guard:
+                if not acquire(guard.fileno(), 0):
+                    return
+    for name in live:
+        entry = name if posix else directory / name
+        if not private_file(os.lstat(entry, dir_fd=fd)):
+            continue
+        with os.fdopen(opened(entry), "rb") as marker:
+            owned = re.fullmatch(b"[0-9a-f]{64}", marker.read(65))
+        if owned:  # Never infer ownership of an empty legacy marker from its age.
+            discard(entry)
+
+try:
+    reap_live()
+except OSError:
+    pass  # An unavailable lock or a disappearing marker can wait until next startup.
+"""
+_CHECK = _DIGEST + _REAP_LIVE + """\
 actual = cached()
 if actual == expected:
     reserve()
@@ -283,10 +320,13 @@ try:
 finally:
     discard(tmp)
 """
-_CLEANUP = _CACHE + """\
+_CLEANUP = _CACHE + _REAP_LIVE + """\
 names = os.listdir(fd if posix else directory)
 kept = set()
 for entry in names:
+    if entry.endswith(".live") and not entry.startswith("run-"):
+        kept.add(entry)
+        continue
     if entry.startswith("run-") and entry.endswith((".live", ".stopping", ".stage")):
         try:
             with os.fdopen(opened(path(entry)), "rb") as marker:
@@ -527,6 +567,12 @@ def _spec(value, *, require_name=False, stored=False):
         if type(value["pending_removal"]) is not bool:
             raise ValueError("Invalid SSH pending removal flag")
         result["pending_removal"] = value["pending_removal"]
+    if "pending_cleanup" in value:
+        tag = value["pending_cleanup"]
+        if not result.get("pending_removal") or tag is not None and (
+                not isinstance(tag, str) or not re.fullmatch("[0-9a-f]{32}", tag)):
+            raise ValueError("Invalid SSH cleanup marker")
+        result["pending_cleanup"] = tag
     if "last_good_pyz_sha256" in value:
         digest = value["last_good_pyz_sha256"]
         if not isinstance(digest, str) or not _SHA256.fullmatch(digest):
@@ -631,6 +677,7 @@ class _Link:
     failed_sha: str | None = None
     rollback_attempts: set[str] = field(default_factory=set)
     reused_orphan: bool = False
+    removing: bool = False
 
 
 class SshNodeManager:
@@ -916,7 +963,9 @@ class SshNodeManager:
                 return
             self._reserved_failed_ids.clear()
             for node_id, link in list(self._links.items()):
-                if link.spec.get("pending_removal"):
+                if "pending_cleanup" in link.spec:
+                    link.stop.set()  # Wait for explicit retry, never launch or silently forget it.
+                elif link.spec.get("pending_removal"):
                     try:
                         self._purge_revoked(node_id, link.spec.get("registration_id", ""))
                         self._save(removing=link)
@@ -957,6 +1006,7 @@ class SshNodeManager:
         row = dict(link.spec, transport="ssh", online=bool(client and client.connected),
                    error=link.error[0] if link.error else None)
         row.pop("last_good_pyz_sha256", None)
+        row.pop("pending_cleanup", None)
         if client and link.agent and link.agent.rolled_back:
             row["warning"] = "pyz_rolled_back"
         return row
@@ -1503,35 +1553,64 @@ class SshNodeManager:
     def remove(self, node_id, cleanup_remote=False):
         if type(cleanup_remote) is not bool:
             raise ValueError("Expected a boolean cleanup decision")
-        children = ()
-        worker = None
+        with self.hub.lock:
+            link = self._get(node_id)
+            if link.removing:
+                raise _error("ssh_removing", 409)
+            children = self._cancel(link)
+            link.removing = True
+            link.spec["pending_removal"] = True
+            if cleanup_remote:
+                link.spec.setdefault("pending_cleanup", link.agent.tag if link.agent else None)
         try:
+            self._terminate(children)
+            if link.worker is not None:
+                link.worker.join()
             with self.hub.lock:
-                link = self._get(node_id)
-                reg = link.spec.get("registration_id", "")
+                if self._get(node_id) is not link:
+                    raise _error("ssh_stopped", 409)
+                # The supervisor may have finished binding while it was being cancelled.
+                tag = link.agent.tag if link.agent else link.spec.get("pending_cleanup")
+                if cleanup_remote:
+                    link.spec["pending_cleanup"] = tag
                 was_saved = link.saved
-                children = self._cancel(link)
-                worker = link.worker
-                link.spec["pending_removal"] = True
                 if was_saved:
                     self._save()
-                self._purge_revoked(node_id, reg)
+
+            # No SSH operation holds the mesh lock. Keep the registration and
+            # its search owner intact until the requested remote work succeeds.
+            stop_error = None
+            if tag:
+                try:
+                    self._run(link.spec, _STOP, tag, node_id, interpreter=link.interpreter, error="ssh_agent_busy")
+                    link.agent = None
+                except AdapterError as exc:
+                    if cleanup_remote:
+                        raise
+                    stop_error = exc  # A local-only removal is still possible offline.
+            if cleanup_remote:
+                self._run(link.spec, _CLEANUP, interpreter=link.interpreter, error="ssh_cleanup_failed")
+
+            with self.hub.lock:
+                if self._get(node_id) is not link:
+                    raise _error("ssh_stopped", 409)
+                if "pending_cleanup" in link.spec:
+                    del link.spec["pending_cleanup"]
+                    if was_saved:
+                        self._save()  # From here a restart can finish local revocation alone.
+                self._purge_revoked(node_id, link.spec.get("registration_id", ""))
                 if was_saved:
                     self._save(removing=link)
                     link.saved = False
                 del self._links[node_id]
                 if was_saved:
                     self.hub._mesh_changed()
+            if stop_error:
+                raise stop_error
+            return {"removed": True, "node_id": node_id, "cleanup_remote": cleanup_remote}
         finally:
-            self._terminate(children)
-            if worker is not None:
-                worker.join()
-        agent, link.agent = link.agent, None
-        if agent:
-            self._run(link.spec, _STOP, agent.tag, node_id, interpreter=link.interpreter, error="ssh_agent_busy")
-        if cleanup_remote:
-            self._run(link.spec, _CLEANUP, interpreter=link.interpreter, error="ssh_cleanup_failed")
-        return {"removed": True, "node_id": node_id, "cleanup_remote": cleanup_remote}
+            with self.hub.lock:
+                link.removing = False
 
     def pause(self, *, demo=False, deadline=None):
         acquired = (self.hub.lock.acquire() if deadline is None

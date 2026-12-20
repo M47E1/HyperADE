@@ -1046,6 +1046,7 @@ class Worker:
         self._http_slots = threading.BoundedSemaphore(2)
         self._conn_gen = 0
         self._connecting = False
+        self._session_deadline = None
         self.stopping = threading.Event()
         self._signal_stop = False
         self.node_id = "ephemeral-" + secrets.token_hex(10)
@@ -1061,7 +1062,7 @@ class Worker:
         active = None
 
         def check_cancelled():
-            if cancelled.is_set() or (cancellable and (self._signal_stop or self.stopping.is_set())):
+            if cancelled.is_set() or (cancellable and self._stopped()):
                 raise InterruptedError("Worker request cancelled")
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -1171,12 +1172,11 @@ class Worker:
             gen = self._conn_gen
             invite_token = self.invite_token
             self._connecting = True
-        created_drop = None
+        staged_drop = None
         try:
-            if self.drop is None:
-                root = self.drop_dir if self.drop_dir is not None else _default_drop_dir()
-                created_drop = Drop(root, self.node_id)
-                self.drop = created_drop
+            # Validate an explicit destination before spending the single-use invite.
+            if self.drop is None and self.drop_dir is not None:
+                staged_drop = Drop(self.drop_dir, self.node_id)
             seed, private = secrets.token_bytes(32), secrets.token_bytes(32)
             public, hello, digest = client_hello(self.node_id, self.hub_id, seed, private, self.clock())
             del seed
@@ -1189,25 +1189,33 @@ class Worker:
             if sid != info.get("session_id") or self.node_id != info.get("node_id"):
                 raise ValueError("Hub session does not match verified handshake")
             scopes = info.get("scopes")
-            granted = self.allow_commands and isinstance(scopes, list) and "exec" in scopes
+            scopes = scopes if isinstance(scopes, list) else ()
+            self.rtt_ms = (time.monotonic() - start) * 1000
+            allow_drop = "drop" in scopes
+            if allow_drop and self.drop is None and staged_drop is None:
+                try:
+                    staged_drop = Drop(_default_drop_dir(), self.node_id)
+                except (OSError, ValueError):
+                    self._notify_disconnect(sid, key)
+                    raise
             with self._session_lock:
                 if self.stopping.is_set() or self._conn_gen != gen:
                     raise ValueError("Worker is stopping" if self.stopping.is_set() else "Worker disconnected")
                 self.sid, self.key = sid, key
-                self._session_exec = granted
-            self.rtt_ms = (time.monotonic() - start) * 1000
+                # Only the verified hello sets the lifetime; poll retries cannot extend it.
+                self._session_deadline = start + info["server_hello"]["ttl_seconds"]
+                self._session_exec = self.allow_commands and "exec" in scopes
+                if allow_drop and staged_drop is not None:
+                    self.drop, staged_drop = staged_drop, None
             return info
-        except BaseException:
-            if created_drop is not None and self.drop is created_drop:
-                self.drop = None
-                try:
-                    created_drop.close()
-                except OSError:
-                    pass
-            raise
         finally:
             with self._session_lock:
                 self._connecting = False
+            if staged_drop is not None:
+                try:
+                    staged_drop.close()
+                except OSError:
+                    pass
 
     def _local(self, kind, raw=b""):
         method, path = _OPENAI[kind]
@@ -1219,6 +1227,10 @@ class Worker:
         elif raw:
             return _fail(400)
         timeout = 2 if method == "GET" else 20
+        if (expires := self._session_deadline) is not None:
+            timeout = min(timeout, expires - time.monotonic())
+            if timeout <= 0:
+                return _fail(503)
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=timeout)
         try:
             deadline = time.monotonic() + timeout
@@ -1267,7 +1279,8 @@ class Worker:
         self._signal_stop = True
 
     def _stopped(self):
-        if self._signal_stop:
+        expires = self._session_deadline
+        if self._signal_stop or (expires is not None and time.monotonic() >= expires):
             self.stopping.set()
             self._signal_stop = False
         return self.stopping.is_set()
@@ -1436,15 +1449,19 @@ class Worker:
             self._conn_gen += 1
             sid, key = self.sid, self.key
             self.sid = self.key = None
+            self._session_deadline = None
             self._session_exec = False
         if sid and key is not None:
-            try:
-                path, raw = API + "disconnect", _dump({})
-                headers = {"Content-Type": "application/json",
-                           **mac_headers(sid, key, "POST", path, raw, self.clock())}
-                self._http("POST", path, raw, headers, timeout=0.5 if self.stopping.is_set() else 3, limit=65536)
-            except (OSError, http.client.HTTPException, ValueError, TunnelRejected, RuntimeError):
-                pass
+            self._notify_disconnect(sid, key)
+
+    def _notify_disconnect(self, sid, key):
+        try:
+            path, raw = API + "disconnect", _dump({})
+            headers = {"Content-Type": "application/json",
+                       **mac_headers(sid, key, "POST", path, raw, self.clock())}
+            self._http("POST", path, raw, headers, timeout=0.5 if self.stopping.is_set() else 3, limit=65536)
+        except (OSError, http.client.HTTPException, ValueError, TunnelRejected, RuntimeError):
+            pass
 
     def run(self):
         previous = {}
@@ -1459,7 +1476,7 @@ class Worker:
                     if not self._stopped():
                         raise
             last_probe, telemetry = float("-inf"), None
-            while not self._stopped():
+            while self.sid and not self._stopped():
                 try:
                     if time.monotonic() - last_probe >= 10:
                         telemetry, last_probe = self.telemetry(), time.monotonic()
@@ -1471,7 +1488,7 @@ class Worker:
                     if not self._stopped() and (job := polled.get("task")) is not None:
                         self.send_reply(self.task(job))
                 except TunnelRejected as exc:
-                    if exc.status in (401, 403, 404, 409):
+                    if exc.status in (401, 403, 404, 409, 410):
                         break
                     self._wait(1)
                 except (OSError, http.client.HTTPException, ValueError, RecursionError):

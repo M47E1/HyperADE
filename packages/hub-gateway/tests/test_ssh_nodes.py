@@ -808,6 +808,92 @@ class SshNodeTests(unittest.TestCase):
         self.assertEqual(error.exception.code, "ssh_cleanup_failed")
         self.assertEqual(error.exception.diagnostic, ssh._BOOTSTRAP_HINTS[b"hyperade:cache_access"])
 
+    def test_offline_remote_stop_keeps_private_retry_across_restart(self):
+        self.manager.connect(HOST)
+        link = self.manager._links["box"]
+        tag, reg = link.agent.tag, link.spec["registration_id"]
+        before = json.loads(self.manager.path.read_bytes())
+        offline = self.root / "offline"
+        offline.touch()
+        with self.assertRaises(AdapterError):
+            self.manager.remove("box", cleanup_remote=True)
+        pending = json.loads(self.manager.path.read_bytes())
+        self.assertEqual(pending["nodes"], [dict(before["nodes"][0], pending_removal=True, pending_cleanup=tag)])
+        self.assertEqual(pending.get("search_owners"), before.get("search_owners"))
+        self.assertIsNone(self.manager.generation("box"))
+        self.assertNotIn("pending_cleanup", self.manager._describe(link))
+        with self.hub.store.transaction() as db:
+            self.assertFalse(search.ssh_revoked(db, "box", reg))
+
+        self.manager.close()
+        self.hub.ssh_nodes = self.manager = ssh.SshNodeManager(self.hub, ssh_bin=self.manager.ssh_bin)
+        with patch.object(self.manager, "_start") as start:
+            self.manager.restore()
+            start.assert_not_called()
+        self.assertTrue(self.manager.is_blocked("box"))
+        self.assertEqual(self.manager.rows(), [])
+        with self.assertRaises(AdapterError):
+            self.manager.reconnect("box")
+        offline.unlink()
+        with patch.object(self.manager, "_run", wraps=self.manager._run) as run:
+            self.assertTrue(self.manager.remove("box", cleanup_remote=True)["removed"])
+        self.assertEqual([c.args[1:] for c in run.call_args_list if c.args[1] is not ssh._VERSION],
+                         [(ssh._STOP, tag, "box"), (ssh._CLEANUP,)])
+        self.assertFalse((self.root / ".cache" / "hyperade" / "agent").exists())
+        self.assertEqual(json.loads(self.manager.path.read_bytes()), {"schema": 1, "nodes": []})
+        with self.hub.store.transaction() as db:
+            self.assertTrue(search.ssh_revoked(db, "box", reg))
+
+    def test_cleanup_failure_is_retryable_and_concurrent_delete_cannot_bypass_it(self):
+        row = dict(HOST, registration_id="a" * 32)
+        write_private(self.manager.path, json.dumps({"schema": 1, "nodes": [row]}).encode())
+        with patch.object(self.manager, "_start"):
+            self.manager.restore()
+        entered, release = Event(), Event()
+
+        def fail(spec, program, **_):
+            self.assertIs(program, ssh._CLEANUP)
+            self.assertIn("pending_cleanup", json.loads(self.manager.path.read_bytes())["nodes"][0])
+            entered.set()
+            self.assertTrue(release.wait(5))
+            raise ssh._error("ssh_cleanup_failed")
+
+        with (patch.object(self.manager, "_run", side_effect=fail), ThreadPoolExecutor(1) as pool,
+              patch.object(self.manager, "_purge_revoked") as purge):
+            job = pool.submit(self.manager.remove, "box", True)
+            try:
+                self.assertTrue(entered.wait(3))
+                with self.assertRaises(AdapterError) as conflict:
+                    self.manager.remove("box")
+                self.assertEqual(conflict.exception.status, 409)
+            finally:
+                release.set()
+            with self.assertRaises(AdapterError) as failed:
+                job.result(timeout=3)
+            self.assertEqual(failed.exception.code, "ssh_cleanup_failed")
+            purge.assert_not_called()
+        # Once the remote succeeds, a database failure is a local-only retry on boot.
+        with (patch.object(self.manager, "_run") as run,
+              patch.object(self.manager, "_purge_revoked", side_effect=OSError("locked")),
+              self.assertRaises(OSError)):
+            self.manager.remove("box", cleanup_remote=True)
+        self.assertIs(run.call_args.args[1], ssh._CLEANUP)
+        self.assertEqual(json.loads(self.manager.path.read_bytes())["nodes"], [dict(row, pending_removal=True)])
+        self.manager.close()
+        self.hub.ssh_nodes = self.manager = ssh.SshNodeManager(self.hub, ssh_bin=self.manager.ssh_bin)
+        with patch.object(self.manager, "_run", side_effect=AssertionError("unexpected SSH")):
+            self.manager.restore()
+        self.assertNotIn("box", self.manager)
+
+    def test_cleanup_retry_tag_is_private_and_strictly_validated(self):
+        for tag in (False, "", "A" * 32, "../other", "a" * 33):
+            with self.subTest(tag=tag), self.assertRaises(ValueError):
+                ssh._spec(dict(HOST, pending_removal=True, pending_cleanup=tag), stored=True)
+        with self.assertRaises(ValueError):
+            ssh._spec(dict(HOST, pending_cleanup=None), stored=True)
+        with self.assertRaises(ValueError):
+            self.manager.connect(dict(HOST, pending_cleanup="a" * 32))
+
     def test_windows_upload_einval_still_collects_cache_diagnostic(self):
         python = ssh._Interpreter("/usr/bin/python3", "f" * 64)
         for operation in ("write", "close"):
@@ -846,6 +932,44 @@ class SshNodeTests(unittest.TestCase):
         self.assertEqual(target.read_bytes(), data)
         with self.assertRaises(AdapterError):
             self.manager.ensure_remote_pyz(HOST, data, "../invalid")
+
+    def test_startup_reaps_only_private_digest_pins_when_all_node_guards_are_idle(self):
+        data = b"archive"
+        digest = hashlib.sha256(data).hexdigest()
+        cache = self.root / ".cache" / "hyperade" / "agent"
+        self.manager.ensure_remote_pyz(HOST, data, digest)
+        stale = cache / ("run-" + "a" * 32 + ".live")
+        stale.write_bytes(digest.encode())
+        stale.chmod(0o600)
+        os.utime(stale, (1_000_000, 1_000_000))
+        for name, content in (("notes.live", digest), ("run-short.live", digest),
+                              ("run-" + "b" * 32 + ".live", ""), ("run-" + "c" * 32 + ".live", "invalid"),
+                              (stale.with_suffix(".pyz").name, "copy"), (stale.with_suffix(".stage").name, digest)):
+            (cache / name).write_bytes(content.encode())
+            (cache / name).chmod(0o600)
+        outside = self.root / "outside"
+        outside.write_bytes(digest.encode())
+        outside.chmod(0o600)
+        (cache / ("run-" + "d" * 32 + ".live")).hardlink_to(outside)
+        linked = cache / ("run-" + "e" * 32 + ".live")
+        lock = cache.parent / "node-sibling.lock"
+        lock.touch(mode=0o600)
+        peer = self.root / "peer"
+        peer.mkdir()
+        with directory_link(linked, peer):
+            before = set(cache.iterdir())
+            with lock.open("r+b") as held:
+                if os.name == "posix":
+                    import fcntl
+                    fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                else:
+                    import msvcrt
+                    msvcrt.locking(held.fileno(), msvcrt.LK_NBLCK, 1)
+                self.manager.ensure_remote_pyz(HOST, data, digest)
+                self.assertEqual(set(cache.iterdir()), before)
+            self.manager.ensure_remote_pyz(HOST, data, digest)
+            self.assertEqual(set(cache.iterdir()), before - {stale})
+        self.assertEqual(outside.read_bytes(), digest.encode())
 
     def test_concurrent_publish_and_cancellable_cleanup_share_stable_lock(self):
         data = b"archive" * 32768

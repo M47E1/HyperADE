@@ -290,7 +290,7 @@ def create_worktree(workspace, data_dir, task_id=None, *, base_ref="HEAD", allow
                 skipped_files=[name for name in names if hashes.get(name) is None])
 
 
-def _changed_includes(path):
+def _baseline_hashes(path):
     try:
         saved = _read_file(_baseline(path), 2 << 20)
         hashes = json.loads(saved)
@@ -302,6 +302,11 @@ def _changed_includes(path):
         if (not _allowed(name, True) or expected is not None
                 and (not isinstance(expected, str) or not re.fullmatch("[0-9a-f]{64}", expected))):
             raise GitOpError(403, "unmanaged_worktree", "Invalid worktree baseline")
+    return hashes
+
+
+def _changed_includes(path):
+    for name, expected in _baseline_hashes(path).items():
         try:
             if _include_matches(path / name, expected):
                 continue
@@ -360,10 +365,18 @@ def _verify_identity(primary, target, dest, branch):
             and identity[2] == "refs/heads/" + branch)
 
 
+def _missing(path):
+    try:
+        _plain(path).lstat()
+    except FileNotFoundError:
+        return True
+    return False
+
+
 def delete_worktree(workspace, data_dir, task_id, *, force=False, delete_branch=False):
     """Refuse dirty trees by default. Only the authenticated local desktop owner
     on the primary loopback Hub may explicitly opt in to the boolean force=True.
-    This never skips identity, status, baseline or index checks.
+    Never bypass checks on an existing checkout, even if its .git is missing.
     """
     from .checkpoint import _clear_checkpoints
 
@@ -371,27 +384,48 @@ def delete_worktree(workspace, data_dir, task_id, *, force=False, delete_branch=
     if type(force) is not bool or type(delete_branch) is not bool:
         raise GitOpError(400, "invalid_request", "Expected boolean delete options")
     git, rows, directory = _repository(workspace, data_dir)
-    dest = _plain(directory / task_id)
+    dest = directory / task_id
     branch = _PREFIX + task_id
-    if (not any(r["branch"] == branch and _managed(r, directory) for r in rows[1:])
-            or not _plain(dest / ".git").is_file()):
-        raise GitOpError(403, "unmanaged_worktree", "Only managed linked worktrees can be removed")
-    # The Git listing can outlive a moved checkout or a replaced .git pointer.
-    target = git.at(dest)
-    git = target.at(_plain(Path(rows[0]["path"])))
-    if not _verify_identity(git, target, dest, branch):
-        raise GitOpError(403, "unmanaged_worktree", "Worktree identity changed")
-    paths = _dirty(target, True)
-    if paths and not force:
-        raise GitOpError(409, "dirty_worktree", "Worktree has local changes",
-                         dirty_paths=[name.decode("utf-8", "replace") for name in sorted(paths)[:50]])
-    if force:
-        _force_remove(git, dest)
+    registered = any(r["branch"] == branch and _managed(r, directory) for r in rows[1:])
+    missing = _missing(dest)
+    if missing:
+        if registered:
+            # Only unregister this prunable entry. Never force or prune siblings.
+            git = git.at(_plain(Path(rows[0]["path"])))
+            git.run("worktree", "remove", str(dest))
+        else:
+            # A prior remove may have succeeded before baseline unlink failed.
+            # A baseline alone never authorizes deletion of a branch.
+            if any(Path(r["path"]) == dest or r["branch"] == branch for r in rows):
+                raise GitOpError(403, "unmanaged_worktree", "Worktree identity changed")
+            _baseline_hashes(dest)
     else:
-        git.run("worktree", "remove", str(dest))
-    _baseline(dest).unlink()
-    removed = delete_branch and bool(git.run("branch", "-d", "--", branch, codes=(0, 1)))
+        if not registered or not _plain(dest / ".git").is_file():
+            raise GitOpError(403, "unmanaged_worktree", "Only managed linked worktrees can be removed")
+        # The Git listing can outlive a moved checkout or a replaced .git pointer.
+        target = git.at(dest)
+        git = target.at(_plain(Path(rows[0]["path"])))
+        if not _verify_identity(git, target, dest, branch):
+            raise GitOpError(403, "unmanaged_worktree", "Worktree identity changed")
+        paths = _dirty(target, True)
+        if paths and not force:
+            raise GitOpError(409, "dirty_worktree", "Worktree has local changes",
+                             dirty_paths=[name.decode("utf-8", "replace") for name in sorted(paths)[:50]])
+        if force:
+            _force_remove(git, dest)
+        else:
+            git.run("worktree", "remove", str(dest))
+    if not _missing(dest):
+        raise GitOpError(409, "worktree_exists", "Worktree directory still exists")
+    removed = registered and delete_branch and bool(git.run("branch", "-d", "--", branch, codes=(0, 1)))
     result = dict(ok=True, task_id=task_id, path=str(dest), branch=branch, branch_deleted=removed)
+    try:
+        baseline = _plain(_baseline(dest))
+        if missing and registered and baseline.exists():
+            _baseline_hashes(dest)
+        baseline.unlink(missing_ok=True)
+    except (GitOpError, OSError):
+        result["baseline_cleanup_pending"] = True
     try:
         _clear_checkpoints(git, dest)
     except (GitOpError, OSError):

@@ -448,7 +448,7 @@ def _current_head(git):
     return value if _OID.fullmatch(value) else None
 
 
-def _store(git, scopes, thread_id, history, kind, tree, base, lineage=None):
+def _store(git, scopes, thread_id, history, kind, tree, base, restore_seq=None, *, lineage=None):
     # Persist the upgrade on a write (even a deduplicated one), never on GET.
     if len(scopes) > 1:
         _migrate_scope(git, *scopes)
@@ -480,8 +480,17 @@ def _store(git, scopes, thread_id, history, kind, tree, base, lineage=None):
     # A hash in JSON is not a GC root. Pin only the base tree, not its whole history.
     bases = prefix.replace(_PREFIX, _BASES)
     changes = [f"create {prefix}{seq} {commit}\n", f"create {bases}{seq} {base}\n"]
-    for old in history[_KEEP - 1:]:
-        changes.extend((f"delete {prefix}{old['seq']} {old['commit']}\n", f"delete {bases}{old['seq']}\n"))
+    # The undo snapshot must survive a partial checkout, as must its restore
+    # target. Retire the oldest *other* pair in the same ref transaction.
+    excess = len(history) + 1 - _KEEP
+    for old in reversed(history):
+        if excess <= 0:
+            break
+        if old["seq"] == restore_seq:
+            continue
+        changes.extend((f"delete {prefix}{old['seq']} {old['commit']}\n",
+                        f"delete {bases}{old['seq']} {old['base_tree']}\n"))
+        excess -= 1
     _feed(git, ("update-ref", "--no-deref", "--stdin"), "".join(changes).encode())
     return dict(seq=seq, tree=tree, commit=commit, **meta)
 
@@ -493,7 +502,7 @@ def create_checkpoint(workspace, thread_id, kind="before", *, tree=None, base_tr
     effective_base = base_tree or (history[0]["tree"] if history else None)
     lineage = _Lineage(git, effective_base, history)
     captured = tree or _snapshot(git, lineage)[0]
-    return _store(git, scopes, thread_id, history, kind, captured, base_tree, lineage)
+    return _store(git, scopes, thread_id, history, kind, captured, base_tree, lineage=lineage)
 
 
 def _target(history, seq):
@@ -576,7 +585,7 @@ def restore_checkpoint(workspace, thread_id, seq):
     current, paths = _snapshot(git)
     target = _entries(git, tree)
     directories = _preflight(git.root, paths, target)
-    protection = _store(git, scopes, thread_id, history, "pre_restore", current, None)
+    protection = _store(git, scopes, thread_id, history, "pre_restore", current, None, seq)
     try:
         _restore(git, tree, current, paths, target, directories)
     except GitOpError as exc:

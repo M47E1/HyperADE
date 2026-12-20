@@ -1844,9 +1844,34 @@ class CheckpointTests(unittest.TestCase):
         self.assertEqual(conflict.exception.code, "checkpoint_conflict")
         self.assertEqual(list_checkpoints(self.repo, THREAD)[-1], oldest)
         (self.repo / ".gitignore").unlink()
+        # Unlike the preflight conflict, this failure occurs after publishing the undo ref.
+        with patch.object(checkpoints, "_restore", side_effect=OSError("checkout failed")), \
+                self.assertRaises(GitOpError) as failed:
+            restore_checkpoint(self.repo, THREAD, 3)
+        rows = list_checkpoints(self.repo, THREAD)
+        self.assertEqual(len(rows), 30)
+        self.assertEqual(rows[-1], oldest)
+        self.assertEqual((failed.exception.details["pre_restore_seq"], rows[0]["kind"]), (33, "pre_restore"))
+        self.assertEqual(self.git("show", rows[0]["tree"] + ":tracked"), "31")
+        self.git("gc", "--prune=now")
+        pin = checkpoints._prefix(self.repo, THREAD).replace("checkpoints", "checkpoint-bases") + "3"
+        self.assertEqual(self.git("rev-parse", pin), oldest["base_tree"])
         restore_checkpoint(self.repo, THREAD, 3)
         self.assertEqual(self.file.read_bytes(), b"2")
         self.assertEqual(len(list_checkpoints(self.repo, THREAD)), 30)
+
+    def test_conflicting_base_pin_aborts_eviction_and_undo_publication(self):
+        for data in (b"oldest", b"other", b"latest"):
+            self.file.write_bytes(data)
+            create_checkpoint(self.repo, THREAD)
+        history = list_checkpoints(self.repo, THREAD)
+        pin = checkpoints._prefix(self.repo, THREAD).replace("checkpoints", "checkpoint-bases") + "2"
+        self.git("update-ref", pin, history[0]["tree"])
+        before = self.git("for-each-ref", "refs/hyperade/")
+        with patch.object(checkpoints, "_KEEP", 3), self.assertRaises(GitOpError):
+            restore_checkpoint(self.repo, THREAD, 1)
+        self.assertEqual(self.git("for-each-ref", "refs/hyperade/"), before)
+        self.assertEqual(self.file.read_bytes(), b"latest")
 
     def test_worktree_scope_and_cleanup_only_after_removal(self):
         self.initial()

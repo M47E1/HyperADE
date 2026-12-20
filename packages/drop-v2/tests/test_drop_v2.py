@@ -1,4 +1,5 @@
 import ctypes
+import hashlib
 import io
 import os
 import stat
@@ -82,13 +83,14 @@ class DropTests(unittest.TestCase):
     def test_status_reports_committed_offset_and_refreshes_idle_clock(self):
         sid = self.start()
         expected = dict(ok=True, session_id=sid, node_id="node-a", name="file.txt", size=4,
-                        received=0, chunk_size=CHUNK_SIZE, busy=False)
+                        received=0, chunk_size=CHUNK_SIZE, busy=False, prefix_sha256=hashlib.sha256(b"").hexdigest())
         self.assertEqual(self.store.status(sid), (200, expected))
         self.store.chunk(sid, 0, 2, io.BytesIO(b"ab"))
+        expected.update(received=2, prefix_sha256=hashlib.sha256(b"ab").hexdigest())
         self.clock.now = 4
-        self.assertEqual(self.store.status(sid), (200, dict(expected, received=2)))
+        self.assertEqual(self.store.status(sid), (200, expected))
         self.clock.now = 8
-        self.assertEqual(self.store.status(sid), (200, dict(expected, received=2)))
+        self.assertEqual(self.store.status(sid), (200, expected))
         self.clock.now = 13
         self.error_status(404, self.store.status, sid)
         canceled = self.start()
@@ -119,6 +121,26 @@ class DropTests(unittest.TestCase):
             worker.join(4)
         self.assertFalse(worker.is_alive())
         self.assertEqual(self.store.status(sid)[1]["received"], 2)
+
+    def test_status_hash_excludes_inflight_and_rolled_back_tail(self):
+        sid = self.start()
+        self.store.chunk(sid, 0, 2, io.BytesIO(b"ab"))
+        prefix = hashlib.sha256(b"ab").hexdigest()
+        store = self.store
+
+        class Short(io.BytesIO):
+            def read(self, size):
+                if self.tell():
+                    self.status = store.status(sid)[1]
+                return super().read(size)
+
+        source = Short(b"x")
+        self.error_status(400, store.chunk, sid, 2, 2, source)
+        self.assertTrue(source.status["busy"])
+        for status in (source.status, store.status(sid)[1]):
+            self.assertEqual((status["received"], status["prefix_sha256"]), (2, prefix))
+        store.chunk(sid, 2, 2, io.BytesIO(b"cd"))
+        self.assertEqual(store.status(sid)[1]["prefix_sha256"], hashlib.sha256(b"abcd").hexdigest())
 
     def test_streams_multiple_chunks_and_checks_bytes(self):
         first = bytes(range(256)) * (CHUNK_SIZE // 256)

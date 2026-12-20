@@ -1790,6 +1790,51 @@ class InstallAndCliTests(_TempCase):
             self.assertFalse(managed_target.exists())
         boom.assert_not_called()
 
+    def test_cli_reload_endpoint_flows_to_all_mutating_commands(self):
+        archive = _make_zip(_sample_files())
+        fetch = self._fetcher(_catalog_bytes(archive), archive)
+        with (patch.object(ext_cli, "_download", side_effect=lambda url, limit, **_: fetch(url, limit)),
+              patch.object(ext_cli, "_notify_hub_reload", return_value=True) as notify):
+            for cmd in ("install", "enable", "disable", "remove"):
+                out = io.StringIO()
+                with self.subTest(cmd=cmd), redirect_stdout(out):
+                    rc = ext_main(["--data-dir", str(self.data), "--json", "--hub-host", "127.0.0.2",
+                                   cmd, "demo-ext", "--hub-port", "23456"])
+                    self.assertEqual(rc, 0, out.getvalue())
+                    self.assertTrue(json.loads(out.getvalue())["reloaded"])
+                    notify.assert_called_once_with(23456, None, hub_host="127.0.0.2")
+                    notify.reset_mock()
+
+    def test_reload_rejects_invalid_endpoints_before_connect_or_mutation(self):
+        with (patch.object(ext_cli.http.client, "HTTPConnection") as http,
+              patch.object(ext_cli, "disable_extension") as disable):
+            for host, port in (("0.0.0.0", 1234), ("192.0.2.1", 1234), ("remote.invalid", 1234),
+                               ("::", 1234), ("::1%zone", 1234), ("127.0.0.1", 0), ("127.0.0.1", 65536)):
+                with self.subTest(host=host, port=port):
+                    self.assertFalse(ext_cli._notify_hub_reload(port, TOKEN, hub_host=host))
+                    with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as rejected:
+                        ext_main(["disable", "demo-ext", "--hub-host", host, "--hub-port", str(port)])
+                    self.assertEqual(rejected.exception.code, 2)
+            self.assertFalse(ext_cli._notify_hub_reload(True, TOKEN))
+            http.assert_not_called()
+            disable.assert_not_called()
+
+    def test_reload_ipv6_authority_is_identical_for_proof_and_request(self):
+        with (patch.object(ext_cli.http.client, "HTTPConnection") as http,
+              patch.object(ext_cli, "verify_peer") as verify):
+            conn = http.return_value
+            conn.sock.fileno.return_value = 10
+            conn.getresponse.return_value.__enter__.return_value.status = 200
+            self.assertTrue(ext_cli._notify_hub_reload(23456, TOKEN, hub_host="::1"))
+            http.assert_called_once_with("::1", 23456, timeout=2.0)
+            verify.assert_called_once_with(conn, TOKEN, host="[::1]:23456")
+            self.assertEqual(conn.request.call_args.kwargs["headers"]["Host"], "[::1]:23456")
+            self.assertEqual(conn.auto_open, 0)
+            conn.request.reset_mock()
+            conn.sock = None
+            self.assertFalse(ext_cli._notify_hub_reload(23456, TOKEN, hub_host="::1"))
+            conn.request.assert_not_called()
+
     def test_live_reload_notification_verifies_loopback_peer(self):
         hub = Gateway(data_dir=self.data, local_node=UnavailableNode())
         server = GatewayServer(("127.0.0.1", 0), hub, token=TOKEN)
@@ -1801,6 +1846,11 @@ class InstallAndCliTests(_TempCase):
             status, _, body = _request(server.server_port, "GET", "/api/extensions")
             self.assertEqual(status, 200)
             self.assertEqual([row["id"] for row in json.loads(body)], ["demo-ext"])
+            with patch.dict(os.environ, {ext_cli.ENV_TOKEN: TOKEN}), redirect_stdout(io.StringIO()) as out:
+                rc = ext_main(["--data-dir", str(self.data), "--json", "--hub-port", str(server.server_port),
+                               "disable", "demo-ext", "--hub-host", "127.0.0.1"])
+            self.assertEqual(rc, 0, out.getvalue())
+            self.assertTrue(json.loads(out.getvalue())["reloaded"])
 
         # Unverified listener returns no X-HyperADE-Proof; must get reloaded=False and never receive X-HyperADE-Token.
         seen = []
@@ -2351,7 +2401,8 @@ class RemediationRegressionTests(_TempCase):
         enable_extension("rem-ext", self.data, notify_hub=False)
         notified = []
 
-        def spy_notify(port, token, *, timeout=2.0):
+        def spy_notify(port, token, *, hub_host, timeout=2.0):
+            self.assertEqual(hub_host, ext_cli.DEFAULT_HOST)
             notified.append((port, bool(any(getattr(hub_extensions._STATE_LOCK_DEPTH, "counts", {}).values()))))
             return True
 

@@ -208,6 +208,21 @@ class OutboxTests(DropCase):
             self.assertEqual(fingerprint.call_count, 3)
             self.assertNotIn(sid, self.box._verified)
 
+    def test_verified_lru_promotes_hits_and_rehashes_evicted_grants(self):
+        path = self.folder / "data.bin"
+        path.write_bytes(b"abcdef")
+        a, b, c = [self.box.share(dict(source="outbox", name=path.name))["share_id"] for _ in range(3)]
+        with (patch.object(outbox, "_VERIFIED_LIMIT", 2),
+              patch.object(outbox, "_fingerprint", wraps=outbox._fingerprint) as fingerprint):
+            for sid, order, hashes in ((a, [a], 1), (b, [a, b], 2), (a, [b, a], 2),
+                                       (c, [a, c], 3), (a, [c, a], 3), (b, [a, b], 4)):
+                status, _, data = self.box.download(sid, "bytes=1-3")
+                with data.stack:
+                    self.assertEqual((status, data.stream.read(3)), (206, b"bcd"))
+                self.assertEqual(list(self.box._verified), order)
+                self.assertEqual(fingerprint.call_count, hashes)
+        self.assertEqual({item["share_id"] for item in self.box.items()}, {a, b, c})
+
     def test_remote_read_failure_evicts_first_range_and_full_download(self):
         path = self.folder / "data.bin"
         path.write_bytes(b"abcdef")
@@ -500,7 +515,9 @@ class ResumeTests(DropCase):
         with part.open("ab") as stream:
             stream.write(b"not committed")
         store = self.store()
-        self.assertEqual(store.status(sid)[1]["received"], len(prefix))
+        status = store.status(sid)[1]
+        self.assertEqual(status["received"], len(prefix))
+        self.assertEqual(status["prefix_sha256"], saved["prefix_sha256"])
         store.chunk(sid, len(prefix), 1, io.BytesIO(b"b"))
         store.close()
         self.assertEqual(part.read_bytes(), prefix + b"b")

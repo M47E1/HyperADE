@@ -202,7 +202,8 @@ class DropSessionStore:
             if not session.busy:
                 session.save(session_id, self.clock() + self.idle_seconds)
             return 200, dict(ok=True, session_id=session_id, node_id=self.node_id, name=session.name,
-                             size=session.size, received=session.received, chunk_size=CHUNK_SIZE, busy=session.busy)
+                             size=session.size, received=session.received, chunk_size=CHUNK_SIZE, busy=session.busy,
+                             prefix_sha256=session.digest.hexdigest())
 
     def chunk(self, session_id, offset, size, source):
         session_id = checked_session(session_id)
