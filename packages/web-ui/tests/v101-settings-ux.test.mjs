@@ -150,13 +150,17 @@ test('C3 timeout 9, fractional and blank reject even direct submits; 10 and secr
   const field = { value: '  synthetic  ' };
   nodes(edit()).find(v => v.props.type === 'password').ref.current = field;
   const timeout = () => props(edit(), 'input').filter(p => p.type === 'number').at(-1);
+  const enterTimeout = value => {
+    const input = timeout();
+    (input.onInput ?? input.oninput)(event(value));
+  };
   assert.equal(timeout().min, 10);
   for (const invalid of ['9', '10.1', '', 'NaN']) {
-    timeout().onInput(event(invalid));
+    enterTimeout(invalid);
     await submit(edit());
   }
   assert.equal(calls.length, 0);
-  timeout().onInput(event('10'));
+  enterTimeout('10');
   await submit(edit());
   assert.equal(field.value, '  synthetic  ');
   assert.equal(calls[0].timeout_s, 10);
@@ -188,7 +192,12 @@ test('automation refresh and field-specific API errors are visible, with raw or 
   const editor = () => props(show(), RuleEditor)[0];
   assert.equal(await editor().save({ secret: 'synthetic' }), false);
   assert.match(editor().error, /timeout_s.*minimum 10 seconds/);
-  for (body of [{ message: 'synthetic' }, { field: '__proto__', reason: 'bad' }, { field: 'secret', reason: 'echo synthetic' }]) {
+  body = { error: 'git_subdirectory_unsupported', field: 'target.workspace_id', message: 'Use the Git repository root.' };
+  await assert.rejects(api.updateAutomation('a', { target: { workspace_id: 'subdir' } }), {
+    status: 400, detail: 'target.workspace_id: Use the Git repository root.',
+  });
+  for (body of [{ message: 'synthetic' }, { field: '__proto__', reason: 'bad' },
+    { field: 'target.unknown', message: 'bad' }, { field: 'secret', reason: 'echo synthetic' }]) {
     await assert.rejects(api.updateAutomation('a', { secret: 'synthetic' }), err =>
       err.status === 400 && !err.data && !err.detail && !JSON.stringify(err).includes('synthetic'));
   }

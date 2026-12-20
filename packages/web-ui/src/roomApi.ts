@@ -195,10 +195,15 @@ async function saveRule(path: string, { secret, ...fields }: Partial<AutomationI
   return { automation: publicRule(automation) };
 }
 
-const automationFields = new Set<string>([
+const automationInputFields = [
   'name', 'enabled', 'trigger_kind', 'interval_s', 'webhook_mode', 'allow_tunnel', 'target_kind', 'target',
   'prompt_template', 'cooldown_s', 'max_concurrent', 'max_runs_per_hour', 'timeout_s', 'secret',
-] satisfies (keyof AutomationInput)[]);
+] satisfies (keyof AutomationInput)[];
+const automationFields = new Set<string>([
+  ...automationInputFields, 'cron', 'id', 'automation',
+  'target.room_id', 'target.node_id', 'target.adapter_id', 'target.workspace_id',
+  'target.thread_id', 'target.model', 'target.effort', 'target.inject_memory',
+]);
 
 function automationValidation(error: ApiError, secret?: string | null) {
   if (error.status !== 400 && error.status !== 422) return;
