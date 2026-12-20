@@ -11,7 +11,7 @@
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/Python-3.10%2B_stdlib_(0_deps)-3776ab" alt="Python 3.10+ 纯标准库" /></a>
   <a href="docs/architecture.md"><img src="https://img.shields.io/badge/Zero-Docker_%26_Electron-0f766e" alt="零 Docker 零 Electron" /></a>
   <a href="docs/packaging.md"><img src="https://img.shields.io/badge/Platform-Windows_%7C_macOS_%7C_Linux-334155" alt="全平台支持" /></a>
-  <a href="CHANGELOG.md#unreleased"><img src="https://img.shields.io/badge/Target-v1.0.0-2563eb" alt="目标版本 v1.0.0，尚未发布" /></a>
+  <a href="CHANGELOG.md#unreleased"><img src="https://img.shields.io/badge/Target-v1.0.1-2563eb" alt="目标版本 v1.0.1，尚未发布" /></a>
 </p>
 
 <p align="center">
@@ -52,11 +52,11 @@
 - **桌面与手机共用一套指挥台：** 跟进多机会话、审阅改动、处理 CLI 提供的审批。高危请求绝不因超时放行。Git 写操作仅向本机桌面的所有者开放。
 - **私有组网与 100 GiB Drop v2：** Tailscale 上 1-RTT Ed25519 + X25519 互认；分块流式互传支持断点续传、原子不覆盖落盘、HTML/图片沙箱预览及 Drop → Commander 媒体交接。
 - **轻量运行时：** Python 3.10+ 核心（`dependencies = []`）与 Windows WPF/WebView2 桌面壳。Lite ZIP 体积目标为 `< 2.5 MiB`，不含系统运行时。Lite 可用 `python -S` 运行，零第三方 Python 依赖。
-- **v1.0.0 [可选加密功能](docs/packaging.md#optional-crypto)：** 官方独立启动器（Windows 桌面壳 `HyperADEShell.exe`、`install.sh`、Homebrew、`hyperade desktop`）默认以 `-I -S -B` 隔离启动 Python。要使用 Web Push 或 LAN AEAD v2 加密，请在源码根目录执行 `pip install '.[crypto]'` 安装 `hyperade[crypto]`（`cryptography>=42,<45`），再用该环境的标准 Python 解释器启动 Hub。
+- **[可选加密功能](docs/architecture.md#aead-v2-message-body-encryption)：** v1.0.1 源码版可用 `hyperade crypto status` 查看状态。需要 Web Push 或 LAN AEAD v2 时，显式运行 `hyperade crypto enable`，将 `cryptography>=42,<45` 安装到独立私有虚拟环境。v1.0.0 用户请参阅[源码安装说明](docs/packaging.md#optional-crypto)。
 
 ### 主流方案客观对照
 
-| 维度 | HyperADE（目标版本 `v1.0.0`） | Orca（`stablyai/orca`） | T3 Code（`pingdotgg/t3code`） | OpenHands（`All-Hands-AI/OpenHands`） |
+| 维度 | HyperADE | Orca（`stablyai/orca`） | T3 Code（`pingdotgg/t3code`） | OpenHands（`All-Hands-AI/OpenHands`） |
 | :--- | :--- | :--- | :--- | :--- |
 | **运行时与资源占用** | Python 3.10+ 标准库、Web UI 与可选 WPF/WebView2 桌面壳；零 Electron、零 Docker | Electron 桌面应用（含内置终端 PTY 与浏览器预览） | Electron 桌面应用 + 本地服务与 Web 前端 | Docker 沙箱微服务运行时 + Web GUI（Agent Canvas）及 K8s/云端部署 |
 | **多机协同与移动端** | 对称式 Hub + Node Agent，Tailscale 自动发现 + 6 位码双向配对（Ed25519/X25519 + HMAC-SHA256）+ 手机 PWA（Tailscale / Cloudflare Access） | SSH worktrees 接远端主机 + 原生 iOS/Android 伴侣 App | T3 Connect（Cloudflare 隧道）、LAN、Tailscale HTTPS、SSH + Web/移动客户端 | Web 优先的多机控制面（Docker/K8s/VPC；无独立原生手机伴侣 App） |
@@ -73,15 +73,15 @@
 - **不经 HyperADE 云中转，不在云端留存。** Hub 默认绑定 `127.0.0.1:18089`。已配对设备经你的 Tailscale 私网通信，使用 1-RTT Ed25519 + X25519 握手和分方向 HMAC-SHA256 验签。Drop v2 在设备间流式传输，不经云存储。配对密钥、配置和收件留在你自己的设备上（默认归 `--data-dir` 管理）。Hub 将任务、快捷剪贴和有界 SSE 回放保存在[本机 state.db](packages/state-store/README.md)。
 - **CLI 和模型服务由你选择。** HyperADE 不收集、不留存、不上传产品遥测。模型请求由本地 CLI 直接发往你选的模型服务商，受你自己的账号和服务商的 ZDR 策略约束。主动配置的外部集成另计：BYO STT 将音频发往你指定的服务，Web Push 经浏览器的推送服务送达。
 
-## v1.0.0 能力矩阵
+## 能力矩阵
 
-下表按开发里程碑分组，版本号不代表已发布标签。[v1.0.0 候选版](CHANGELOG.md#unreleased) 使用 SQLite 架构 v15，仍待人工确认发布。界面仅维护简体中文（`zh-CN`）和英语（`en`）。
+下表按开发里程碑分组，版本号不代表已发布标签。[v1.0.0](CHANGELOG.md#100--2026-12-20) 于 2026-12-20 发布。[v1.0.1](CHANGELOG.md#unreleased) 尚未发布，沿用 SQLite 架构 v15。界面仅维护简体中文（`zh-CN`）和英语（`en`）。
 
 | 版本 | 工作流 | 能力与边界 |
 | --- | --- | --- |
 | v0.6.0 | Commander 与可写 Git Diff | 搜索会话、导出脱敏 Markdown/HTML、查看检查点、使用隔离工作树。暂存、取消暂存、丢弃与撤销、提交、合并、推送和创建 PR 仅限本机桌面主回环入口，手机和隧道不可写。 |
 | v0.6.0 | Handoff 交接、分屏与赛马 | 预览脱敏的任务和可选补丁，再交给另一个 Agent。`patch_sha256` 用于完整性校验，不证明发送者身份。桌面支持 2–3 栏分屏；主动发起赛马（Fan-out）时，2–3 个目标在独立工作树执行同一提示，各自消耗额度。 |
-| v0.6.0 | [扩展系统 v1.2](docs/extension-agent-guide.md) | 6 类 UI 槽位、配置、热重载和上下文提供器。[可选模块](modules/README.md)按需安装，例如 `hyperade ext install local-rag`。核对扫描结果并信任目录哈希，启用后用 `@rag` 引用上下文。 |
+| v0.6.0 | [扩展系统 v1.2](docs/extension-agent-guide.md) | 6 类 UI 槽位、配置、热重载和上下文提供器。[可选模块](modules/README.md)按需安装，例如 `hyperade ext install local-rag`。核对扫描结果和目录哈希后，运行 `hyperade ext enable local-rag --accept-warnings` 启用 `@rag`。 |
 | v0.6.0 | SSH 与临时算力 | 通过 OpenSSH 连接已核对主机密钥、具备 Python 3.10+ 的远端，或邀请 Colab / RunPod 工作节点。Quick Tunnel 可选，执行命令需显式开启。 |
 | v0.6.0 | [内置 MCP Server](packages/mcp-server/README.md) | `hyperade mcp` 默认使用 stdio，也可启用需认证的回环 HTTP。支持列出节点与任务、准备或应用 Handoff、发送 Drop 和请求审批；默认不开启派生工作进程。 |
 | v0.6.0 | 双向 Drop v2 | 上传可断点续传，共享发件箱支持限时下载。`64 KiB` 指 Drop 引擎读写缓冲，**不代表 Hub 全链路内存上限**。 |
@@ -90,15 +90,15 @@
 | v0.6.1 | 任务三段摘要与 `made` 产出物白名单 | 摘要分列进展、卡住的任务和待决事项。本机 `made` 接口只列出明确登记的产出物，每个任务最多 12 条、每项最多 2 MiB；下载时复核 SHA-256。 |
 | v0.6.1 | 环境诊断与 SSH/WSL 加固 | CLI 探测区分未找到程序、超时、非零退出等原因。Windows 防火墙探测免提权、只读，不代表端口一定可达。SSH 固定远端解释器并限制 `.pyz` 回滚；WSL 仅列出运行中的发行版，不冷启动已停止的虚拟机。 |
 | v0.7.0 | Commander 输入 | `CommanderView` 已内置拖拽上传和图片粘贴。用 `@file` 补全工作区路径，用 `/review` 等斜杠模板展开提示词，也可接入自选语音转写服务（BYO STT）。 |
-| v0.7.0 | PWA 与本机终端 | RFC 8291 Web Push 要求用已安装 `hyperade[crypto]` 的普通 Python 环境启动 Hub，并在安全上下文中授权浏览器订阅。Windows ConPTY / POSIX PTY 终端按需加载，仅限本机桌面主回环入口的所有者，手机和隧道不可用。 |
+| v0.7.0 | PWA 与本机终端 | RFC 8291 Web Push 要求 Hub 启用可选加密功能，并在安全上下文中授权浏览器订阅。Windows ConPTY / POSIX PTY 终端按需加载，仅限本机桌面主回环入口的所有者，手机和隧道不可用。 |
 | v0.7.0 | 桌面入口与模块 | Windows 提供 Full / Lite 安装器；macOS 与 Linux 通过桌面快捷方式打开浏览器。原有 5 个可选模块之外增加 `quota-panel`、`bot-bridge`。 |
 | v0.8.0 | 多 Agent 任务室 | 独立账本记录席位、任务、消息和实时输出。权限检查与轮次上限约束无人干预时的执行。 |
 | v0.8.0 | 任务室协作 | Git 仓库中的非只读席位使用独立工作树；只读席位及符合条件的本机非 Git 工作区可沿用原工作区。`divide` 用于分工实现与复核。`independent` 模式下，只有未用 `@` 指定席位的提问才会先盲答再合成。 |
-| v0.8.0 | [Room MCP](docs/architecture.md#room-mcp) | 5 个工具仅支持 stdio，限制提问次数并检测循环等待。`structuredContent` 均为对象，席位列表返回 `{"peers": [...]}`。v1.0.0 不支持用户通过 CLI 或 UI 直接接入运行中的房间。每轮令牌自动注入和完整的 CLI/UI 令牌接入流程已排入 `v1.0.1`。 |
+| v0.8.0 | [Room MCP](docs/architecture.md#room-mcp) | 5 个工具仅支持 stdio，限制提问次数并检测循环等待。`structuredContent` 均为对象，席位列表返回 `{"peers": [...]}`。v1.0.1 为 `claude-code` 和 `codex` 按轮注入临时 `--room-only` 配置，不改用户设置。 |
 | v0.8.0 | 自动化 | 支持定时 `interval` ≥ 60s 和 `custom_v2` / `github` Webhook，使用 HMAC-SHA256 验签。仅显式开启后才脱敏注入本机工作区的 `SOUL.md` / `MEMORY.md`（合计最多 16 KiB）。不自动推送或合并。 |
-| v0.9.0 | SVG 地图与 Chronicle 脉络 | 地图显示席位互动；Chronicle 将已加载的里程碑按 5 分钟（5m）分组，结束超过 30 分钟（30m）的组默认折叠。 |
+| v0.9.0 | SVG 地图与 Chronicle 脉络 | 地图显示席位互动；Chronicle 将里程碑按 5 分钟（5m）分组，结束超过 30 分钟（30m）的组默认折叠。v1.0.1 从房间事件记录分页读取，每页最多 200 条。 |
 | v0.9.0 | 11 个官方可选模块 | 加入 `design-picker`、`issue-tracker`、`cloud-vm-recipes`、`model-gateway` 后共 11 个，均按需安装、默认关闭。 |
-| v0.9.0 | LAN AEAD v2 | 首次配对经 HTTP 明文交换配对码与节点身份信息，仅限可信私网。两端须在普通 Python 环境中启用 `hyperade[crypto]`。配对后的 LAN Mesh 会话强制使用 AEAD v2（RFC 8439 ChaCha20-Poly1305）加密请求与响应消息体，不允许回退到 v1。 |
+| v0.9.0 | LAN AEAD v2 | 首次配对经 HTTP 明文交换配对码与节点身份信息，仅限可信私网。两端均须启用可选加密功能。配对后的 LAN Mesh 会话强制使用 AEAD v2（RFC 8439 ChaCha20-Poly1305）加密请求与响应消息体，不允许回退到 v1。 |
 
 **升级前请停服，完整备份每个数据目录。** 禁止在共用或已迁移的数据目录上原地降级；回滚时将对应旧版本的备份恢复到独立目录。混部时[先升级 Node，再升级 Hub](docs/packaging.md#install-or-upgrade)。旧节点对 `/handshake/v2` 的错误响应若不是 `404` 或 `405`，可能阻塞握手。详见 [Mesh 协商规则](docs/architecture.md#aead-v2-message-body-encryption)。
 

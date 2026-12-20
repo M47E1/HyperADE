@@ -30,8 +30,8 @@ flowchart LR
 
 ## Roles and wire boundaries
 
-- **Source launcher:** `python3 scripts/hyperade.py hub|node|demo|up|doctor|ext|mcp|desktop` dispatches to the CLIs without a dependency install or manual `PYTHONPATH`; use `python` where that is the Windows executable name. The core keeps `dependencies = []`; Lite can run with `python -S`.
-- **[Optional crypto](packaging.md#optional-crypto):** In v1.0.0, `HyperADEShell.exe`, the `install.sh` and Homebrew wrappers, and `hyperade desktop` launchers and services start Python with `-I -S -B`. For Web Push or Mesh AEAD v2, install `hyperade[crypto]` (`cryptography>=42,<45`) with `pip install '.[crypto]'` from the source checkout and run the Hub with that environment's standard Python interpreter.
+- **Source launcher:** `python3 scripts/hyperade.py hub|node|demo|up|doctor|ext|mcp|crypto|desktop` dispatches to the CLIs without a dependency install or manual `PYTHONPATH`; use `python` where that is the Windows executable name. The core keeps `dependencies = []`; Lite can run with `python -S`.
+- **[Optional crypto](../THIRD_PARTY_NOTICES.md#optional-python-dependency-cryptography):** `hyperade crypto status` checks the same private virtual environment used at launch. Only an explicit `hyperade crypto enable` installs `cryptography>=42,<45` there for Web Push or Mesh AEAD v2.
 - [**`node-agent`**](../packages/node-agent/README.md) owns adapter calls, node-wide events, incoming Drop files, and artifact grants. Run it as an HTTP service (default `127.0.0.1:18090`) or embed `NodeApp` with no listener. Its CLI runs a node, not a browser-facing Hub.
 - [**`hub-gateway`**](../packages/hub-gateway/README.md) serves the UI and API on one origin (default `127.0.0.1:18089`). It can embed the local `NodeApp`, fall back to a lightweight host, and proxy authenticated requests to other machines' Node Agents. The roles are symmetric across machines: either can run its own Hub and serve its own Node Agent. There is no automatic Hub election, Hub-to-Hub replication, or reverse grant from a one-way pairing.
 - **Events:** The Node Agent streams `GET /node/v1/events?since=N`. The Hub collects local and remote events and gives them a single sequence for `GET /api/events?since=N`. The local [state store](../packages/state-store/README.md) retains replay across Hub restarts (50,000 events or seven days, whichever comes first). On foreground or network recovery the UI reconnects immediately, refreshes the mesh and known active threads, and replays retained events when possible. An out-of-window cursor gets `409`; recovery then reconnects without that cursor. LIVE DEMO uses simulated nodes and resets the Hub event stream on mode switches.
@@ -40,7 +40,7 @@ flowchart LR
 
 ## Route reference
 
-This reference describes `main` ([Unreleased](../CHANGELOG.md#unreleased)), which uses SQLite schema v15. Product milestones, SQLite schema versions and the Node protocol version are independent. The [v0.6.1 smoke checklist](smoke-checklist.md) covers only part of the surface below.
+This reference describes [v1.0.1 (unreleased)](../CHANGELOG.md#unreleased), which uses SQLite schema v15. Product milestones, SQLite schema versions and the Node protocol version are independent. The [v0.6.1 smoke checklist](smoke-checklist.md) covers only part of the surface below.
 
 | Surface | Routes and scope |
 | --- | --- |
@@ -50,6 +50,7 @@ This reference describes `main` ([Unreleased](../CHANGELOG.md#unreleased)), whic
 | Task outputs | Loopback owner only, no tunnel, mobile or demo. `POST /api/tasks/{id}/made` accepts `{"paths":["reports/result.txt"]}` relative to the task's registered local workspace. Up to 12 distinct paths, 2 MiB each; re-registering a path refreshes its fingerprint, not its ID. `GET` lists metadata; `GET /api/tasks/{id}/made/{artifact_id}/download` rechecks the live registration, file safety, size and SHA-256 before returning an attachment. |
 | Decision inbox | `GET /api/inbox` (`status`, `limit`) and `POST /api/inbox/{id}/resolve` (owner auth, non-demo, `<= 16 KiB` JSON body). Unified two-phase settlement with `/approve`; sensitive prompts are filtered before persistence/SSE/notify and blocked from accept/answer (`403 filtered_decision_blocked`). |
 | Rooms | `GET /api/rooms` (`status`, `limit`), `POST /api/rooms`, `GET /api/rooms/{id}`, `POST /api/rooms/{id}/pause`, `POST /api/rooms/{id}/resume`, `POST /api/rooms/{id}/archive`, `DELETE /api/rooms/{id}`. Room routes exclude mobile and demo; tunnels allow reads only. |
+| Room history | `GET /api/rooms/{id}/chronicle` pages through recorded room events (up to 200 per page). Paused rooms remain visible in the room list. |
 | Room seats | `POST /api/rooms/{id}/seats`, `POST /api/rooms/{id}/seats/{seat_id}`, `DELETE /api/rooms/{id}/seats/{seat_id}`. |
 | Room tasks and messages | `GET /api/rooms/{id}/tasks`, `POST /api/rooms/{id}/tasks`, `GET /api/rooms/{id}/messages` (`before_id`, `limit`), `POST /api/rooms/{id}/message`. |
 | Automation management | `GET /api/automations`, `POST /api/automations`, `POST /api/automations/{id}`, `DELETE /api/automations/{id}`, `GET /api/automations/{id}/runs` (`limit`, `offset`). Primary loopback owner only, outside demo mode. [Webhook triggers](#automation) use a separate route. |
@@ -58,9 +59,10 @@ This reference describes `main` ([Unreleased](../CHANGELOG.md#unreleased)), whic
 | Notifications and phone onboarding | `GET/POST /api/notify/config`, `POST /api/notify/test`, `GET /api/onboarding/qr` (ticket-free IP URL) |
 | PWA Web Push | Under `/api/notify/webpush`: `GET /key`, `POST /subscribe`, `DELETE /subscribe/{id}`. A secure browser context and user permission are required. VAPID identifies the sender; [RFC 8291](https://www.rfc-editor.org/rfc/rfc8291.html) encrypts notification content. The service worker opens the inbox or a validated thread link; it cannot approve requests. |
 | External MCP approvals | `POST /api/approvals/external` (create), `GET /api/approvals/external` (pending), `GET /api/approvals/external/{id}` (optional `?wait=1`), `POST /api/approvals/external/{id}/respond` (`approve` or `deny`), `POST /api/approvals/external/{id}/cancel`. Creation and cancellation require the loopback owner. |
-| Event stream | `GET /api/events?since=N` (SSE). `approval.external` reports external approval changes; `inbox.updated` carries the pending count. Re-fetch the inbox for current decisions. |
+| Event stream | `GET /api/events?since=N` (SSE). `approval.external` reports external approval changes; `inbox.updated` carries the pending count. Re-fetch the relevant view on `room.updated` or `extensions.updated` (`{reason, version}`); these are not full snapshots. |
 | Setup and Host Node (loopback owner only; blocked over tunnels) | `GET /api/setup/state`, `POST /api/setup/rescan`, `POST /api/setup/custom-acp`, `POST /api/setup/ext-dirs`, `GET /api/mesh/host-node`, `POST /api/mesh/host-node/enable`, `POST /api/mesh/host-node/code`, `POST /api/mesh/host-node/disable` |
 | Windows firewall | `GET /api/setup/firewall` (primary loopback owner only; tunnels get `403`). Read-only inbound rule hints without elevation, not a reachability check. No rule changes. |
+| LAN security | `/api/setup/lan-security` manages `hub.require_encryption` and `hub.lan_pair_cidrs` for the local owner. See [Mesh policy](#aead-v2-message-body-encryption). |
 | SSH hosts | `GET/POST /api/mesh/ssh`, `GET /api/mesh/ssh/config-hosts`, `POST /api/mesh/ssh/probe`, `POST /api/mesh/ssh/{node_id}/reconnect`, `DELETE /api/mesh/ssh/{node_id}`. Primary loopback owner only; remote cache cleanup is opt-in. |
 | Mobile and Cloudflare onboarding (loopback owner only) | `POST /api/onboarding/mobile-access`, `GET /api/onboarding/cloudflare`, `POST /api/onboarding/cloudflare/config`, `POST /api/onboarding/cloudflare/toggle`, `POST /api/onboarding/cloudflare/rescan` |
 | Ephemeral compute and reverse tunnel | `POST /api/mesh/ephemeral-invite`, `GET /api/mesh/ephemeral/worker.py`, `POST /api/mesh/ephemeral/connect`, `POST /api/mesh/ephemeral/poll`, `POST /api/mesh/ephemeral/reply`, `POST /api/mesh/ephemeral/disconnect`, `GET /api/compute/{node_id}/v1/models`, `POST /api/compute/{node_id}/v1/chat/completions`, `GET /api/compute/{node_id}/snippet`, `POST /api/compute/{node_id}/bind` |
@@ -75,7 +77,7 @@ This reference describes `main` ([Unreleased](../CHANGELOG.md#unreleased)), whic
 | Single-chat Second Look | `POST /api/nodes/{node_id}/agents/{adapter_id}/threads/{tid}/second-look`. The URL identifies the source; the Hub starts a separate review at the selected target. No scoped tokens or demo mode. |
 | Task Handoff | `POST /api/handoff/prepare`, `POST /api/handoff/apply` → authenticated Node `/node/v1/handoff/prepare` and `/node/v1/handoff/apply`. Not the Drop media handoff. |
 | Workspace and Git | Under each agent: `GET/POST /workspaces`, `GET /git/summary` and `GET /git/diff` for a registered `workspace_id`. JSON results are bounded below 1 MiB before adding workspace fields; check `truncated` before treating a list or patch as complete. |
-| Worktrees and checkpoints | Under each agent: `GET/POST /worktrees`, `DELETE /worktrees/{task_id}`; under `/threads/{tid}`: `GET /checkpoints`, `GET /checkpoints/{seq}/diff`, `POST /checkpoints/{seq}/restore`. Restore requires the primary local desktop. |
+| Worktrees and checkpoints | Under each agent: `GET/POST /worktrees`, `DELETE /worktrees/{task_id}`; under `/threads/{tid}`: `GET /checkpoints`, `GET /checkpoints/{seq}/diff`, `POST /checkpoints/{seq}/restore`. Forced removal (`force=True`) and restore require the primary loopback desktop owner. |
 | Git actions | Under each agent's `/git/`: POST `stage`, `unstage`, `discard`, `discard/undo`, `commit`, `merge`, `merge/abort`, `push`, `pr`; GET `pr/status`. Primary loopback desktop owner only, not mobile, tunnel or demo. |
 | Drop and artifacts | Add to `/api/nodes/{id}` on the Hub or `/node/v1` on the Node Agent: `POST /drop/init`, `/drop/chunk`, `/drop/status`, `/drop/finish`, `/drop/cancel`; `GET /drop/recent` and `/artifacts/{kind}/{cap_id}` |
 | Shared Outbox and clips | Under `/api/nodes/{id}/drop`: `GET /outbox`, `POST /outbox/share`, `GET /download/{id}`, `POST /outbox/{id}/notify`, `DELETE /outbox/{id}`. Hub: `GET/POST /api/drop/clips`, `DELETE /api/drop/clips/{id}`. |
@@ -96,7 +98,7 @@ The Hub's explicit AGY ACP permission bypass is local to the embedded adapter an
 
 ## Decisions, reviews and task transfer
 
-- **Decision inbox:** Claim a pending item as `resolving` in a transaction, dispatch outside that transaction, then persist the outcome. The inbox and thread approval path share the claim. Uncertain delivery goes to `needs_reconcile`, not an implicit approval or a blind retry. A filtered item can be declined or cancelled, never approved or answered, including through the external response route.
+- **Decision inbox:** Claim a pending item as `resolving` in a transaction, dispatch outside that transaction, then persist the outcome. A competing response gets `409 approval_in_progress`. A forbidden decision (`403`) leaves the item `pending` with its original handler on both approval paths. Uncertain delivery goes to `needs_reconcile`, not an implicit approval or a blind retry. A filtered item can be declined or cancelled, never approved or answered, including through the external response route.
 - **[MCP Server](../packages/mcp-server/README.md):** stdio by default, optional authenticated loopback HTTP. External approvals are live, in-memory requests mirrored in the inbox by `request_id`. A long-poll timeout can return `pending`; it never grants permission. Client disconnect cancels the request. On Hub restart, pending MCP decisions are cancelled, not revived by SSE replay. A missing response is not consent.
 - **Second Look:** Review the last completed reply and optionally up to 256 KiB of diff. Only an adapter that explicitly enforces read-only execution without permission bypass qualifies for `enforced`. With `prompt_only`, the agent can still write. Cross-node or permission-bypass targets require `confirm_target`. Unsafe paths are omitted; surviving diff text is not scrubbed. Suspected secrets require a separate `confirm_sensitive` before sending.
 - **Handoff:** Inspect the redacted JSON (`repo_ref`, `done_items`, `next_step`, `patch_sha256`) and optional patch, not raw logs or environment data. `patch_sha256` and the byte count provide an integrity check, not sender authentication. Apply in an isolated worktree unless the same source workspace is verified.
@@ -110,19 +112,19 @@ The Hub keeps a separate ledger in the same local SQLite database, not in the SS
 
 ### Seat isolation and review
 
-Non-read-only seats in Git repositories use separate worktrees. Read-only seats and eligible local non-Git workspaces may use the original workspace. Removal checks `git status --porcelain` first; a dirty worktree stays in place with `409 dirty_worktree`.
+Non-read-only seats in Git repositories use separate worktrees. Read-only seats and eligible local non-Git workspaces may use the original workspace. Normal removal checks `git status --porcelain` first; a dirty worktree stays in place with `409 dirty_worktree`.
 
 If concurrent seats in a room would use overlapping workspace roots on the same node, the Hub rejects the batch before dispatch with `409 workspace_conflict`. This includes multiple `read_only` seats sharing one source workspace. Both `read_only` and `plan` are `prompt_only`: `TurnRequest` has no field for adapter-enforced read-only execution, so the agent can still modify files.
 
 In `divide`, seats split implementation and review. In `independent`, only questions without an explicit `@` seat mention enter `blind_collect`. Explicit mentions route the question to the named seats instead. Blind isolation is limited to Room messages, peer questions via Room MCP, search and `/made`. It is not an OS-level filesystem sandbox. After collection, the lead seat synthesizes the answers.
 
-The SVG map hides peer links during blind collection. The map and Chronicle project current state and loaded messages, not a complete audit trail. Chronicle groups milestones into 5m windows and collapses windows that ended over 30m ago.
+The SVG map hides peer links during blind collection. Chronicle reads recorded events from `GET /api/rooms/{id}/chronicle`, not just the current map or loaded messages. It groups milestones into 5m windows and collapses windows that ended over 30m ago. A page is not a complete audit trail.
 
 ### Room MCP
 
-The five Room MCP tools are **stdio-only**, never exposed on the general MCP server's optional HTTP listener: `hyperade_room_peers`, `hyperade_room_send`, `hyperade_room_wait`, `hyperade_room_read` and `hyperade_room_work`. All five return JSON objects in `structuredContent`; `hyperade_room_peers` returns `{"peers": [...]}`.
+The `claude-code` and `codex` adapters use temporary per-turn configuration to launch the [Room MCP server](../packages/mcp-server/README.md#room-tools-stdio-only) with `--room-only --room-token-file <path>`. It exposes only five seat tools over **stdio**, not the general MCP tools or an HTTP listener. All five return JSON objects in `structuredContent`; `hyperade_room_peers` returns `{"peers": [...]}`.
 
-The Hub binds a high-entropy opaque token in memory to the room, seat, `room_epoch` and `seat_epoch`. Tool arguments cannot choose a new identity. The Hub rejects stale bindings. In v1.0.0, the CLI and UI do not provide a way to attach a client to a running room. `TurnRequest` has no fields for per-turn environment variables or MCP launch settings. Per-turn Room MCP token injection into third-party CLIs and the full CLI/UI token attachment workflow are scheduled for `v1.0.1`.
+The Hub binds a high-entropy opaque token in memory to the room, seat, `room_epoch` and `seat_epoch`. Requests from the MCP server to the Hub carry `X-HyperADE-Room-Epoch` and `X-HyperADE-Seat-Epoch`. Tool arguments cannot choose a new identity. The Hub rejects stale bindings.
 
 SQLite schema v14 adds `room_budgets` and `room_wait_edges`. All seats share a budget of 20 questions requiring replies per root user message. This is separate from the room's turn limit. Before blocking, the broker runs DFS over live wait edges to detect multi-hop cycles such as A → B → C → A. It returns the cycle instead of waiting indefinitely. A timeout is never approval.
 
@@ -158,16 +160,16 @@ Adapters supervise their owned CLI processes using Windows Job Objects or POSIX 
 
 With `PREFIX = /node/v1`, the Node supports both v1 `POST {PREFIX}/handshake` and v2 `POST {PREFIX}/handshake/v2`. The latter negotiates [RFC 8439](https://www.rfc-editor.org/rfc/rfc8439.html) ChaCha20-Poly1305 for request and response **bodies**. It does not hide the URL or HTTP headers, replace pairing, or change the public Node protocol prefix.
 
-For direct LAN connections, pair only on a trusted private network. `POST {PREFIX}/pair` exchanges the code and node identities over HTTP before an encrypted session exists. Subsequent LAN Mesh sessions require [`hyperade[crypto]`](packaging.md#optional-crypto) on both ends. Run the Hub and Node with standard Python, not the isolated standalone launchers.
+For direct LAN connections, restrict pairing to trusted private networks with `hub.lan_pair_cidrs`. `POST {PREFIX}/pair` exchanges the code and node identities over HTTP before an encrypted session exists. Enable optional crypto on both ends for subsequent LAN Mesh sessions. Where `hub.require_encryption` requires v2, the Hub must not retry with v1.
 
 | Condition | Hub / Node behavior |
 | --- | --- |
 | `lan` | Require AEAD v2 with no v1 fallback. A missing v2 route (`404`/`405`) fails with `502 encryption_required`. If either end lacks the crypto backend, the handshake fails with `501 optional_crypto_required`. |
-| Protected transport (`loopback`, `tailscale`, `ssh` or `reverse_tunnel`) | A Hub without `cryptography` may start with v1. Otherwise it tries v2 first. Only a `404` or `405` from the v2 route permits a v1 retry. Authentication failures, a Node's `501 optional_crypto_required` and other errors never trigger fallback. |
+| Protected transport (`loopback`, `tailscale`, `ssh` or `reverse_tunnel`) when policy permits v1 | A Hub without `cryptography` may start with v1. Otherwise it tries v2 first. Only a `404` or `405` from the v2 route permits a v1 retry. Authentication failures, a Node's `501 optional_crypto_required` and other errors never trigger fallback. |
 
 Frames authenticate the session, direction, method, raw target, status, stream ID and frame order. For bodyless `204`, `205` and `304` responses the Node sends outer HTTP `200`, carries the real status in `X-HyperADE-Inner-Status` and authenticates it with an empty `FINAL` frame. The Hub restores the inner status only after verification; the header alone is not trusted.
 
-**Mixed deployments: upgrade Node first, then Hub** when enabling `hyperade[crypto]`. An old Node may reject `/handshake/v2` with a status other than `404` or `405`, blocking negotiation even on a protected link.
+**Mixed deployments: upgrade Node first, then Hub** when enabling optional crypto. An old Node may reject `/handshake/v2` with a status other than `404` or `405`, blocking negotiation even on a protected link.
 
 ## Drop v2: bounded streaming and no overwrite
 

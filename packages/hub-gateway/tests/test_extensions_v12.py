@@ -785,9 +785,11 @@ def register_hub(ctx):
             safe_extract(archive.read_bytes(), archive.name, dest, ext_id=name)
             self.assertEqual((dest / "LICENSE").read_bytes(), (repo / "LICENSE").read_bytes().replace(b"\r\n", b"\n"))
 
-        def enable(name, digest, status=200):
-            self.api("POST", f"/api/extensions/{name}/toggle",
-                     {"enabled": True, "confirm_trust_sha256": digest}, status)
+        def enable(name, digest, status=200, *, accept_warnings=False):
+            payload = {"enabled": True, "confirm_trust_sha256": digest}
+            if accept_warnings:
+                payload["accept_warnings"] = True
+            self.api("POST", f"/api/extensions/{name}/toggle", payload, status)
 
         self.start()
         self.assertFalse(self.hub.extensions.policy.granted_capabilities)
@@ -798,12 +800,16 @@ def register_hub(ctx):
             self.assertIsInstance(pins, frozenset)
             self.assertNotEqual(source, packaged)
             self.assertEqual(pins, {source, packaged})
-            enable(name, source, 409)  # An official source pin cannot confirm a different tree.
-            enable(name, packaged)
+            needs_warn = name == "bot-bridge"
+            enable(name, source, 409, accept_warnings=needs_warn)  # An official source pin cannot confirm a different tree.
+            if needs_warn:
+                enable(name, packaged, 409)  # Outbound network imports require explicit warning confirmation.
+            enable(name, packaged, accept_warnings=needs_warn)
         self._assert_official_grants()
 
         for name, route in routes.items():
             dest = self.managed / name
+            needs_warn = name == "bot-bridge"
             for path in sorted(dest.rglob("*")):
                 if not path.is_file():
                     continue
@@ -812,12 +818,12 @@ def register_hub(ctx):
                     try:
                         # Keep code and JSON valid: even renewed ordinary trust must not restore grants.
                         path.write_bytes(original + b"\n")
-                        enable(name, extension_tree_sha256(dest))
+                        enable(name, extension_tree_sha256(dest), accept_warnings=needs_warn)
                         self.assertEqual(self.hub.extensions.policy.granted_capabilities[name], ())
                         self.api("GET", f"/api/ext/{name}/{route}", status=403)
                     finally:
                         path.write_bytes(original)
-            enable(name, extension_tree_sha256(dest))
+            enable(name, extension_tree_sha256(dest), accept_warnings=needs_warn)
         self._assert_official_grants()
 
     def test_managed_trust_on_both_roles_and_reconfirmation_after_edit(self):

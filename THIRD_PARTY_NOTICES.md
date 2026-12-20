@@ -7,7 +7,7 @@ Windows Setup installs `THIRD_PARTY_NOTICES.md` and `LICENSE` next to `HyperADES
 | Component | Where it is used | License / terms |
 | --- | --- | --- |
 | Preact 10.29.8 | Web UI runtime; source repository: [`packages/web-ui/package-lock.json`](packages/web-ui/package-lock.json) | [MIT — Jason Miller](#preact-10298) |
-| `cryptography` (optional) | `hyperade[crypto]`: accelerated Ed25519, Mesh AEAD v2 and Web Push | [Apache-2.0 OR BSD-3-Clause](https://github.com/pyca/cryptography/blob/44.0.3/LICENSE) |
+| [`cryptography>=42,<45`](#optional-python-dependency-cryptography) (optional runtime) | Accelerated Ed25519, Mesh AEAD v2 and Web Push | [Apache-2.0 OR BSD-3-Clause](https://github.com/pyca/cryptography/blob/44.0.3/LICENSE) |
 | Vite | Web UI development and build | [MIT — Vite contributors](https://github.com/vitejs/vite/blob/main/LICENSE) |
 | TypeScript | Web UI type-checking | [Apache-2.0 — Microsoft Corporation](https://github.com/microsoft/TypeScript/blob/main/LICENSE.txt) |
 | `Microsoft.Web.WebView2` SDK 1.0.4258.31 | Windows desktop shell | [Microsoft WebView2 SDK License — Microsoft Corporation](https://www.nuget.org/packages/Microsoft.Web.WebView2/1.0.4258.31/License) |
@@ -42,7 +42,9 @@ SOFTWARE.
 
 ## Optional Python dependency: cryptography
 
-The core and bundled SSH Node Agent do not include `cryptography`. The optional extra installs `cryptography>=42,<45` separately. Copyright (c) Individual contributors. The project offers a choice of the [Apache License 2.0](https://github.com/pyca/cryptography/blob/44.0.3/LICENSE.APACHE) or the [3-clause BSD license](https://github.com/pyca/cryptography/blob/44.0.3/LICENSE.BSD). If redistributing a wheel, retain the notices for that exact version and any bundled libraries, including OpenSSL where applicable.
+The core keeps `dependencies = []`. Neither the core nor the bundled SSH Node Agent ships `cryptography`. HyperADE installs `cryptography>=42,<45` in a separate private virtual environment only when the user explicitly runs `hyperade crypto enable`. Normal startup and `hyperade crypto status` do not install packages.
+
+Copyright (c) Individual contributors. The project offers a choice of the [Apache License 2.0](https://github.com/pyca/cryptography/blob/44.0.3/LICENSE.APACHE) or the [3-clause BSD license](https://github.com/pyca/cryptography/blob/44.0.3/LICENSE.BSD). If redistributing a wheel, retain the notices for that exact version and any bundled libraries, including OpenSSL where applicable.
 
 ## Optional sprite pack — non-commercial artwork exclusion
 

@@ -11,7 +11,7 @@
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/Python-3.10%2B_stdlib_(0_deps)-3776ab" alt="Python 3.10+ stdlib (0 deps)" /></a>
   <a href="docs/architecture.md"><img src="https://img.shields.io/badge/Zero-Docker_%26_Electron-0f766e" alt="Zero Docker & Electron" /></a>
   <a href="docs/packaging.md"><img src="https://img.shields.io/badge/Platform-Windows_%7C_macOS_%7C_Linux-334155" alt="Windows | macOS | Linux" /></a>
-  <a href="CHANGELOG.md#unreleased"><img src="https://img.shields.io/badge/Target-v1.0.0-2563eb" alt="v1.0.0 target, unreleased" /></a>
+  <a href="CHANGELOG.md#unreleased"><img src="https://img.shields.io/badge/Target-v1.0.1-2563eb" alt="v1.0.1 target, unreleased" /></a>
 </p>
 
 <p align="center">
@@ -52,11 +52,11 @@
 - **One control plane for desktop and phone:** Follow sessions, review changes and handle approvals that the CLI exposes. High-risk requests never pass on timeout. Git write actions require the local desktop owner.
 - **Private mesh and 100 GiB Drop v2:** 1-RTT Ed25519 + X25519 pairing over Tailscale; chunked streaming transfers with resume, atomic non-overwriting writes, sandboxed HTML/image previews, and Drop → Commander media handoff.
 - **Lightweight runtime:** Python 3.10+ core (`dependencies = []`) and a Windows WPF/WebView2 shell. The Lite ZIP target is `< 2.5 MiB`, excluding system runtimes. Lite runs with `python -S` and no third-party Python packages.
-- **[Optional crypto](docs/packaging.md#optional-crypto) in v1.0.0:** The official standalone launchers (`HyperADEShell.exe`, `install.sh`, Homebrew and `hyperade desktop`) start Python with `-I -S -B`. For Web Push or LAN AEAD v2, install `hyperade[crypto]` (`cryptography>=42,<45`) with `pip install '.[crypto]'` from the source checkout, then start the Hub with that environment's standard Python interpreter.
+- **[Optional crypto](docs/architecture.md#aead-v2-message-body-encryption):** In the v1.0.1 source tree, check `hyperade crypto status`. For Web Push or LAN AEAD v2, run `hyperade crypto enable` to install `cryptography>=42,<45` in a private virtual environment. For v1.0.0 builds, follow the [source installation instructions](docs/packaging.md#optional-crypto).
 
 ### How HyperADE compares
 
-| Dimension | HyperADE (target `v1.0.0`) | Orca (`stablyai/orca`) | T3 Code (`pingdotgg/t3code`) | OpenHands (`All-Hands-AI/OpenHands`) |
+| Dimension | HyperADE | Orca (`stablyai/orca`) | T3 Code (`pingdotgg/t3code`) | OpenHands (`All-Hands-AI/OpenHands`) |
 | :--- | :--- | :--- | :--- | :--- |
 | **Runtime & Footprint** | Python 3.10+ stdlib, Web UI and optional WPF/WebView2 shell; no Electron or Docker | Electron desktop app with embedded terminal PTY and browser preview | Electron desktop app backed by local server and shared Web UI | Docker sandbox microservice runtime + Web GUI (Agent Canvas) & K8s/cloud support |
 | **Multi-Machine & Mobile** | Symmetric Hub + Node Agent over Tailscale (6-digit pairing, Ed25519/X25519 + HMAC-SHA256) + mobile PWA (Tailscale or Cloudflare Access) | SSH worktrees to remote hosts + native iOS/Android companion apps | T3 Connect (Cloudflare tunnel), LAN, Tailscale HTTPS, SSH + Web/mobile clients | Web-first multi-machine control plane (Docker/K8s/VPC; no standalone native mobile app) |
@@ -73,15 +73,15 @@
 - **No HyperADE cloud relay or retention.** The Hub binds to `127.0.0.1:18089` by default. Paired nodes communicate over your Tailscale network using a 1-RTT Ed25519 + X25519 handshake and directional HMAC-SHA256. Drop v2 streams between your devices without cloud storage. Pairing keys, configuration, and received files stay on your devices (`--data-dir` by default). The Hub stores tasks, quick clips and bounded SSE replay in [local state.db](packages/state-store/README.md).
 - **Your CLI, your provider.** HyperADE does not collect, retain, or upload product telemetry. Model calls go from your local CLI to your chosen provider under your account and that provider's ZDR policy. Optional integrations are separate: BYO STT sends audio to your chosen endpoint and Web Push uses your browser's push service.
 
-## v1.0.0 capability matrix
+## Capability matrix
 
-The table groups features by development milestone, not release tag. The [v1.0.0 candidate](CHANGELOG.md#unreleased) uses SQLite schema v15 and awaits manual publication. Only English (`en`) and Simplified Chinese (`zh-CN`) are maintained.
+The table groups features by development milestone, not release tag. [v1.0.0](CHANGELOG.md#100--2026-12-20) was released on 2026-12-20. The [v1.0.1 changes](CHANGELOG.md#unreleased) are unreleased and retain SQLite schema v15. Only English (`en`) and Simplified Chinese (`zh-CN`) are maintained.
 
 | Version | Workflow | What you can do and where it stops |
 | --- | --- | --- |
 | v0.6.0 | Commander & writable Git Diff | Search threads, export redacted Markdown/HTML, inspect checkpoints and work in isolated Git worktrees. Stage, unstage, discard/undo, commit, merge, push and open PRs from the primary loopback desktop, not mobile or a tunnel. |
 | v0.6.0 | Handoff, Split View & Fan-out | Preview a redacted task and optional patch before handing it to another agent. `patch_sha256` is an integrity check, not proof of origin. Compare 2–3 desktop panes or explicitly run one prompt on 2–3 targets in separate worktrees; each run consumes quota. |
-| v0.6.0 | [Extensions v1.2](docs/extension-agent-guide.md) | Six UI slot types, configuration, hot reload and context providers. Install [optional modules](modules/README.md) on demand, e.g. `hyperade ext install local-rag`. Review the scan and trust the directory hash before enabling `@rag`. |
+| v0.6.0 | [Extensions v1.2](docs/extension-agent-guide.md) | Six UI slot types, configuration, hot reload and context providers. Install [optional modules](modules/README.md) on demand, e.g. `hyperade ext install local-rag`. Review the scan and directory hash before running `hyperade ext enable local-rag --accept-warnings` for `@rag`. |
 | v0.6.0 | SSH & temporary compute | Connect via OpenSSH with a verified host key and remote Python 3.10+, or invite a Colab / RunPod worker. Quick Tunnel is optional; command execution requires opt-in. |
 | v0.6.0 | [Built-in MCP Server](packages/mcp-server/README.md) | `hyperade mcp` uses stdio by default; authenticated loopback HTTP is optional. List nodes/tasks, prepare or apply a Handoff, send a Drop or request approval. Worker spawning is off by default. |
 | v0.6.0 | Bidirectional Drop v2 | Resume uploads and download time-limited Outbox shares. `64 KiB` is the Drop engine's read/write buffer, **not** an end-to-end Hub memory limit. |
@@ -90,15 +90,15 @@ The table groups features by development milestone, not release tag. The [v1.0.0
 | v0.6.1 | Three-part task digest & `made` | See progress, stalled tasks and pending decisions. The local `made` API lists only allowlisted outputs (up to 12 per task, 2 MiB each). Downloads recheck SHA-256. |
 | v0.6.1 | Setup & SSH/WSL hardening | Distinguish a missing CLI from a timeout or nonzero exit. The read-only Windows firewall probe needs no elevation and does not prove reachability. SSH pins the remote interpreter and restricts `.pyz` rollback. WSL discovery lists running distributions without starting stopped VMs. |
 | v0.7.0 | Commander input | `CommanderView` already supports drag-and-drop uploads and pasting images. Use `@file` for workspace path suggestions, expand slash templates such as `/review`, or dictate with your own speech-to-text endpoint (BYO STT). |
-| v0.7.0 | PWA & local terminal | RFC 8291 Web Push requires a Hub running under standard Python with `hyperade[crypto]` and browser permission in a secure context. The terminal loads on demand: Windows ConPTY or POSIX PTY, primary loopback desktop owner only, never from the phone or a tunnel. |
+| v0.7.0 | PWA & local terminal | RFC 8291 Web Push requires optional crypto on the Hub and browser permission in a secure context. The terminal loads on demand: Windows ConPTY or POSIX PTY, primary loopback desktop owner only, never from the phone or a tunnel. |
 | v0.7.0 | Desktop entry & modules | Windows Full/Lite installers; macOS and Linux desktop shortcuts open the browser. `quota-panel` and `bot-bridge` join the five original optional modules. |
 | v0.8.0 | Multi-agent rooms | A separate ledger tracks seats, tasks, messages and live output. Permission checks and a turn limit keep unattended work bounded. |
 | v0.8.0 | Room workflows | Non-read-only seats in Git repositories use separate worktrees. Read-only seats and eligible local non-Git workspaces may use the original workspace. Use `divide` for implementation and review. In `independent`, ask without an `@` mention to collect blind answers before synthesis. |
-| v0.8.0 | [Room MCP](docs/architecture.md#room-mcp) | The Hub limits questions and detects wait cycles. All five stdio-only tools return objects in `structuredContent`; peers returns `{"peers": [...]}`. In v1.0.0, users cannot attach a client to a running room via the CLI or UI. Per-turn token injection and the full CLI/UI token attachment workflow are scheduled for `v1.0.1`. |
+| v0.8.0 | [Room MCP](docs/architecture.md#room-mcp) | The Hub limits questions and detects wait cycles. All five stdio-only tools return objects in `structuredContent`; peers returns `{"peers": [...]}`. In v1.0.1, `claude-code` and `codex` use temporary per-turn `--room-only` configuration without changing user settings. |
 | v0.8.0 | Automation | Run on an `interval` ≥ 60s or a `custom_v2` / `github` webhook verified with HMAC-SHA256. Explicitly opt in to inject redacted `SOUL.md` and `MEMORY.md` from the local workspace (16 KiB combined). No automatic push or merge. |
-| v0.9.0 | Room map & Chronicle | Follow seat interactions on the SVG map. Chronicle groups loaded milestones into 5m windows and folds windows that ended more than 30m ago. |
+| v0.9.0 | Room map & Chronicle | Follow seat interactions on the SVG map. Chronicle groups milestones into 5m windows and folds windows that ended more than 30m ago. In v1.0.1 it reads recorded room events, up to 200 per page. |
 | v0.9.0 | 11 official optional modules | `design-picker`, `issue-tracker`, `cloud-vm-recipes` and `model-gateway` bring the catalog to 11. Modules are installed separately and disabled by default. |
-| v0.9.0 | LAN AEAD v2 | Pair only on a trusted LAN: the initial HTTP exchange is unencrypted. Subsequent Mesh sessions require standard Python with `hyperade[crypto]` on both ends. AEAD v2 (RFC 8439 ChaCha20-Poly1305) encrypts request and response bodies with no fallback to v1. |
+| v0.9.0 | LAN AEAD v2 | Pair only on a trusted LAN: the initial HTTP exchange is unencrypted. Subsequent LAN Mesh sessions require optional crypto on both ends. AEAD v2 (RFC 8439 ChaCha20-Poly1305) encrypts request and response bodies with no fallback to v1. |
 
 **Upgrading?** Stop the services and back up each **entire data directory** first. Never downgrade in place against a shared or migrated directory. Restore the matching backup to a separate location for rollback. [Upgrade Nodes before the Hub](docs/packaging.md#install-or-upgrade) in mixed deployments: older Nodes can block [Mesh negotiation](docs/architecture.md#aead-v2-message-body-encryption) by rejecting `/handshake/v2` with a status other than `404` or `405`.
 

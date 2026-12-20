@@ -1022,8 +1022,8 @@ _OFFICIAL_DIR_SHA256 = MappingProxyType({
         "a042f8aaade565e7da7c5b4a78ce3c4a65ca8b2d20d04f9d2a75eed81af26e7f",
     }),
     "bot-bridge": frozenset({
-        "5b56c05e16a7893256c9720549164362c27d4841b41472a39e1c9a9444d2153d",
-        "97e5a4e5b66c7f754f44a27f72ed8cd9f4771a9ab09e1e329c7cc2cc394e80c8",
+        "df090652b64cac17ec761af231c7212e121ace0f9ddf9243db73b9dfbf5b5db6",
+        "1480fa43662e2afb36d0153635059bf81e577308344e93783809f9532afd291d",
     }),
 })
 _HUB_GRANTS = {

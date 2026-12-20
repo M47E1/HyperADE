@@ -7,7 +7,7 @@
 - 边界: 零依赖 stdlib 下不追本机同权限微秒级 TOCTOU; 脱敏优先句柄/结构隔离, 禁为极端编码手写 NFA 或无界回溯正则; 跨端规则单源权威; 连 2 轮返工未收敛禁第 3 轮补丁(只准重构不变量/改契约或豁免)
 
 ## Spec
-- Worktree: `git worktree`+`hyperade/<task-id>`;删前 `git status --porcelain`,脏拒删
+- Worktree: `git worktree`+`hyperade/<task-id>`;删前 `git status --porcelain`,默认脏拒删;`force=True` 强删等高危操作仅限本机桌面所有者明确批准
 - 状态机: 落盘(`IDLE->RUNNING->WAITING_APPROVAL->DONE/ABORTED`);高危审批/MCP禁超时放行
 - 交接: MCP传JSON(`repo_ref`/`patch_sha256`/`done_items`/`next_step`),脱敏验哈希,禁日志/env
 - 看板: 只读投影,缺 `N/A`,断连不断
@@ -19,8 +19,9 @@
 
 ## 校验
 - `python -B -X utf8 scripts/run_all_tests.py`
-- `python -B -S -X utf8 scripts/audit_compliance.py` (`--check-bundle`)
-- `npm --prefix packages/web-ui run build && node --test packages/web-ui/tests/*.test.mjs packages/drop-v2/ts/dropClient.test.mjs`
+- `npm --prefix packages/web-ui run build` 后 `node --test packages/web-ui/tests/*.test.mjs packages/drop-v2/ts/dropClient.test.mjs`
+- `python -B -S -X utf8 scripts/audit_compliance.py` (构建后加 `--check-bundle`)
+- 模块: `python -B -S -X utf8 scripts/build_modules.py --check`
 - `dotnet build packages/desktop-shell-win/HyperADEShell.csproj -c Release`
 
 ## 触发器

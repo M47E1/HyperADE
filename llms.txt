@@ -1,71 +1,65 @@
-# HyperADE 1.0.0
+# HyperADE 1.0.1 (unreleased)
 
-> Local-first war room and multi-device command deck for existing AI coding CLIs (Codex, Claude Code, `agy-acp`, Universal ACP, Pi RPC, DSH). Pure Python 3.10+ stdlib (`dependencies = []`), zero telemetry, zero Docker, zero Electron, and Extension API v1.2.
+> Local-first command deck for coding CLIs on trusted, single-operator machines. Python 3.10+ standard-library core (`dependencies = []`), zero product telemetry, no Docker or Electron. Windows has a native WebView2 shell; macOS and Linux use the CLI + PWA. Maintained languages: `en` and `zh-CN`.
 
-Hub binds to `127.0.0.1:18089` by default. Paired nodes communicate over Tailscale via 1-RTT Ed25519/X25519 and directional HMAC-SHA256. Official demo modules live under `modules/`, are not bundled into the core portable archive or installer, and are installed on demand with SHA-256 verification and explicit owner trust.
+- [Quickstart](README.md) · [简体中文](README.zh-CN.md) · [Changes since 1.0.0](CHANGELOG.md#unreleased) · [Install and upgrade](docs/packaging.md): stop services, back up complete data directories, upgrade Nodes before the Hub. Never downgrade a migrated directory in place.
+- [Architecture and route reference](docs/architecture.md) · [Adapter guide](docs/adapter-guide.md) · [Mobile access](docs/mobile-guide.md) ([中文](docs/mobile-guide.zh-CN.md)).
 
-Windows has a native shell. macOS/Linux ship the CLI + PWA; native shells are deferred to v1.1 and open to community contributions. Only `zh-CN` and `en` are maintained. Before upgrading, stop services, back up complete data directories and upgrade Nodes before the Hub. Never downgrade in place on a shared data directory.
+## Processes and trust boundaries
 
-## Core Docs
+- The [Hub](packages/hub-gateway/README.md) serves UI, API and SSE on `127.0.0.1:18089` by default. Verify the loopback listener with the nonce/proof handshake before sending credentials. Do not expose it on the public internet.
+- The [Node Agent](packages/node-agent/README.md) runs embedded or standalone (default `127.0.0.1:18090`). Adapters use existing Codex, Claude Code, Universal ACP (including `agy-acp`), Pi RPC and DSH interfaces. Do not change CLI settings or read CLI credentials or private state databases. Visible history does not confer control of a running turn.
+- [Mesh](docs/architecture.md#mesh-authenticate-once-then-mac-each-request) pairs machines, not Hub databases. Ed25519/X25519 establishes a session; directional HMAC-SHA256 authenticates requests. Prefer a protected link such as Tailscale. The first LAN pairing exchange is HTTP, not encrypted. AEAD v2 encrypts subsequent message bodies, not URLs or headers.
+- [Local state](packages/state-store/README.md) uses SQLite schema v15, independent of the release and Node protocol versions. `GET /api/events?since=N` replays bounded SSE history. Treat `room.updated` and `extensions.updated` (`{reason, version}`) as refresh signals, not the underlying data.
 
-- [README](README.md): Overview, quickstart, Tailscale pairing, standalone packages, and license notes.
-- [Architecture & Security Model](docs/architecture.md): Roles, wire boundaries, local anti-hijack handshake, mesh auth, Drop v2, Artifact Sandbox, and optional Cloudflare Access ingress.
-- [Extension Agent Guide](docs/extension-agent-guide.md): Compact (`<= 4 KiB`) AI-ready contract for `extension.json` (`schema: 1`), 6 UI slots, `config_schema`, `context_provider`, `register_hub(ctx)`, `mount(slot, container, api)`, CSS tokens, and security checklist.
-- [Adapter Guide](docs/adapter-guide.md): Built-in CLI presets, custom ACP configuration, and capability gating.
-- [Install & Packaging](docs/packaging.md): Portable and installer builds, `SHA256SUMS.txt` verification, and offline mirrors.
-- [Mobile Setup](docs/mobile-guide.md): Mobile PWA onboarding via Cloudflare Tunnel + Access or Tailscale.
+## Launch and diagnostics
 
-## Extensions & Modules
+Use `hyperade` or substitute `python3 scripts/hyperade.py` from source (`python` on Windows).
 
-- [Official Modules Overview](modules/README.md): 11 zero-dependency, zero-build modules, their grants and packaging workflow.
-- [Official Modules Registry](modules/registry.json): Machine-readable `schema: 1` module catalog with SHA-256 digests (`hyperade ext install <id>`).
-  - [`local-rag`](modules/local-rag/AGENT_SETUP.md): `nav_tab`, trigger `@rag` (local retrieval search).
-  - [`info-feed`](modules/info-feed/AGENT_SETUP.md): `nav_tab` with unread `badge` (RSS/Atom/JSON Feed).
-  - [`openai-compute`](modules/openai-compute/AGENT_SETUP.md): `fleet_compute_card`, `topology_node_card` (OpenAI-compatible `/models` probe).
-  - [`webhook-inbox`](modules/webhook-inbox/AGENT_SETUP.md): `nav_tab` with unread `badge`, `topology_header_widget` (HMAC-SHA256 webhook inbox).
-  - [`api-connector`](modules/api-connector/AGENT_SETUP.md): `nav_tab` (safe GET/POST REST starter).
-  - [`quota-panel`](modules/quota-panel/AGENT_SETUP.md): observed usage and reminders.
-  - [`bot-bridge`](modules/bot-bridge/AGENT_SETUP.md): opt-in Telegram and Feishu bridge.
-  - [`design-picker`](modules/design-picker/AGENT_SETUP.md): reviewed DOM/CSS captures.
-  - [`issue-tracker`](modules/issue-tracker/AGENT_SETUP.md): manual issue pulls and task previews.
-  - [`cloud-vm-recipes`](modules/cloud-vm-recipes/AGENT_SETUP.md): offline worker setup cards.
-  - [`model-gateway`](modules/model-gateway/README.md): opt-in forwarding with plaintext provider keys in private extension data.
-- [Deterministic Module Packager](scripts/build_modules.py): Stdlib packager generating deterministic `hyperade-mod-<id>-<version>.tar.gz` archives and `registry.json` (`--check` supported).
-- [Sample Extension](examples/sample-extension/README.md): Minimal reference extension (`examples/sample-extension/hello-warroom/`).
-- [Extension Protocol](packages/protocol/hyperade_protocol/extensions.py): Manifest, slot, `config_schema`, `context_provider`, and telemetry validators.
-- [Frontend Extension Host](packages/web-ui/src/extensions.tsx): `ExtensionHost`, `mount(slot, container, api)` contract, and `ExtensionAPI`.
+- `up --open` starts the Hub with an embedded Node. To build the UI first, use `python3 scripts/hyperade.py --build-ui up --open`. `hub` and `node` start the roles separately. `desktop` manages macOS/Linux launchers.
+- `doctor` runs preflight checks. `demo` uses simulated nodes and disables extensions. Demo results are not live CLI verification.
+- `hyperade crypto status` checks the private virtual environment used at launch. Only `hyperade crypto enable` installs [`cryptography>=42,<45`](THIRD_PARTY_NOTICES.md#optional-python-dependency-cryptography) there. Web Push needs crypto on the Hub; LAN Mesh needs it on both ends.
+- `/api/setup/lan-security` manages `hub.require_encryption` and `hub.lan_pair_cidrs`. Restrict pairing to trusted CIDRs. `GET /api/setup/firewall` is a read-only Windows diagnostic for the primary loopback owner; it neither changes rules nor proves reachability.
 
-## Protocol Schemas
+## Room MCP and collaboration
 
-- [Schemas Directory](packages/protocol/schemas/): JSON Schemas for wire contracts:
-  - [nodes.schema.json](packages/protocol/schemas/nodes.schema.json)
-  - [events.schema.json](packages/protocol/schemas/events.schema.json)
-  - [mesh.schema.json](packages/protocol/schemas/mesh.schema.json)
-  - [drop.schema.json](packages/protocol/schemas/drop.schema.json)
-  - [handoff.schema.json](packages/protocol/schemas/handoff.schema.json)
+- [MCP server](packages/mcp-server/README.md): `hyperade mcp` defaults to stdio. Authenticated loopback HTTP is optional for general tools only. Worker spawning is off unless explicitly enabled.
+- [Seat isolation](packages/mcp-server/README.md#room-tools-stdio-only): `hyperade mcp --room-only --room-token-file <path>` exposes only five Room tools over stdio. Supported `claude-code` and `codex` turns use temporary configuration, not persistent settings. Pass the private file path, never the token value. Requests to the Hub carry `X-HyperADE-Seat-Epoch` and `X-HyperADE-Room-Epoch`. Stale bindings fail.
+- Room results are objects in `structuredContent`; `hyperade_room_peers` returns `{"peers": [...]}`. The Hub limits peer questions and rejects wait cycles. `divide` schedules a dependency graph; `independent` collects blind answers before synthesis for unaddressed questions. Neither mode is an OS sandbox.
+- `GET /api/rooms` includes paused rooms. `GET /api/rooms/{id}/chronicle` pages through recorded room events (up to 200 per page). Seat controls include `rebind`, `afresh` and stopping a single seat.
 
-## CLI Entrypoints
+## Tasks, decisions and files
 
-Run from a source checkout via [scripts/hyperade.py](scripts/hyperade.py) (or the `hyperade` wrapper in portable builds):
+- `GET /api/tasks` is a projection, not a transcript. `GET /api/tasks/digest` summarizes progress, stalled tasks and pending decisions. `GET /api/inbox` lists decisions. `409 approval_in_progress` means another responder holds the claim, not that approval succeeded. A forbidden response leaves the decision pending. Timeouts never approve.
+- `GET /api/tasks/{id}/made` lists explicitly registered outputs; `POST` registers relative paths (12 files per task, 2 MiB each). The local owner must be outside demo, mobile and tunnel contexts. Downloads recheck the file and SHA-256. This is separate from [Drop v2](docs/architecture.md#drop-v2-bounded-streaming-and-no-overwrite) and its resumable 100 GiB transfers.
+- [Automation](docs/architecture.md#automation) accepts intervals ≥ 60s or signed webhooks. Validate `target.*`. Only `inject_memory=true` adds redacted local `SOUL.md` and `MEMORY.md` (16 KiB combined). No automatic merge or push.
+- Keep Git writes, forced worktree removal and checkpoint restore on the primary local desktop. Handoff transfers redacted JSON and an optional patch. `patch_sha256` checks integrity, not origin. Never send raw logs, credentials or environment dumps.
 
-- `up`: Launch the local Hub and embedded Node Agent (`--open`, `--app`, `--ext-dir`). In a source checkout, put the top-level `--build-ui` flag before the subcommand: `python3 scripts/hyperade.py --build-ui up --open`.
-- `hub`: Run the Hub gateway directly.
-- `node`: Run a standalone remote Node Agent.
-- `demo`: Launch the Hub in simulated demo mode (extensions disabled).
-- `doctor`: Run environment and preflight diagnostics.
-- `ext`: Extension CLI for listing, installing, scaffolding, checking, and managing modules (`list`, `install <id>`, `init <id> --template {rag,feed,compute,api}`, `check <dir>`, `enable`, `disable`, `remove`).
-- `mcp`: [MCP server](packages/mcp-server/README.md), stdio by default. Room tools require stdio and a seat token. In v1.0.0, users cannot attach a client to a running room via the CLI or UI. Per-turn Room MCP token injection and the full CLI/UI token attachment workflow are scheduled for `v1.0.1`. All five tools return objects in `structuredContent`; peers returns `{"peers": [...]}`.
-- `desktop`: install or remove a Linux or macOS launcher and optional user service.
+## Extensions and 11 official modules
 
-## Key Scripts & Verification
+[Extension API v1.2](docs/extension-agent-guide.md) · [Module guide](modules/README.md) · [Registry](modules/registry.json) · [Sample](examples/sample-extension/README.md). Modules run in process, not in a sandbox. They ship separately and start disabled on managed install. The archive SHA-256 is not the installed directory hash.
 
-- [Test Runner](scripts/run_all_tests.py): Runs the stdlib Python test suites.
-- [Compliance Audit](scripts/audit_compliance.py): Checks hygiene, zero-dependency rules, zero-intrusion policy, UI left-accent restrictions, and optional `--check-bundle` gzip budget.
-- [Portable Packager](scripts/package_portable.py): Builds the core Python-only portable bundle (excludes `modules/`).
+Run `hyperade ext check <dir>` to review source. After `hyperade ext install <id>`, review the installed tree and confirm its hash before `hyperade ext enable <id>`. For the seven network modules below, expect only `network_import` warnings and no errors. After review use `hyperade ext enable <id> --accept-warnings`. This does not waive errors or grant privileged capabilities. Recheck changed trees.
 
-## Optional
+### Network modules
 
-- [README (简体中文)](README.zh-CN.md): Chinese documentation overview.
-- [Mobile Setup (简体中文)](docs/mobile-guide.zh-CN.md): Chinese mobile setup guide.
-- [Third-Party Notices](THIRD_PARTY_NOTICES.md): Attribution and artwork notices.
-- [License](LICENSE): MIT license for source code.
+- [`api-connector`](modules/api-connector/AGENT_SETUP.md): configured REST GET/POST tester.
+- [`bot-bridge`](modules/bot-bridge/AGENT_SETUP.md): Telegram and Feishu commands, `url_verification`, windowed `/status`, one-time decisions and opt-in outbound replies.
+- [`info-feed`](modules/info-feed/AGENT_SETUP.md): manual RSS/Atom/JSON Feed refresh, multiline URLs, unread badge.
+- [`issue-tracker`](modules/issue-tracker/AGENT_SETUP.md): on-demand issue pulls, task previews and copyable plans, not Git actions.
+- [`local-rag`](modules/local-rag/AGENT_SETUP.md): local/self-hosted search and `@rag` context.
+- [`model-gateway`](modules/model-gateway/AGENT_SETUP.md): opt-in, direct loopback owner only; OpenAI-compatible SSE and Bearer forwarding key. Provider keys are stored in plaintext in private extension data.
+- [`openai-compute`](modules/openai-compute/AGENT_SETUP.md): `fleet_compute_card` only; on-demand OpenAI-compatible `/models` probe.
+
+### Other modules
+
+- [`cloud-vm-recipes`](modules/cloud-vm-recipes/AGENT_SETUP.md): offline worker setup cards.
+- [`design-picker`](modules/design-picker/AGENT_SETUP.md): reviewed DOM/CSS captures for Commander.
+- [`quota-panel`](modules/quota-panel/AGENT_SETUP.md): observed usage and reminders; no network imports.
+- [`webhook-inbox`](modules/webhook-inbox/AGENT_SETUP.md): authenticated HMAC-SHA256 webhook inbox with unread badge.
+
+## Developer references
+
+- [Wire schemas](packages/protocol/schemas/): nodes, events, Mesh, Drop and Handoff. [Extension protocol](packages/protocol/hyperade_protocol/extensions.py): manifest schema 1, six slot types, configuration and context providers. Scaffold with `hyperade ext init <id> --template api`.
+- [Module packager](scripts/build_modules.py): generates deterministic archives and the registry. Never edit the registry by hand. Validate with `python -B -S -X utf8 scripts/build_modules.py --check`.
+- [Test runner](scripts/run_all_tests.py) · [Compliance audit](scripts/audit_compliance.py) (`--check-bundle` after building; initial JS + CSS must be under 60 KiB gzip) · [MIT source](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md).

@@ -83,6 +83,8 @@ class CatalogTests(unittest.TestCase):
             source = (path / "backend.py").read_text(encoding="utf-8")
             allowed = {"collections", "datetime", "hashlib", "hmac", "json", "os", "pathlib",
                        "re", "stat", "tempfile", "threading", "time"}
+            if name == BOT:
+                allowed.update({"http.client", "ipaddress", "socket", "ssl"})
             for node in ast.walk(ast.parse(source)):
                 if isinstance(node, ast.Import):
                     self.assertTrue(all(alias.name in allowed for alias in node.names))
@@ -102,8 +104,12 @@ class CatalogTests(unittest.TestCase):
             for check in (scan_extension, check_extension):
                 with self.subTest(module=name, check=check.__name__):
                     report = check(MODULES_DIR / name)
-                    self.assertEqual(report["findings"], [])
-                    self.assertTrue(report["ok"])
+                    self.assertIs(report["ok"], True)
+                    if name == BOT:
+                        self.assertEqual({(f["severity"], f["code"]) for f in report["findings"]},
+                                         {("warning", "network_import")})
+                    else:
+                        self.assertEqual(report["findings"], [])
         builder = _load_script("_p2_builder", ROOT / "scripts/build_modules.py")
         self.assertEqual(builder.build_modules(MODULES_DIR, check=True),
                          json.loads((MODULES_DIR / "registry.json").read_bytes()))
@@ -160,7 +166,7 @@ class CatalogTests(unittest.TestCase):
                 self.assertEqual(hub.extensions.policy.granted_capabilities[name], ())
 
             digest = extension_tree_sha256(bot)
-            enable = {"enabled": True, "confirm_trust_sha256": digest}
+            enable = {"enabled": True, "confirm_trust_sha256": digest, "accept_warnings": True}
             with self.assertRaises(ValueError):
                 hub.toggle_extension(BOT, dict(enable, privileged_grants=digest))
             hub.toggle_extension(BOT, enable)

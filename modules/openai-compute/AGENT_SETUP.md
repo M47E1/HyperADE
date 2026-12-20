@@ -8,15 +8,14 @@ ID: `openai-compute` | Target: `hub` | Slot: `fleet_compute_card`
    ```sh
    python -B -S -X utf8 scripts/hyperade.py ext check modules/openai-compute
    ```
-2. Install or load directly:
-   ```sh
-   python -B -S -X utf8 scripts/hyperade.py ext install openai-compute
-   python -B -S -X utf8 scripts/hyperade.py up --ext-dir modules/openai-compute
-   ```
+   Expect only `network_import` warnings and no errors: the module uses the Python standard library for HTTPS requests to the model endpoint you configure.
+2. Choose one:
+   - Managed install: `python -B -S -X utf8 scripts/hyperade.py ext install openai-compute`.
+   - Development only, from reviewed source: `python -B -S -X utf8 scripts/hyperade.py up --ext-dir modules/openai-compute`.
 3. Confirm trust (required for managed installs) and set `base_url` (for example `http://127.0.0.1:11434/v1` for Ollama) plus optional `api_key`:
-   - CLI (managed install): `python -B -S -X utf8 scripts/hyperade.py ext enable openai-compute`
-   - Local-owner Hub HTTP API (include `X-HyperADE-Token` on loopback): `POST /api/extensions/openai-compute/toggle` with `{"enabled": true, "confirm_trust_sha256": "<sha256>"}`, then `POST /api/extensions/openai-compute/config` with a JSON object of settings.
-   - Once the Extensions Hub UI is enabled, you can also confirm trust and edit settings at `#settings/extensions`.
+   - CLI: after reviewing the installed directory hash and warnings, run `python -B -S -X utf8 scripts/hyperade.py ext enable openai-compute --accept-warnings`.
+   - Local-owner Hub API (include `X-HyperADE-Token` on loopback): `POST /api/extensions/openai-compute/toggle` with `{"enabled": true, "confirm_trust_sha256": "<sha256>", "accept_warnings": true}`, then `POST /api/extensions/openai-compute/config` with a JSON object of settings.
+   - UI: review the scan, confirm trust and edit settings at `#settings/extensions`.
 
 ## Notes for Customization
 

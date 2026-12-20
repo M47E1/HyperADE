@@ -2,7 +2,50 @@
 
 ## [Unreleased]
 
-### [1.0.0] — pending manual publication
+### [1.0.1] — Unreleased
+
+#### Room MCP and adapters
+
+- **Isolated seats.** The [Room launch profile](packages/mcp-server/README.md#room-tools-stdio-only) (`hyperade mcp --room-only --room-token-file <path>`) exposes only five Room tools over stdio, not general Hub tools or HTTP transport. Requests carry `X-HyperADE-Seat-Epoch` and `X-HyperADE-Room-Epoch` so stale bindings cannot act on a new seat or room.
+- **Per-turn setup.** The `claude-code` and `codex` adapters pass temporary MCP configuration to supported Room turns without changing the user's CLI settings. The MCP server rejects ambiguous launch options and serializes concurrent responses.
+
+#### Room execution and history
+
+- **Steer and Stop.** After a steer, the runner refreshes `turn_seq` so Stop targets the current turn. A timeout on a reused thread no longer leaves stale `_isolated` state.
+- **Scheduling.** In `divide` mode, tasks run in dependency order on a directed acyclic graph (DAG). An MCP `work(update)` also updates the epoch on `turn.task` so later events match the right task.
+- **Seat changes.** Switching to `read_only` refreshes the working directory, Diff and `made_paths` rather than carrying over the previous worktree's outputs.
+- **Visibility.** Paused rooms stay visible in the list. Lightweight `room.updated` SSE notifications signal changes; `GET /api/rooms/{id}/chronicle` pages through recorded events, up to 200 per page.
+
+#### Hub, approvals and Mesh
+
+- **Concurrent decisions.** The Hub narrows lock scopes around dispatch and notifications. The inbox, thread and external approval paths share a claim: a competing response gets `409 approval_in_progress`, not a success receipt. A forbidden response (`403`) through either approval entry point leaves the item `pending` with its original handler. Timeouts never grant permission.
+- **LAN policy.** Configure `hub.require_encryption` and `hub.lan_pair_cidrs` through `/api/setup/lan-security`. Restrict pairing to trusted networks: the initial HTTP exchange precedes body encryption. See [Mesh negotiation](docs/architecture.md#aead-v2-message-body-encryption).
+- **Optional crypto.** `hyperade crypto status` checks the private virtual environment used by the launcher. Only `hyperade crypto enable` installs `cryptography>=42,<45` there for Web Push and Mesh AEAD v2. The core keeps `dependencies = []`.
+- **Extensions.** `extensions.updated` SSE now carries `{reason, version}` for cache refresh. The Hub checks configuration revisions and service origins before reusing credentials, and isolates damaged trust records. The extension CLI uses the configured Hub listener for reloads.
+
+#### Storage, Automation and platform fixes
+
+- **StateStore.** Hardened the v6 migration and FTS5 index recovery, including damaged shadow tables. The current schema remains v15. `status_counts(limit=200)` now bounds the number of recent visible tasks counted; node counts still cover the mesh.
+- **Automations.** Validation identifies the offending `target.*` field. Only explicit `inject_memory` opt-in adds redacted local `SOUL.md` and `MEMORY.md` (16 KiB combined). Runs check for completion before timing out, and one malformed secret file no longer blocks unrelated rules.
+- **Startup and adapters.** Diagnostics distinguish missing executables, timeouts and nonzero exits. POSIX startup checks executable permissions and symlink targets while preserving path identity. The CLI preserves Codex failures and redacts paths in options. Fixed Claude Code, Pi and terminal cleanup. The Hub rejects writes over 1 MiB before replacing `nodes.json`.
+- **Drop, SSH and workers.** Drop v2 checks the committed prefix for resume. MCP accepts the nine-key `/drop/status` response with optional `prefix_sha256` as well as older responses. SSH cleanup accounts for live sessions and search indexes retain their owner. Temporary workers enforce lifetime and compute-only restrictions.
+- **Git.** Checkpoints preserve HEAD history across deduplication. Diff and restore checks account for renamed paths and submodules, and discard undo rejects stale state after unstaging. Forced worktree removal is restricted to the local desktop owner.
+
+#### Desktop and Web UI
+
+- **First run.** Improved onboarding, pairing, startup recovery, reconnect and authentication refresh. The command palette navigates all five views. Initial JS + CSS must stay below 60 KiB gzipped (61,440 bytes).
+- **Commander upgrades.** Improved Inbox, Diff history, Search and Digest. If approval fails, the UI rolls back its optimistic update without overwriting newer detail. BYO speech transcription and slash templates are accessible from the composer; Drop and SSH actions have clearer confirmations.
+- **Rooms.** Rebind a seat (`rebind`), start it afresh (`afresh`) or stop just that seat. Chronicle shows recorded events rather than inferring history from the current view.
+- **Setup and compute.** The Windows firewall card reports read-only diagnostics. WSL shows running distributions without starting stopped ones. Colab remote `exec` requires both scope and worker opt-in. Switch demo mode without restarting the Hub.
+- **Task outputs, Automations and pairing.** `MadeArtifactsDrawer` lists registered `made` outputs. The `inject_memory` switch lets you opt in per automation. In `PairModal`, the local owner can configure LAN encryption and allowed pairing CIDRs.
+
+#### Official modules
+
+- **`model-gateway`** streams OpenAI-compatible chat responses over SSE and accepts an OpenAI-style Bearer forwarding key on `/v1`. Forwarding stays opt-in.
+- **`bot-bridge`** handles Feishu `url_verification`, adds opt-in outbound replies for two-way Telegram and Feishu conversations, and supports windowed `/status` queries. See [module installation](modules/README.md#installing-scaffolding--local-testing) for network warning review.
+- **`info-feed`** adds multiline URL editing and limited redirects. **`openai-compute`** keeps one Fleet card and removes the duplicate topology card. **`issue-tracker`** supports Jira email plus token and Windows `gh.cmd`. **`api-connector`** preserves configured paths when editing redacted settings.
+
+## [1.0.0] — 2026-12-20
 
 The versions below group development milestones, not published tags. The Hub, Node Agent, MCP server and Windows shell now report 1.0.0. Wire versions and module versions are unchanged.
 

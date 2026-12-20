@@ -1,6 +1,6 @@
 # hyperade-mcp-server
 
-Built-in, zero-dependency Model Context Protocol (MCP) server for the local HyperADE Hub. Server version `1.0.0` is independent of the negotiated MCP protocol version.
+Built-in, zero-dependency Model Context Protocol (MCP) server for the local HyperADE Hub. The server's build version is independent of the negotiated MCP protocol version.
 
 ## Transports
 
@@ -19,8 +19,11 @@ Built-in, zero-dependency Model Context Protocol (MCP) server for the local Hype
 - `--hub-host <host>` / `--hub-port <port>`: local Hub target (default `127.0.0.1:18089`). Before sending `X-HyperADE-Token`, every connection verifies `GET /api/health` (`X-HyperADE-Nonce` / `X-HyperADE-Proof`) on the pinned socket.
 - `--token-file <path>`: optional path to the 64-hex Hub loopback token (defaults to `hyperade_loopback_auth` default path).
 - `--allow-spawn`: opt in to exposing and executing `hyperade_spawn_worker` (default: off; calling it without this flag returns `403 forbidden`).
+- `--room-only` / `--room-token-file <path>`: use [isolated Room mode](#room-tools-stdio-only) with a Hub-issued seat token file. This is not the Hub's `--token-file`.
 
 ## Tools
+
+General server (not `--room-only`):
 
 1. `hyperade_list_nodes` — sanitized node list from `/api/mesh/state`.
 2. `hyperade_list_tasks` — read-only task projection from `/api/tasks`.
@@ -32,16 +35,37 @@ Built-in, zero-dependency Model Context Protocol (MCP) server for the local Hype
 
 ## Room tools (stdio only)
 
-The Hub binds each Room token to a room, a seat and their epochs. Room tokens
-are not accepted with `--http`. In v1.0.0, the CLI and UI do not provide a way
-to attach an MCP client to a running room. Per-turn Room MCP token injection
-into third-party CLIs and the full CLI/UI token attachment workflow are
-scheduled for `v1.0.1`.
+On supported Room turns, the `claude-code` and `codex` adapters supply temporary
+MCP configuration without writing to the user's CLI settings. The launcher
+starts the server with a **file path**, never the token value. For example,
+given the private file for the current seat:
 
-`hyperade_room_peers`, `hyperade_room_send`, `hyperade_room_wait`,
-`hyperade_room_read` and `hyperade_room_work` all return JSON **objects** in
-`structuredContent`. In particular, `hyperade_room_peers` returns
-`{"peers": [...]}`, not a bare array. See [Room MCP](../../docs/architecture.md#room-mcp).
+```sh
+python3 scripts/hyperade.py mcp --room-only --room-token-file /path/to/seat.token
+```
+
+This command does not issue a token or select a seat. Do not use `--http` or
+`--allow-spawn`. In `--room-only` mode, `tools/list` exposes only the Room tools;
+the general tools above are unavailable.
+
+| Tool | Purpose |
+| --- | --- |
+| `hyperade_room_peers` | List peers visible to this seat. |
+| `hyperade_room_send` | Send a room message. |
+| `hyperade_room_wait` | Wait for a reply within the room's wait limits. |
+| `hyperade_room_read` | Read a page of the message identified by `msg_id`. Both `offset` and `limit` count Unicode code points, not bytes. |
+| `hyperade_room_work` | Inspect or update work assigned in the room. |
+
+All five return JSON **objects** in `structuredContent`. For example, peers
+returns `{"peers": [...]}`, not a bare array.
+
+On requests to the Hub, `X-HyperADE-Seat-Epoch` identifies the current seat
+binding and `X-HyperADE-Room-Epoch` the current room generation. These are
+HTTP headers on the **server-to-Hub** hop, not stdio tool arguments. The Hub
+checks them against the token binding and rejects stale requests. After a
+rebind, use the new turn's configuration rather than retrying an old token.
+See [Room MCP](../../docs/architecture.md#room-mcp) for question budgets and
+wait-cycle detection.
 
 ## Approval Invariant
 

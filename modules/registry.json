@@ -6,7 +6,7 @@
       "name": "API Connector",
       "version": "0.1.0",
       "url": "https://github.com/M47E1/HyperADE/releases/latest/download/hyperade-mod-api-connector-0.1.0.tar.gz",
-      "sha256": "ef91b45629e82f0be9286cc73a2ff5a866a043f7c31825e2865751e260005669",
+      "sha256": "efd351d895380e9f43f3d9621ea53c0d935a89672297e3adb00c507aad0954bd",
       "description": "Minimal REST API connector template with masked secret storage and a safe GET/POST request tester.",
       "author": "HyperADE",
       "slots": [
@@ -16,10 +16,10 @@
     {
       "id": "bot-bridge",
       "name": "Bot Bridge",
-      "version": "0.1.0",
-      "url": "https://github.com/M47E1/HyperADE/releases/latest/download/hyperade-mod-bot-bridge-0.1.0.tar.gz",
-      "sha256": "c3ed67eb40247d39ca68bf64ad303dbd9185e049fcf501ab345b9f3371e6ff4d",
-      "description": "Opt-in Telegram and Feishu webhook bridge for status, pending decision metadata and one-time responses.",
+      "version": "0.2.0",
+      "url": "https://github.com/M47E1/HyperADE/releases/latest/download/hyperade-mod-bot-bridge-0.2.0.tar.gz",
+      "sha256": "c27d1ab9ae6bd7b65eff413a2af715a45f89a92a6ecd90b174dbd498f4e78f78",
+      "description": "Telegram and Feishu commands, signed Feishu verification and optional private replies.",
       "author": "HyperADE",
       "slots": [
         "nav_tab"
@@ -54,7 +54,7 @@
       "name": "Info Feed",
       "version": "0.1.0",
       "url": "https://github.com/M47E1/HyperADE/releases/latest/download/hyperade-mod-info-feed-0.1.0.tar.gz",
-      "sha256": "54c96951b67aec4eae542206248e27765ce3950e4aba4d632fc0402cd04ac91a",
+      "sha256": "70253c62ab65f7788194f94cdad30ab99ded84bdd79427a292e12f164c2275cd",
       "description": "Configurable RSS, Atom, and JSON Feed briefing tab with manual refresh and unread badge counts.",
       "author": "HyperADE",
       "slots": [
@@ -66,7 +66,7 @@
       "name": "Issue Tracker",
       "version": "0.1.0",
       "url": "https://github.com/M47E1/HyperADE/releases/latest/download/hyperade-mod-issue-tracker-0.1.0.tar.gz",
-      "sha256": "244f5dfe0f15edeaf4310b8b41fd83275cd2b525c24ba1636a8642819417452b",
+      "sha256": "f54ad384b799d76c7f3ccc612b4b478dbb2bb1915ab106fa06a3cf6ee5c52674",
       "description": "Pull issues from GitHub CLI, Linear, Jira or GitLab on demand and copy a suggested worktree plan to Commander.",
       "author": "HyperADE",
       "slots": [
@@ -78,7 +78,7 @@
       "name": "Local RAG",
       "version": "0.1.0",
       "url": "https://github.com/M47E1/HyperADE/releases/latest/download/hyperade-mod-local-rag-0.1.0.tar.gz",
-      "sha256": "709bb255afdeeba961b921329bdfd16c608d11a7561c9777b2003ad40d8f76f5",
+      "sha256": "7ce13fab344e66b2727883a3caa06989d22df48e3a23c15a7714a33487ffecda",
       "description": "Search a local or self-hosted retrieval endpoint and expose @rag context snippets.",
       "author": "HyperADE",
       "slots": [
@@ -90,8 +90,8 @@
       "name": "Model Gateway",
       "version": "0.1.0",
       "url": "https://github.com/M47E1/HyperADE/releases/latest/download/hyperade-mod-model-gateway-0.1.0.tar.gz",
-      "sha256": "a6ee180e300a951407ba835bb86a05660370e383ffedb9818d7279e3605baf32",
-      "description": "Switch between your own public HTTPS providers for OpenAI-compatible models and chat, with per-channel keys and model aliases.",
+      "sha256": "30b4b6563c8b6d5401e9541a3f918a640cd72d13701720fa27b5c395a71268a8",
+      "description": "OpenAI-compatible models and chat for SDKs and CLIs, with model aliases, buffered SSE and an optional client key.",
       "author": "HyperADE",
       "slots": [
         "nav_tab"
@@ -102,12 +102,11 @@
       "name": "OpenAI-Compatible Compute",
       "version": "0.1.0",
       "url": "https://github.com/M47E1/HyperADE/releases/latest/download/hyperade-mod-openai-compute-0.1.0.tar.gz",
-      "sha256": "5dc5701ae7c57608c9b48a798b56b09262a4131d14cb017137b27be1f86fff32",
+      "sha256": "304fbf6f720ace41bca0be99a1ded3160f6c8f4c628c1f049f9184a70d736722",
       "description": "Probe an OpenAI-compatible /models endpoint (Ollama, LM Studio, vLLM, or hosted API) and display available models.",
       "author": "HyperADE",
       "slots": [
-        "fleet_compute_card",
-        "topology_node_card"
+        "fleet_compute_card"
       ]
     },
     {

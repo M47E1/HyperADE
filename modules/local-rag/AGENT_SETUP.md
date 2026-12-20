@@ -8,15 +8,14 @@ ID: `local-rag` | Target: `hub` | Slots: `nav_tab` | Trigger: `@rag`
    ```sh
    python -B -S -X utf8 scripts/hyperade.py ext check modules/local-rag
    ```
-2. Install from catalog or load directly:
-   ```sh
-   python -B -S -X utf8 scripts/hyperade.py ext install local-rag
-   python -B -S -X utf8 scripts/hyperade.py up --ext-dir modules/local-rag
-   ```
+   Expect only `network_import` warnings and no errors: the module uses the Python standard library for HTTPS requests to the retrieval endpoint you configure.
+2. Choose one:
+   - Managed install: `python -B -S -X utf8 scripts/hyperade.py ext install local-rag`.
+   - Development only, from reviewed source: `python -B -S -X utf8 scripts/hyperade.py up --ext-dir modules/local-rag`.
 3. Confirm trust (required for managed installs) and configure `endpoint_url` (plus optional `api_key` and `timeout_sec`):
-   - CLI (managed install): `python -B -S -X utf8 scripts/hyperade.py ext enable local-rag`
-   - Local-owner Hub HTTP API (include `X-HyperADE-Token` on loopback): `POST /api/extensions/local-rag/toggle` with `{"enabled": true, "confirm_trust_sha256": "<sha256>"}`, then `POST /api/extensions/local-rag/config` with a JSON object of settings.
-   - Once the Extensions Hub UI is enabled, you can also confirm trust and edit settings at `#settings/extensions`.
+   - CLI: after reviewing the installed directory hash and warnings, run `python -B -S -X utf8 scripts/hyperade.py ext enable local-rag --accept-warnings`.
+   - Local-owner Hub API (include `X-HyperADE-Token` on loopback): `POST /api/extensions/local-rag/toggle` with `{"enabled": true, "confirm_trust_sha256": "<sha256>", "accept_warnings": true}`, then `POST /api/extensions/local-rag/config` with a JSON object of settings.
+   - UI: review the scan, confirm trust and edit settings at `#settings/extensions`.
 
 ## Upstream Contract
 

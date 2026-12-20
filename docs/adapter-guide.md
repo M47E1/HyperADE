@@ -29,6 +29,8 @@ Keep the adapter in its own import package alongside the [existing adapters](../
 
 Read the [Codex](../packages/adapters/codex/README.md) and [ACP](../packages/adapters/agy-acp/README.md) adapters for resident subprocess patterns, and [Claude Code](../packages/adapters/claude-code/README.md) for per-turn subprocesses. Preserve the agent's permission prompts and avoid implicit permission changes. In particular, do not copy the bundled ACP permission override as a default for a new integration.
 
+For [Room MCP](architecture.md#room-mcp), `claude-code` and `codex` use temporary per-turn launch settings (`--room-only --room-token-file <path>`). Keep the seat binding out of persistent CLI settings and logs. Do not reuse it across turns or assume that every adapter supports injection.
+
 ## 2. Queue work, publish events, deduplicate submissions
 
 Create `EventHub(node_id, adapter_id)` and `IdempotencyLedger()` **per adapter instance**. This fragment goes inside your adapter class; `_reserve_and_enqueue` is your own short, non-blocking queue operation, not a base-package method:
