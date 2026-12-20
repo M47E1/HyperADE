@@ -319,17 +319,27 @@ class ConfigTests(unittest.TestCase):
         self.assertFalse(list(self.root.glob(".notify-*")))
 
     def test_slow_notify_fsync_and_stale_editor_leave_winning_outbox_intact(self):
+        def stable_config(config):
+            # The worker can finish polling the delayed outbox between snapshots.
+            stats = config["stats"].copy()
+            self.assertIsInstance(stats.pop("active"), bool)
+            self.assertIs(stats["closed"], False)
+            return {**config, "stats": stats}
+
         service = self.notifications()
         with blocked(os, "fsync") as entered:
             losing = self.pool.submit(service.update, {"enabled": False})
             self.assertTrue(entered.wait(2))
             self.check_progress(service)
             winning = self.pool.submit(service.update, {"min_interval": 8}).result(2)
+            winning_revision = service._revision
             kind = self.queue(service)
         with self.assertRaises(AdapterError) as error:
             losing.result(2)
         self.assertEqual(error.exception.status, 409)
-        self.assertEqual(service.public_config(), winning)
+        current = service.public_config()
+        self.assertEqual(stable_config(current), stable_config(winning))
+        self.assertEqual(service._revision, winning_revision)
         saved = json.loads((self.root / "notify.json").read_bytes())
         self.assertEqual((saved["enabled"], saved["min_interval"]), (True, 8))
         self.check_queue(kind)

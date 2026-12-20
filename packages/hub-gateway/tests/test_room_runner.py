@@ -371,6 +371,7 @@ class RoomRunnerTests(unittest.TestCase):
     def test_gateway_close_does_not_wait_for_claude_stop_owner(self):
         cli = self.root / "fixture.exe"
         cli.touch()
+        cli.chmod(0o700)
         adapter = ClaudeCodeAdapter(cli_path=str(cli), projects_dir=self.root / "projects", default_cwd=self.root)
         app = NodeApp(data_dir=self.root / "node", adapters={adapter.id: adapter}, auto_probe=False,
                       embedded=True, drop_enabled=False)

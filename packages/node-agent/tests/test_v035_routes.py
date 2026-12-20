@@ -175,12 +175,21 @@ class GitRoutes(unittest.TestCase):
             with patch("hyperade_git_diff.workspace_diff") as read:
                 for name in paths:
                     with self.subTest(path=name):
-                        status, result = self.get("diff", path=name.replace("/", "\\"), **query)
+                        status, result = self.get("diff", path=name, **query)
                         self.assertEqual((status, result["redacted"], result["diff"]), (200, True, ""))
                         self.assertEqual(result["workspace_id"], self.workspace_id)
                         row, = result["files"]
                         self.assertEqual((row["path"], row["redacted"], row["diff"]), (name, True, ""))
                         self.assertNotIn("private-fixture", str(result))
+                        if "/" in name:
+                            backslash_path = name.replace("/", "\\")
+                            if os.name == "nt":
+                                self.assertEqual(self.get("diff", path=backslash_path, **query), (status, result))
+                            else:
+                                with self.assertRaises(AdapterError) as error:
+                                    self.get("diff", path=backslash_path, **query)
+                                self.assertEqual((error.exception.status, error.exception.code),
+                                                 (400, "invalid_request"))
                 read.assert_not_called()
         protected = {self.root / name for name in paths}
         self.assertFalse(protected.intersection(self.root / call.args[0] for call in opened.call_args_list))
