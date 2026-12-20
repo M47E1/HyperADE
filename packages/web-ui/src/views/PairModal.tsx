@@ -8,8 +8,8 @@ import { RefreshCw } from '../openIcons';
 import { beginWrite, getState, refreshMeshAfterWrite, subscribePeerPaired, useStore, type PairedPeer } from '../state';
 import type { DiscoveredPeer, Discovery, HandshakeStatus, MeshNode, PairResponse } from '../types';
 import { Modal, NodeIcon, Notice } from '../ui';
-import { changeHostNode, readHostNode, setupError } from './setupApi';
-import type { HostNode } from './setupApi';
+import { changeHostNode, readHostNode, readLanSecurity, setupError, writeLanSecurity } from './setupApi';
+import type { HostNode, LanSecurityPolicy } from './setupApi';
 import './pair.css';
 
 function discoveredPeer(peer: DiscoveredPeer) {
@@ -300,6 +300,93 @@ function HostNodePanel({ setWorking, close }: { setWorking: (value: boolean) => 
   </div>;
 }
 
+function lanSecurityError(error: unknown) {
+  switch (error instanceof ApiError && error.code) {
+    case 'invalid_setup': return t('lanInvalid');
+    case 'local_setup_only': return t('lanLocalOnly');
+    case 'registry_too_large': return t('lanRegistryFull');
+    default: return setupError(error);
+  }
+}
+
+function LanSecurityPanel() {
+  const epoch = useStore(state => state.epoch);
+  const [policy, setPolicy] = useState<LanSecurityPolicy>();
+  const [required, setRequired] = useState(false);
+  const [cidrs, setCidrs] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [saved, setSaved] = useState(false);
+  const [error, setError] = useState('');
+  const request = useRef<AbortController>();
+  const encryptionChanged = policy && required !== policy.require_encryption;
+  const cidrsChanged = policy && cidrs !== policy.lan_pair_cidrs.join('\n');
+  const dirty = encryptionChanged || cidrsChanged;
+
+  function clearFeedback() { setSaved(false); setError(''); }
+
+  async function sync(save = false) {
+    const state = getState();
+    if (request.current || state.epoch !== epoch || state.demo || state.switching || state.mesh?.local_setup !== true) return;
+    if (save && !dirty) return;
+    const { signal } = request.current = new AbortController();
+    setBusy(true); clearFeedback();
+    let end: (() => void) | undefined;
+    try {
+      let next: LanSecurityPolicy;
+      if (save) {
+        end = beginWrite(epoch);
+        // Editing the allowlist alone must not overwrite a newer encryption setting.
+        next = await writeLanSecurity({
+          require_encryption: encryptionChanged ? required : undefined,
+          lan_pair_cidrs: cidrsChanged ? cidrs.split(/[,\r\n\uFF0C]/).map(value => value.trim()).filter(Boolean) : undefined,
+        });
+      } else next = await readLanSecurity(signal);
+      if (signal.aborted || getState().epoch !== epoch) return;
+      setCidrs(next.lan_pair_cidrs.join('\n'));
+      setRequired(next.require_encryption);
+      setPolicy(next);
+      if (save) { setSaved(true); void refreshMeshAfterWrite(); }
+    } catch (err) { if (!signal.aborted) setError(lanSecurityError(err)); }
+    finally {
+      end?.();
+      request.current = undefined;
+      if (!signal.aborted) setBusy(false);
+    }
+  }
+
+  useEffect(() => {
+    void sync();
+    return () => request.current?.abort();
+  }, []);
+
+  return <details class="peer-row">
+    <summary>{t('lanTitle')}{policy && <small> · {t(policy.crypto_available ? 'lanCryptoReady' : 'lanCryptoMissing')}</small>}</summary>
+    <div class="stack">
+      {policy && <>
+        <label class="row">
+          <input type="checkbox" role="switch" disabled={busy} checked={required}
+            onChange={e => { clearFeedback(); setRequired(e.currentTarget.checked); }}/>
+          {t('lanRequire')}
+        </label>
+        {required && !policy.crypto_available && <p role="alert">{t('lanWarning')}</p>}
+        <label class="field"><span>{t('lanCidrs')}</span>
+          <textarea rows={3} spellcheck={false} disabled={busy} value={cidrs} placeholder="192.168.1.0/24"
+            onInput={e => { clearFeedback(); setCidrs(e.currentTarget.value); }}/>
+          <small>{t('lanCidrsHint')}</small>
+        </label>
+      </>}
+      {error && <Notice error>{error}</Notice>}
+      <div class="row wrap">
+        <button type="button" class="primary" disabled={busy || (!!policy && !dirty)}
+          aria-busy={busy} onClick={() => void sync(!!policy)}>
+          {t(busy ? 'processing' : policy ? 'save' : 'refresh')}
+        </button>
+        {saved && <small role="status">{t('lanSaved')}</small>}
+      </div>
+    </div>
+  </details>;
+}
+
 export default function PairModal({ close, onNotice, onOpenColab }: {
   close: () => void;
   onNotice: (msg: string) => void;
@@ -435,6 +522,7 @@ export default function PairModal({ close, onNotice, onOpenColab }: {
       </div>}
       </>}
       </div>
+      {localSetup && !demo && <LanSecurityPanel key={epoch}/>}
     </div>
   </Modal>;
 }

@@ -41,6 +41,7 @@ const GitDiffModal = lazy(() => withScope('modals', import('./GitDiffModal')));
 const AgentManagerModal = lazy(() => withScope('modals', import('./AgentManagerModal')));
 const GlobalSearchModal = lazy(() => import('./GlobalSearchModal'));
 const TerminalDrawer = lazy(() => import('./TerminalDrawer'));
+const MadeArtifactsDrawer = lazy(() => import('./MadeArtifactsDrawer'));
 const ComposerSuggest = lazy(() => import('./ComposerSuggest'));
 const VoiceButton = lazy(() => import('../voice'));
 const HandoffModal = lazy(() => import('./HandoffModal'));
@@ -1344,6 +1345,10 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
   useEffect(() => {
     if (terminalScope && terminalScope !== terminalTarget) setTerminalScope('');
   }, [terminalScope, terminalTarget]);
+  const [madeScope, setMadeScope] = useState('');
+  const canOpenMade = localDesktop && !demo && !switching && tab === 'commander' && node.id === mesh.self?.id
+    && node.transport === 'loopback' && !unavailable && !!thread;
+  useEffect(() => { setMadeScope(''); }, [scope, canOpenMade]);
   const globalSearchButton = <button type="button" class="war-mini-btn" style={{ display: 'inline-flex', flexShrink: 0 }}
     title={wait || t('cmdSearchShortcut')} aria-label={t('globalSearch')} aria-haspopup="dialog"
     aria-keyshortcuts="Control+Shift+F Meta+Shift+F" disabled={!!busy} onClick={() => setGlobalSearch(true)}>
@@ -1531,6 +1536,8 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
             </select>}
           {canOpenTerminal && <button type="button" class="war-mini-btn" aria-haspopup="dialog"
             title={t('terminalTitle')} onClick={() => setTerminalScope(terminalTarget)}>{t('terminalTitle')}</button>}
+          {canOpenMade && <button type="button" class="war-mini-btn" aria-haspopup="dialog"
+            title={t('madeTitle')} onClick={() => setMadeScope(scope)}>{t('madeOpen')}</button>}
           {activeWorkspaceId && <button type="button" class="war-mini-btn" aria-pressed={diffOpen && !patch.seq}
             onClick={() => rowProps.openDiff({})}>{t('gitChanges')}</button>}
           {thread && !demo && checkpoint != null && <button type="button" class="war-mini-btn"
@@ -1875,6 +1882,9 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
     {canOpenTerminal && terminalScope === terminalTarget && <Suspense fallback={null}>
       <TerminalDrawer key={terminalTarget} node={node.id} workspace={terminalWorkspaceId}
         close={() => setTerminalScope('')} onNotice={onNotice}/>
+    </Suspense>}
+    {canOpenMade && madeScope === scope && <Suspense fallback={null}>
+      <MadeArtifactsDrawer key={scope} target={target} thread={thread} close={() => setMadeScope('')}/>
     </Suspense>}
     {exportOpen && <Modal title={t('exportThread')} close={() => setExportOpen(false)}>
       <div class="stack">

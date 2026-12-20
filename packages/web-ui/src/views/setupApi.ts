@@ -43,6 +43,19 @@ export const changeAgentPath = (node: string, adapter_id: string, path: string |
 export const changeNodeAcp = (node: string, payload: (CustomAcp & { action: 'add'; args: string[]; test_first: true }) |
   { action: 'remove'; id: string }) => post<AgentSetup>(agentRoot(node) + 'custom-acp', payload);
 export const readSetup = (signal?: AbortSignal) => apiFetch<SetupState>('/api/setup/state', { signal, cache: 'no-store' });
+
+export type LanSecurityPolicy = {
+  require_encryption: boolean; lan_pair_cidrs: string[]; crypto_available: boolean;
+};
+const lanSecurity = '/api/setup/lan-security';
+export const readLanSecurity = (signal?: AbortSignal) =>
+  apiFetch<LanSecurityPolicy>(lanSecurity, { method: 'GET', signal, cache: 'no-store' });
+export function writeLanSecurity({ require_encryption, lan_pair_cidrs }: Partial<Omit<LanSecurityPolicy, 'crypto_available'>>) {
+  return apiFetch<LanSecurityPolicy>(lanSecurity, {
+    method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ require_encryption, lan_pair_cidrs }),
+  });
+}
+
 export async function readFirewall(signal?: AbortSignal) {
   const report = await apiFetch<FirewallReport>('/api/setup/firewall', { method: 'GET', signal, cache: 'no-store' });
   if (typeof report?.supported !== 'boolean' || typeof report.status !== 'string' ||

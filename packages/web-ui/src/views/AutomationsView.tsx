@@ -82,9 +82,11 @@ function RuleEditor({ rule, disabled, error, save, close }: {
   const webhook = trigger === 'webhook';
   const targetText = targets[kind];
   const target = parseTarget(targetText);
+  const invalidMemory = target && 'inject_memory' in target &&
+    (kind !== 'thread' || typeof target.inject_memory !== 'boolean');
   const timeout = Number(values.timeout_s);
   const validTimeout = Number.isSafeInteger(timeout) && timeout >= AUTOMATION_MIN_TIMEOUT_S;
-  const canSave = !disabled && !!target && !!name.trim() && !!prompt.trim() && validTimeout;
+  const canSave = !disabled && !!target && !invalidMemory && !!name.trim() && !!prompt.trim() && validTimeout;
   return <Modal title={t(rule ? 'autoEdit' : 'autoCreate')} busy={disabled} close={close}>
     <form class="room-ui" onSubmit={async e => {
       e.preventDefault();
@@ -139,6 +141,18 @@ function RuleEditor({ rule, disabled, error, save, close }: {
             onInput={e => setTargets({ ...targets, [kind]: e.currentTarget.value })}/>
         </label>
         {targetText && !target && <Notice error>{t('autoInvalidTarget')}</Notice>}
+        {invalidMemory && <Notice error>{t('autoMemoryInvalid')}</Notice>}
+        {kind === 'thread' && <div class="room-tile stack">
+          <label class="row">
+            <input type="checkbox" role="switch" checked={target?.inject_memory === true} disabled={!target} onChange={e => {
+              if (!target) return;
+              const thread = JSON.stringify({ ...target, inject_memory: e.currentTarget.checked }, null, 2);
+              setTargets({ ...targets, thread });
+            }}/>{t('autoMemory')}
+          </label>
+          <small>{t('autoMemoryHint')}</small>
+          <small class="muted">{t('autoMemoryExample')}</small>
+        </div>}
         <label class="field"><span>{t('autoPrompt')}</span>
           <textarea rows={3} required value={prompt} onInput={e => setPrompt(e.currentTarget.value)}/>
         </label>
@@ -252,6 +266,8 @@ export default function AutomationsView() {
             <h2>{rule.name}</h2>
             <span class="room-badge">{t(`autoTrigger_${rule.trigger_kind}`)}</span>
             <span class="room-badge">{t(`autoTarget_${rule.target_kind}`)}</span>
+            {rule.target_kind === 'thread' && rule.target?.inject_memory === true &&
+              <span class="room-badge">{t('autoMemoryBadge')}</span>}
             <span class="room-badge" data-state={rule.secret.configured ? 'ok' : undefined}>
               {t(rule.secret.configured ? 'autoConfigured' : 'autoUnset')}
             </span>

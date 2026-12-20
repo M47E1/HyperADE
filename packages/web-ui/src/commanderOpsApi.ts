@@ -61,6 +61,72 @@ export async function downloadThread(target: AgentTarget, thread: string, format
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+export type TaskSummary = {
+  id: string; node_id: string; adapter_id: string; thread_id: string;
+  workspace_id: string; state: string; created_at: number;
+};
+type TaskRow = Omit<TaskSummary, 'id'> & { id: string | number };
+export type MadeArtifact = {
+  artifact_id: string; scope: string; task_id: string; node_id: string; adapter_id: string;
+  rel_path: string; size_bytes: number; sha256: string; created_at: number;
+};
+
+function normalizeTaskId(taskId: string | number): string {
+  if (typeof taskId === 'number' && Number.isSafeInteger(taskId) && taskId >= 1) return String(taskId);
+  if (typeof taskId !== 'string' || !taskId.trim() || /[\\/\p{Cc}]/u.test(taskId))
+    throw new Error(t('madeInvalid'));
+  segment(taskId); // Validate the path segment but keep the original string for matching.
+  return taskId;
+}
+
+export async function listThreadTasks({ node, adapter }: AgentTarget, signal?: AbortSignal) {
+  const query = new URLSearchParams({ node_id: node, adapter_id: adapter });
+  const result = await apiFetch<{ tasks: TaskRow[] }>(`/api/tasks?${query}`, { signal, cache: 'no-store' });
+  const tasks: TaskSummary[] = [];
+  for (const row of result.tasks) {
+    try { tasks.push({ ...row, id: normalizeTaskId(row.id) }); }
+    catch { /* Skip invalid IDs without hiding other tasks. */ }
+  }
+  return { tasks };
+}
+
+function madePath(taskId: string | number) {
+  const id = normalizeTaskId(taskId);
+  return { id, path: `/api/tasks/${segment(id)}/made` };
+}
+
+const validArtifactId = (id: string) => typeof id === 'string' && /^art-[0-9a-f]{32}$/.test(id);
+
+export function readTaskMade(taskId: string | number, signal?: AbortSignal) {
+  const { id, path } = madePath(taskId);
+  return apiFetch<{ items: MadeArtifact[] }>(path, { signal, cache: 'no-store' })
+    .then(({ items }) => ({ items: items.filter(item => item.task_id === id && validArtifactId(item.artifact_id)) }));
+}
+
+function downloadName(path: string) {
+  const base = path.split(/[\\/]/).pop()?.trim();
+  if (!base || /^\.+$/.test(base)) return 'artifact';
+  const name = base.replace(/[<>:"|?*\p{Cc}\p{Bidi_Control}]|\.$/gu, '_');
+  return /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(name) ? '_' + name : name;
+}
+
+export async function downloadTaskMade(taskId: string | number, artifactId: string, relPath: string, signal?: AbortSignal) {
+  if (!validArtifactId(artifactId)) throw new Error(t('madeInvalid'));
+  const { path } = madePath(taskId);
+  const binary = 'application/octet-stream';
+  const response = await fetchApiResponse(`${path}/${artifactId}/download`, { signal, cache: 'no-store' }, binary);
+  const blob = await response.blob();
+  signal?.throwIfAborted();
+  const link = document.createElement('a');
+  link.download = downloadName(relPath);
+  // Never expose a renderable document, even if the server supplied an HTML MIME type.
+  const url = URL.createObjectURL(blob.slice(0, blob.size, binary));
+  try {
+    link.href = url;
+    link.click();
+  } finally { setTimeout(() => URL.revokeObjectURL(url), 1000); }
+}
+
 export type ReadOnlyMode = 'enforced' | 'prompt_only';
 export interface SecondLookRequest {
   target_node_id?: string;
