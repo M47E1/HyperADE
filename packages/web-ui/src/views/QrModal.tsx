@@ -6,7 +6,7 @@ import { Copy, RefreshCw } from '../openIcons';
 import type { OnboardingQrResponse } from '../types';
 import { Modal, Notice } from '../ui';
 import {
-  changeMobileAccess, readCloudflare, rescanCloudflare, saveCloudflare, setupError, toggleCloudflare,
+  changeMobileAccess, exitDemo, readCloudflare, rescanCloudflare, saveCloudflare, setupError, toggleCloudflare,
 } from './setupApi';
 import type { CloudflareState } from './setupApi';
 
@@ -26,6 +26,29 @@ export default function QrModal({ close }: { close: () => void }) {
         : <TailscalePanel local={local} onBusy={setBusy}/>}
     </div>
   </Modal>;
+}
+
+function DemoAccess({ message, onBusy, reload }: { message: string; onBusy: (busy: boolean) => void; reload: () => void }) {
+  const [pending] = useState({ current: false });
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  async function switchMode() {
+    if (pending.current) return;
+    pending.current = true;
+    setBusy(true); onBusy(true); setError('');
+    try { await exitDemo(); reload(); }
+    catch (err) { setError(setupError(err)); }
+    finally { pending.current = false; setBusy(false); onBusy(false); }
+  }
+  return <>
+    <div class="row spread wrap">
+      <Notice>{message}</Notice>
+      <button type="button" class="primary" disabled={busy} aria-busy={busy} onClick={() => void switchMode()}>
+        {busy ? t('processing') : t('qrExitDemo')}
+      </button>
+    </div>
+    {error && <Notice error>{error}</Notice>}
+  </>;
 }
 
 function TailscalePanel({ local, onBusy }: { local: boolean; onBusy: (busy: boolean) => void }) {
@@ -100,9 +123,9 @@ function TailscalePanel({ local, onBusy }: { local: boolean; onBusy: (busy: bool
           </button>}
         {local && (qr.mobile_tailscale_enabled || qr.mobile_tailscale_configured) &&
           <button type="button" disabled={disabled} onClick={() => void mobileAccess(false)}>{t('mobileOff')}</button>}
-        {!qr.reachable_from_phone && <Notice>{qr.demo_mode ? t('demoPhone')
-          : !qr.tailscale_available ? t('unreachable')
-          : t('notListening')}</Notice>}
+        {qr.demo_mode ? <DemoAccess message={t('demoPhone')} onBusy={onBusy}
+          reload={() => setReq(prev => ({ ...prev, tick: prev.tick + 1 }))}/>
+          : !qr.reachable_from_phone && <Notice>{qr.tailscale_available ? t('notListening') : t('unreachable')}</Notice>}
         {qr.reachable_from_phone && <p class="muted">{t('privateHint')}</p>}
         {qr.reachable_from_phone && <div class="panel stack" style={{ alignItems: 'center', gap: '10px' }}>
           {svgSrc && <img src={svgSrc} alt={t('mobileQr')} width={220} height={220}
@@ -131,6 +154,7 @@ export function cloudflareQr(state?: CloudflareState) {
 
 function CloudflarePanel({ local, onBusy }: { local: boolean; onBusy: (busy: boolean) => void }) {
   const [state, setState] = useState<CloudflareState>();
+  const [revision, setRevision] = useState(0);
   const [draft, setDraft] = useState(blank);
   const [token, setToken] = useState('');
   const [tutorial, setTutorial] = useState(false);
@@ -151,7 +175,7 @@ function CloudflarePanel({ local, onBusy }: { local: boolean; onBusy: (busy: boo
       if (!abort.signal.aborted) load(result);
     }).catch(err => { if (!abort.signal.aborted) setError(setupError(err)); });
     return () => abort.abort();
-  }, [local]);
+  }, [local, revision]);
 
   useEffect(() => {
     if (!local || busy || !state?.listener_running) return;
@@ -245,7 +269,8 @@ function CloudflarePanel({ local, onBusy }: { local: boolean; onBusy: (busy: boo
       <span class="badge">{t('tunnel')}{runtime?.ready ? t('tunnelReady', { count: runtime.ready_connections })
         : runtime?.running || state?.listener_running ? t('connecting') : t('stopped')}</span>
     </div>}
-    {state?.demo_mode && <Notice>{t('tunnelDemo')}</Notice>}
+    {state?.demo_mode && <DemoAccess message={t('tunnelDemo')} onBusy={onBusy}
+      reload={() => setRevision(value => value + 1)}/>}
     {error ? <Notice error>{error}</Notice> : state?.error && <Notice error>{state.error}</Notice>}
     {runtime?.last_error && !runtime.ready && <Notice>{t('recovering')}</Notice>}
     {local && <form class="stack" onSubmit={event => { event.preventDefault(); save(true); }}>

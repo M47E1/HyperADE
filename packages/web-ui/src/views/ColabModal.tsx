@@ -3,7 +3,7 @@ import './colab.css';
 import { useId } from 'preact/hooks';
 import { useEffect, useRef, useState } from '../kit';
 import { apiFetch, errorText, post } from '../api';
-import { useStore } from '../state';
+import { useStore, type KnownNode, type getState } from '../state';
 import type { EphemeralInviteRequest, EphemeralInviteResponse } from '../types';
 import { Modal, Notice } from '../ui';
 
@@ -24,6 +24,107 @@ type QuickTunnelState = {
   url: string | null;
   last_error: string | null;
 };
+
+type CommandSession = { session_id?: string; allow_commands?: boolean; scopes?: string[] };
+type ExecResult = {
+  ok: boolean; exit_code: number | null; stdout: string; stderr: string;
+  stdout_truncated: boolean; stderr_truncated: boolean; timed_out: boolean; duration_ms: number;
+};
+
+function commandNodes(s: ReturnType<typeof getState>) {
+  return s.mesh?.local_setup === true && !s.demo && !s.mesh.demo_mode && !s.switching &&
+    !s.meshError && s.connection === 'live' ? s.nodes : undefined;
+}
+
+// Authorization belongs to a connected session, never to the invite form or archive.
+function commandSession(node: KnownNode) {
+  const session = (node as KnownNode & { ephemeral?: CommandSession }).ephemeral;
+  if (node.kind !== 'ephemeral' || node.online !== true || session?.allow_commands !== true ||
+      !/^[a-z0-9][a-z0-9_-]{0,31}$/.test(node.id) || typeof session.session_id !== 'string' || !session.session_id ||
+      (session.scopes !== undefined && (!Array.isArray(session.scopes) || !session.scopes.includes('exec')))) return;
+  return session.session_id;
+}
+
+function execError(err: unknown) {
+  const code = err && typeof err === 'object' && 'code' in err ? err.code : err;
+  switch (code) {
+    case 'commands_not_allowed': case 'local_setup_only': case 'ephemeral_disabled_in_demo': case 'forbidden':
+      return t('execDenied');
+    case 'ephemeral_offline': case 'not_found': return t('execOffline');
+    case 'ephemeral_queue_full': return t('execQueueFull');
+    case 'ephemeral_task_timeout': return t('execTimeout');
+    case 'invalid_request': case 'payload_too_large': return t('execInvalid');
+    default: return errorText(err) || t('execFailed');
+  }
+}
+
+function CommandPanel({ node, session }: { node: KnownNode; session: string }) {
+  const [input, setInput] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [result, setResult] = useState<ExecResult>();
+  const request = useRef<AbortController | null>(null);
+  useEffect(() => () => request.current?.abort(), []);
+
+  async function execute() {
+    if (request.current) return;
+    setResult(undefined); setError('');
+    let argv: unknown;
+    try { argv = JSON.parse(input); }
+    catch { setError(t('execInvalid')); return; }
+    if (!Array.isArray(argv) || !argv.length || !argv.every(arg => typeof arg === 'string' && !arg.includes('\0')) ||
+        !argv[0].trim()) {
+      setError(t('execInvalid')); return;
+    }
+    const abort = request.current = new AbortController();
+    setBusy(true);
+    let finish: (() => void) | undefined;
+    try {
+      const { beginWrite, getState } = await import('./demoSwitch');
+      if (abort.signal.aborted) return;
+      const current = getState();
+      const target = commandNodes(current)?.find(row => row.id === node.id);
+      if (!target || commandSession(target) !== session) { setError(t('execDenied')); return; }
+      finish = beginWrite(current.epoch);
+      const reply = await apiFetch<ExecResult>('/api/mesh/ephemeral/' + encodeURIComponent(node.id) + '/exec', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, cache: 'no-store',
+        signal: abort.signal, body: JSON.stringify({ argv }),
+      });
+      if (abort.signal.aborted) return;
+      if (typeof reply?.stdout !== 'string' || typeof reply.stderr !== 'string' ||
+          (reply.exit_code !== null && !Number.isInteger(reply.exit_code))) {
+        setError(t('execFailed')); return;
+      }
+      setResult(reply);
+    } catch (err) {
+      if (!abort.signal.aborted) setError(execError(err));
+    } finally {
+      finish?.();
+      request.current = null;
+      if (!abort.signal.aborted) setBusy(false);
+    }
+  }
+
+  return <form class="ephem-code-box" aria-busy={busy} onSubmit={event => { event.preventDefault(); void execute(); }}>
+    <div class="row spread wrap"><strong>{node.name}</strong><code>{node.id}</code></div>
+    <label class="field"><span>{t('execArgv')}</span>
+      <textarea rows={2} value={input} disabled={busy} autoComplete="off" spellcheck={false}
+        placeholder='["nvidia-smi", "-L"]' onInput={e => setInput(e.currentTarget.value)}/>
+    </label>
+    <small class="muted">{t('execHint')}</small>
+    <button type="submit" disabled={busy || !input.trim()}>{busy ? t('execRunning') : t('execRun')}</button>
+    {error && <Notice error>{error}</Notice>}
+    {result && <>
+      <div class="row wrap" role="status">
+        <span class="badge">{t('execExit', { code: result.exit_code ?? '—' })}</span>
+        {result.timed_out === true && <span>{t('execTimeout')}</span>}
+        {(result.stdout_truncated || result.stderr_truncated) && <span>{t('truncated')}</span>}
+      </div>
+      <strong>{t('execStdout')}</strong><pre class="ephem-pre">{result.stdout}</pre>
+      <strong>{t('execStderr')}</strong><pre class="ephem-pre">{result.stderr}</pre>
+    </>}
+  </form>;
+}
 
 async function copyText(text: string, onDone: (ok: boolean) => void) {
   try {
@@ -56,6 +157,7 @@ export default function ColabModal({ close, onNotice }: { close: () => void; onN
     [43200, t('hours12')],
   ] as const;
   const archived = useStore(s => s.mesh?.archived_ephemeral ?? []);
+  const nodes = useStore(commandNodes);
   const demo = useStore(s => s.demo);
   const localSetup = useStore(s => s.mesh?.local_setup === true);
   const canManage = !demo && localSetup;
@@ -309,6 +411,10 @@ export default function ColabModal({ close, onNotice }: { close: () => void; onN
         {copied && <Notice>{copied}</Notice>}
       </div>}
 
+      {nodes?.map(node => {
+        const session = commandSession(node);
+        return session && <CommandPanel key={node.id + '/' + session} node={node} session={session}/>;
+      })}
       {archived.length > 0 && <div class="ephem-arch">
         <small class="ephem-subhead">{t('archived')}</small>
         {archived.slice(0, 6).map(item => <div key={item.id + item.archived_at} class="ephem-arch-row">

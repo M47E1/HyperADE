@@ -5,13 +5,71 @@ import { defaultAgentDescription, describedAdapters } from '../agentDescription'
 import { errorText, writeTheme } from '../api';
 import { RefreshCw } from '../openIcons';
 import { RefreshButton } from '../RefreshButton';
-import { mutateTheme, refreshExtensions, refreshMeshAfterWrite as refreshMesh, useStore } from '../state';
+import { getState, mutateTheme, refreshExtensions, refreshMeshAfterWrite as refreshMesh, useStore } from '../state';
 import { agentDisplay, probeLabel } from '../types';
 import { Notice } from '../ui';
-import { changeAcp, changeExtDir, diagnosticReason, parseAcpCommand, readSetup, rescanSetup, setupError } from './setupApi';
-import type { Diagnostic, SetupState } from './setupApi';
+import {
+  changeAcp, changeExtDir, diagnosticReason, exitDemo, parseAcpCommand, readFirewall, readSetup, rescanSetup, setupError,
+} from './setupApi';
+import type { Diagnostic, FirewallReport, SetupState } from './setupApi';
 
 const AgentManagerModal = lazy(() => withScope('modals', import('./AgentManagerModal')));
+
+const localOwner = (s: ReturnType<typeof getState>) =>
+  s.mesh?.local_setup === true && !s.demo && !s.mesh.demo_mode && !s.switching;
+
+function firewallLabel(status: string) {
+  switch (status) {
+    case 'allowed': return t('firewallAllowed');
+    case 'blocked': return t('firewallBlocked');
+    case 'missing': return t('firewallMissing');
+    case 'unknown': return t('firewallUnknown');
+    default: return status || t('firewallUnknown');
+  }
+}
+
+function FirewallCard() {
+  const [request] = useState<{ current: AbortController | null }>({ current: null });
+  const [busy, setBusy] = useState(false);
+  const [report, setReport] = useState<FirewallReport>();
+  const [error, setError] = useState('');
+  useEffect(() => () => request.current?.abort(), []);
+
+  async function check() {
+    if (request.current || !localOwner(getState())) return;
+    const abort = request.current = new AbortController();
+    setBusy(true); setError(''); setReport(undefined);
+    try {
+      const result = await readFirewall(abort.signal);
+      if (!abort.signal.aborted) setReport(result);
+    } catch (err) {
+      if (!abort.signal.aborted) setError(setupError(err));
+    } finally {
+      request.current = null;
+      if (!abort.signal.aborted) setBusy(false);
+    }
+  }
+
+  return <section class="panel stack" aria-busy={busy}>
+    <header class="row spread wrap">
+      <h2>{t('firewallTitle')}</h2>
+      <button type="button" disabled={busy} onClick={() => void check()}>
+        {busy ? t('checking') : t('firewallCheck')}
+      </button>
+    </header>
+    <p class="muted">{t('firewallReadOnly')}</p>
+    {error && <Notice error>{t('firewallFailed', { error })}</Notice>}
+    {report && <div class="stack" role="status">
+      {!report.supported || report.status === 'not_applicable' ? <p>{t('firewallUnsupported')}</p> :
+        <div class="row wrap">
+          <span class="badge">{t('firewallSupported')}</span>
+          <strong>{t('firewallStatus', { status: firewallLabel(report.status) })}</strong>
+        </div>}
+      {report.detail && <p>{report.detail}</p>}
+      {report.hint && <p class="muted">{report.hint}</p>}
+    </div>}
+  </section>;
+}
 
 function AgentDescriptions({ ready }: { ready: boolean }) {
   const epoch = useStore(state => state.epoch);
@@ -76,7 +134,10 @@ function DescriptionEditor({ ready, epoch, target, descriptions }: {
 export function SetupPanel({ ready, demo, section }: { ready: boolean; demo: boolean; section: 'agents' | 'extensions' }) {
   const [manage, setManage] = useState<{ initialAdapter?: string }>();
   const local = useStore(s => s.nodes.find(n => n.transport === 'loopback'));
+  const owner = useStore(localOwner);
+  const epoch = useStore(s => s.epoch);
   const [state, setState] = useState<SetupState>();
+  const [running] = useState({ current: false });
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
@@ -88,21 +149,22 @@ export function SetupPanel({ ready, demo, section }: { ready: boolean; demo: boo
   const [path, setPath] = useState('');
 
   useEffect(() => {
-    if (!ready || demo) return;
+    if (!ready || demo || !owner) { setState(undefined); setLoading(false); return; }
     const abort = new AbortController();
     setError(''); setLoading(true);
     void readSetup(abort.signal).then(next => { if (!abort.signal.aborted) setState(next); })
       .catch(err => { if (!abort.signal.aborted) setError(setupError(err)); })
       .finally(() => { if (!abort.signal.aborted) setLoading(false); });
     return () => abort.abort();
-  }, [ready, demo, local]);
+  }, [ready, demo, owner, local, epoch]);
 
   async function run(action: () => Promise<void>) {
-    if (busy) return;
+    if (running.current) return;
+    running.current = true;
     setBusy(true); setError('');
     try { await action(); }
     catch (err) { setError(setupError(err)); }
-    finally { setBusy(false); }
+    finally { running.current = false; setBusy(false); }
   }
 
   async function copyCommand(value: string) {
@@ -110,16 +172,28 @@ export function SetupPanel({ ready, demo, section }: { ready: boolean; demo: boo
     catch { setCommandHint(value); setCopy(t('manualCmd')); }
   }
 
+  const applySetupWrite = (next: SetupState) => setState({ ...next, wsl_running: next.wsl_running ?? state?.wsl_running });
+
   function updateDir(action: 'add' | 'remove', value: string) {
     void run(async () => {
-      setState(await changeExtDir(action, value));
+      applySetupWrite(await changeExtDir(action, value));
       if (action === 'add') setPath('');
       await Promise.all([refreshExtensions(), refreshMesh()]);
     });
   }
 
-  if (demo) return <Notice>{t('demoSetup')}</Notice>;
+  if (demo) return <div class="stack">
+    <div class="row spread wrap">
+      <Notice>{t('demoSetup')}</Notice>
+      <button type="button" class="primary" disabled={busy} aria-busy={busy} onClick={() => void run(exitDemo)}>
+        {busy ? t('setupSwitching') : t('setupExitDemo')}
+      </button>
+    </div>
+    {error && <Notice error>{error}</Notice>}
+  </div>;
   const disabled = !state || busy || !!state.error;
+  const wsl = Array.isArray(state?.wsl_running) && state.wsl_running.every(name => typeof name === 'string')
+    ? state.wsl_running : undefined;
   const installed = (state?.diagnostics ?? []).filter(item => item.executable_found || item.status === 'ready');
   const others = (state?.diagnostics ?? []).filter(item => !item.executable_found && item.status !== 'ready');
   const renderDiagnostic = (item: Diagnostic) => <div class="setup-agent-row row spread wrap" key={item.id}>
@@ -150,13 +224,21 @@ export function SetupPanel({ ready, demo, section }: { ready: boolean; demo: boo
       {state?.error && <Notice error>{state.error}</Notice>}
       {error && <Notice error>{error}</Notice>}
       {copy && <p role="status">{copy} {commandHint && <code>{commandHint}</code>}</p>}
-      {state?.diagnostics.length === 0 && <p class="muted">{t('localUnavailable')}</p>}
+      {state?.diagnostics?.length === 0 && <p class="muted">{t('localUnavailable')}</p>}
       {installed.map(renderDiagnostic)}
       {others.length > 0 && <details class="setup-other-agents">
         <summary>{t('otherAgents', { count: others.length })}</summary>
         {others.map(renderDiagnostic)}
       </details>}
     </section>
+    {ready && owner && state && <section class="panel stack">
+      <h2>{t('wslRunning')}</h2>
+      <p class="muted">{t('wslRunningHint')}</p>
+      {wsl?.length ? <ul>{wsl.map(name =>
+        <li key={name}><code style={{ overflowWrap: 'anywhere' }}>{name}</code></li>)}</ul>
+        : <p>{wsl ? t('wslEmpty') : 'N/A'}</p>}
+    </section>}
+    {ready && owner && <FirewallCard key={epoch}/>}
     {manage && <Suspense fallback={null}><AgentManagerModal nodeId={local?.id ?? 'local'} initialAdapter={manage.initialAdapter}
       close={() => { setManage(undefined); void readSetup().then(setState).catch(() => {}); }}/></Suspense>}
     <AgentDescriptions ready={ready}/>
@@ -165,7 +247,7 @@ export function SetupPanel({ ready, demo, section }: { ready: boolean; demo: boo
       <form class="row wrap" onSubmit={event => {
         event.preventDefault();
         void run(async () => {
-          setState(await changeAcp({ action: 'add', id: id.trim(), display_name: name.trim(), ...parseAcpCommand(command) }));
+          applySetupWrite(await changeAcp({ action: 'add', id: id.trim(), display_name: name.trim(), ...parseAcpCommand(command) }));
           setId(''); setName(''); setCommand('');
           await refreshMesh();
         });
@@ -175,10 +257,10 @@ export function SetupPanel({ ready, demo, section }: { ready: boolean; demo: boo
         <label class="field"><span>{t('commandArgs')}</span><input required placeholder="my-agent --acp" value={command} onInput={e => setCommand(e.currentTarget.value)}/></label>
         <button class="primary" type="submit" disabled={disabled}>{t('addAcp')}</button>
       </form>
-      {state?.custom_acp.map(item => <div class="peer-row row spread wrap" key={item.id}>
+      {state?.custom_acp?.map(item => <div class="peer-row row spread wrap" key={item.id}>
         <span>{item.display_name} <code>{item.id}</code></span>
         <button type="button" disabled={disabled} onClick={() => void run(async () => {
-          setState(await changeAcp({ action: 'remove', id: item.id }));
+          applySetupWrite(await changeAcp({ action: 'remove', id: item.id }));
           await refreshMesh();
         })}>{t('remove')}</button>
       </div>)}

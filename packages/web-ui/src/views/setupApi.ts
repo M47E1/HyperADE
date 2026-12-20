@@ -15,6 +15,12 @@ export type AgentSetup = { diagnostics: Diagnostic[]; custom_acp: CustomAcp[]; a
 export type SetupState = AgentSetup & {
   ext_dirs: string[]; fixed_ext_dirs?: string[];
   extensions: { hub: ExtensionEntry[]; node: ExtensionEntry[] }; error?: string;
+  wsl_running?: string[];
+};
+export type FirewallReport = {
+  supported: boolean;
+  status: 'allowed' | 'blocked' | 'missing' | 'unknown' | 'not_applicable' | string;
+  detail?: string; hint?: string;
 };
 export type HostNode = {
   enabled: boolean; running: boolean; tailscale_available: boolean; tailscale_ip: string | null; port: number;
@@ -36,7 +42,16 @@ export const changeAgentPath = (node: string, adapter_id: string, path: string |
   post<Probe>(agentRoot(node) + 'path', { adapter_id, path });
 export const changeNodeAcp = (node: string, payload: (CustomAcp & { action: 'add'; args: string[]; test_first: true }) |
   { action: 'remove'; id: string }) => post<AgentSetup>(agentRoot(node) + 'custom-acp', payload);
-export const readSetup = (signal?: AbortSignal) => apiFetch<SetupState>('/api/setup/state', { signal });
+export const readSetup = (signal?: AbortSignal) => apiFetch<SetupState>('/api/setup/state', { signal, cache: 'no-store' });
+export async function readFirewall(signal?: AbortSignal) {
+  const report = await apiFetch<FirewallReport>('/api/setup/firewall', { method: 'GET', signal, cache: 'no-store' });
+  if (typeof report?.supported !== 'boolean' || typeof report.status !== 'string' ||
+      (report.detail !== undefined && typeof report.detail !== 'string') ||
+      (report.hint !== undefined && typeof report.hint !== 'string')) {
+    throw new Error(t('firewallInvalid'));
+  }
+  return report;
+}
 export const rescanSetup = () => post<{ diagnostics: Diagnostic[]; mesh: MeshState }>('/api/setup/rescan', {});
 export const changeAcp = (payload: ({ action: 'add'; args: string[] } & CustomAcp) | { action: 'remove'; id: string }) =>
   post<SetupState & { mesh: MeshState }>('/api/setup/custom-acp', payload);
@@ -47,6 +62,15 @@ export const changeHostNode = (action: 'enable' | 'code' | 'disable') =>
   post<HostNode>('/api/mesh/host-node/' + action, {});
 export const changeMobileAccess = (enabled: boolean) =>
   post<OnboardingQrResponse>('/api/onboarding/mobile-access', { enabled });
+
+export async function exitDemo() {
+  const { changeDemo, getState } = await import('./demoSwitch');
+  // A stale QR or setup view must never toggle a live gateway back into demo.
+  if (!getState().demo) return;
+  await changeDemo();
+  const { demo, modeError } = getState();
+  if (demo) throw new Error(modeError || t('modeFailed'));
+}
 
 type CloudflareFields = { hostname: string; port: number; issuer: string; aud: string; owner_email: string };
 export type CloudflareState = {
