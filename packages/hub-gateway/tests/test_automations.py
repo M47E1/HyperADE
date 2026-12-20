@@ -204,6 +204,74 @@ class AutomationTests(unittest.TestCase):
         self.api("GET", ITEM + "/runs", status=404)
         self.api("DELETE", ITEM, status=404)
 
+    def test_corrupt_secret_store_isolates_webhooks_from_timer_management(self):
+        self.create()
+        path = self.hub.automations.path
+        damaged = json.dumps({AUTO: KEY}).encode()[:-1]
+        write_private(path, damaged)
+        timer = ROOT + "/timer"
+        self.interval(id="timer")
+        rules = {item["id"]: item for item in self.api("GET", ROOT)["automations"]}
+        self.assertEqual(rules[AUTO]["secret"], {"configured": False, "degraded": True,
+                                                "error": "secret_store_unavailable"})
+        self.assertEqual(rules["timer"]["secret"], {"configured": False})
+        with patch.object(automations, "_verify") as verify:
+            self.hook(status=403)
+            verify.assert_not_called()
+        self.assertEqual((self.count(), self.runs()), (0, []))
+        self.dispatch.assert_not_called()
+        disabled = self.api("POST", ITEM, {"enabled": False})
+        self.assertFalse(disabled["enabled"])
+        self.assertEqual(disabled["secret"], rules[AUTO]["secret"])
+        self.api("POST", ITEM, {"enabled": True}, status=503)
+        self.api("POST", timer, {"interval_s": 90})
+        self.now += 90
+        self.tick()
+        self.wait_for(lambda: any(r["status"] == "ok" for r in self.api("GET", timer + "/runs")["runs"]))
+        self.dispatch.assert_called_once()
+        self.api("POST", timer, {"enabled": False})
+        self.api("DELETE", timer)
+        self.api("DELETE", ITEM)
+        self.assertEqual(self.api("GET", ROOT)["automations"], [])
+        self.assertEqual(read_private(path, max_bytes=4096), damaged)
+
+    def test_unreadable_secret_store_never_resets_or_caches_credentials(self):
+        self.create()
+        with patch.object(automations, "read_private", side_effect=PermissionError(KEY)), \
+                patch.object(automations, "write_private") as save:
+            self.assertTrue(self.api("GET", ROOT)["automations"][0]["secret"]["degraded"])
+            self.hook(status=403)
+            self.api("POST", ITEM, {"secret": KEY + "-new"}, status=503)
+            self.assertFalse(self.api("POST", ITEM, {"enabled": False})["enabled"])
+            save.assert_not_called()
+        self.assertEqual(self.api("POST", ITEM, {"enabled": True})["secret"], {"configured": True})
+        self.hook()
+        self.finished()
+
+    def test_explicit_secret_repair_preserves_shared_file_and_rolls_back_failed_commit(self):
+        self.create()
+        self.create(id="other", secret=KEY + "-other")
+        path = self.hub.automations.path
+        rotated = KEY + "-rotated"
+        for damaged in (b"[]", b"\xff", json.dumps({"keys": {AUTO: KEY}, "pending": []}).encode()):
+            with self.subTest(size=len(damaged)):
+                write_private(path, damaged)
+                self.assertTrue(all(r["secret"]["degraded"] for r in self.api("GET", ROOT)["automations"]))
+                self.hook(status=403)
+                self.api("POST", ITEM, {"secret": rotated}, status=503)
+                self.assertEqual(read_private(path, max_bytes=4096), damaged)
+        self.api("DELETE", ROOT + "/other")
+        damaged = b'{"broken":'
+        write_private(path, damaged)
+        with self.reject_commit():
+            self.api("POST", ITEM, {"secret": rotated}, status=503)
+        self.assertEqual(read_private(path, max_bytes=4096), damaged)
+        self.hook(custom(self.now, key=rotated), status=403)
+        self.assertEqual(self.api("POST", ITEM, {"secret": rotated})["secret"], {"configured": True})
+        self.hook(status=401)
+        self.hook(custom(self.now, key=rotated))
+        self.finished()
+
     def test_secret_commit_failure_restores_update_and_delete(self):
         with patch.object(automations, "write_private", wraps=write_private) as save:
             created = self.create()
@@ -321,6 +389,40 @@ class AutomationTests(unittest.TestCase):
         self.api("POST", ITEM, {"secret": "bad", "enabled": False}, status=400)
         self.hook()
         self.finished()
+
+    def test_field_errors_report_constraints_without_echoing_invalid_input(self):
+        for fields, field, reason in (
+                (dict(timeout_s=9), "timeout_s", "timeout_s >= 10"),
+                (dict(timeout_s=86401), "timeout_s", "timeout_s <= 86400"),
+                (dict(timeout_s=True), "timeout_s", "integer"),
+                (dict(trigger_kind="interval", interval_s=59, webhook_mode=None), "interval_s", "interval_s >= 60"),
+                (dict(trigger_kind="cron"), "trigger_kind", "interval or webhook"),
+                (dict(cron=KEY), "cron", "not supported"),
+                (dict(target_kind="other"), "target_kind", "room or thread"),
+                (dict(target={"room_id": KEY + "/invalid"}), "target.room_id", "room_id"),
+                (dict(target_kind="thread", target={"adapter_id": "../x"}), "target.adapter_id", "adapter_id"),
+                (dict(target_kind="thread", target={"adapter_id": "codex"}), "target", "thread_id or workspace_id"),
+                (dict(secret=KEY + "\n"), "secret", "16-512")):
+            with self.subTest(field=field, reason=reason):
+                result = self.api("POST", ROOT, RULE | fields, status=400)
+                self.assertEqual((result["error"], result["field"]), ("bad_request", field))
+                self.assertIn(reason, result["message"])
+        self.assertEqual(self.count("automations"), 0)
+
+    def test_validation_boundary_preserves_valid_values_and_rejects_invalid_rotation(self):
+        created = self.create(timeout_s=10)
+        self.assertEqual((created["timeout_s"], created["target"]), (10, RULE["target"]))
+        with self.assertRaises(AdapterError) as invalid:
+            self.hub.automations.manage("POST", ITEM, "", {"timeout_s": 9, "secret": KEY + "-new"})
+        self.assertEqual((invalid.exception.status, invalid.exception.field, invalid.exception.reason),
+                         (400, "timeout_s", "timeout_s >= 10"))
+        self.assertEqual(self.api("GET", ROOT)["automations"], [created])
+        self.hook()
+        self.finished()
+        changed = self.api("POST", ITEM, {"trigger_kind": "interval", "interval_s": 60, "webhook_mode": None,
+                                         "timeout_s": 86400, "secret": None})
+        self.assertEqual((changed["interval_s"], changed["timeout_s"], changed["secret"]),
+                         (60, 86400, {"configured": False}))
 
     def tunnel(self):
         host = "hooks.example.test"
@@ -645,6 +747,32 @@ class AutomationTests(unittest.TestCase):
             route.assert_not_called()
             send.assert_not_called()
 
+    def test_legacy_remote_thread_only_allows_off_switch_and_delete(self):
+        target = {"workspace_id": "original", "adapter_id": "codex"}
+        self.interval(target_kind="thread", target=target)
+        self.assertFalse(self.api("POST", ITEM, {"enabled": False})["enabled"])
+        self.assertTrue(self.api("POST", ITEM, {"enabled": True})["enabled"])
+        legacy = target | {"node_id": "remote"}
+        with self.hub.store.transaction() as db:
+            db.execute("UPDATE automations SET target_json=? WHERE id=?", (json.dumps(legacy), AUTO))
+        with patch.object(self.hub, "route_node") as route, patch.object(self.hub, "task_request") as send:
+            for _ in range(2):
+                disabled = self.api("POST", ITEM, {"enabled": False})
+                self.assertEqual((disabled["enabled"], disabled["target"]), (False, legacy))
+            for edit in ({"enabled": True}, {"enabled": False, "name": "edited"},
+                         {"enabled": False, "secret": KEY}, {"enabled": False, "target": legacy}):
+                result = self.api("POST", ITEM, edit, status=400)
+                self.assertEqual((result["error"], result["field"]),
+                                 ("remote_thread_automation_unsupported", "target.node_id"))
+            self.now += 60
+            self.tick()
+            self.assertEqual(self.runs(), [])
+            self.assertEqual(self.api("GET", ROOT)["automations"], [disabled])
+            self.api("DELETE", ITEM)
+            self.assertEqual(self.count("automations"), 0)
+            route.assert_not_called()
+            send.assert_not_called()
+
     def test_existing_thread_rejected_before_worktree_even_if_workspace_changes(self):
         self.hub.automations.stop()
         repo = self.root / "workspace"
@@ -853,6 +981,52 @@ class AutomationTests(unittest.TestCase):
             self.finished("timeout")
             self.assertEqual(send.call_count, 2)
 
+    def test_delayed_tick_preserves_predeadline_completion_failure_and_stop(self):
+        service = self.hub.automations
+        self.interval(target_kind="thread", target={"thread_id": "existing", "adapter_id": "codex"})
+        for event, status in (("turn.completed", "ok"), ("turn.failed", "failed"), ("turn.stopped", "failed")):
+            tag = event.split(".")[1]
+            receipt = reply({"thread_id": "existing", "turn_id": tag})
+            with self.subTest(event=event), patch.object(self.hub.local, "request", return_value=receipt) as send:
+                run_id = self.next_run()
+                self.wait_for(lambda: service._running[run_id].task)
+                self.now += 9.75
+                self.publish(event, turn_id=tag)
+                self.now += 0.5
+                with patch.object(service, "_cancel") as cancel:
+                    self.tick()
+                    cancel.assert_not_called()
+                self.assertEqual(self.finished(status)["run_id"], run_id)
+                self.assertNotIn(run_id, service._draining)
+                send.assert_called_once()
+
+    def test_rollover_after_deadline_does_not_redate_original_completion(self):
+        run_id = self.start_untagged()
+        self.api("POST", ITEM, {"interval_s": 3600})
+        deadline = self.hub.automations._running[run_id].deadline
+        self.now = deadline - 0.25
+        self.publish("turn.completed")
+        self.now = deadline + 1
+        self.manual_turn("next")
+        self.check_rollover(run_id, "ok")
+
+    def test_terminal_first_projected_at_deadline_still_times_out(self):
+        service = self.hub.automations
+        self.interval(target_kind="thread", target={"thread_id": "existing", "adapter_id": "codex"})
+        receipt = reply({"thread_id": "existing", "turn_id": "bound"})
+        with patch.object(self.hub.local, "request", return_value=receipt) as send:
+            run_id = self.next_run()
+            self.wait_for(lambda: service._running[run_id].task)
+            self.now += 9
+            self.publish("turn.completed", turn_id="unrelated")
+            self.now += 1
+            self.publish("turn.completed", turn_id="bound")
+            self.now += 1
+            self.tick()
+            self.assertEqual(self.finished("timeout")["run_id"], run_id)
+            self.assertNotIn(run_id, service._draining)
+            send.assert_called_once()  # A terminal turn does not need a stop request.
+
     def test_timeout_stops_exact_turn_and_holds_slot_until_terminal_projection(self):
         service = self.hub.automations
         self.interval(target_kind="thread", target={"thread_id": "existing", "adapter_id": "codex"})
@@ -942,6 +1116,20 @@ class AutomationTests(unittest.TestCase):
             db.execute("UPDATE rooms SET status='paused' WHERE id='r-1'")
         self.tick()
         self.assertEqual(self.finished("failed")["run_id"], run_id)
+
+    def test_bound_room_result_uses_callback_time_not_delayed_commit(self):
+        self.async_room()
+        service = self.hub.automations
+        for elapsed, expected in ((9, "ok"), (10, "timeout")):
+            run_id = self.next_run()
+            self.wait_for(lambda: service._running[run_id].room)
+            self.now += elapsed
+            with patch.object(service, "_finish"):  # Poll wins the race to commit the bound callback.
+                service.finish_room_run(run_id, "ok")
+            self.now += 2
+            self.tick()
+            self.assertEqual(self.finished(expected)["run_id"], run_id)
+            self.assertNotIn(run_id, service._draining)
 
     def test_signed_webhook_real_room_runner_waits_for_chain_and_cancels_exact_turn(self):
         self.dispatch = None  # Use Gateway's production dispatch, completion and timeout wiring.
