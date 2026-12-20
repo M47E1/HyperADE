@@ -82,7 +82,7 @@ function nickname(seats: RoomSeat[], id: string) {
 export function watchRoom(id: string, refresh: () => void) {
   let timer: ReturnType<typeof setTimeout> | undefined;
   function schedule() {
-    timer ??= setTimeout(() => { timer = undefined; refresh(); }, 250);
+    timer ??= setTimeout(() => { timer = undefined; refresh(); }, 60);
   }
   // The shell only forwards Drop frames to deferred listeners. Scope this stream to the selected room's lifetime.
   const close = watchEvents(({ type, payload }) => {

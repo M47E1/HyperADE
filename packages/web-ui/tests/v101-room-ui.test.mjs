@@ -277,6 +277,29 @@ test('recorded approvals and handoffs survive the feed cap and replace only matc
   assert.equal(clicks, 1);
 });
 
+test('watchRoom coalesces room.updated frames within 60 ms of the first frame', async ctx => {
+  ctx.mock.timers.enable({ apis: ['setTimeout'] });
+  let stream, refreshed = 0;
+  ctx.after(() => { stop(); stream.close(); });
+  mockApi(ctx, () => new Response(new ReadableStream({ start(c) { stream = c; } }),
+    { headers: { 'Content-Type': 'text/event-stream' } }));
+  const stop = rooms.watchRoom('r', () => refreshed++);
+  async function update(seq) {
+    stream.enqueue(new TextEncoder().encode('data: ' + JSON.stringify({
+      seq, type: 'room.updated', payload: { room_id: 'r' }, node_id: 'hub', adapter_id: 'system',
+    }) + '\n\n'));
+    await setImmediate();
+  }
+  await update(11);
+  ctx.mock.timers.tick(59);
+  await update(12);
+  assert.equal(refreshed, 0);
+  ctx.mock.timers.tick(1);
+  assert.equal(refreshed, 1);
+  ctx.mock.timers.tick(60);
+  assert.equal(refreshed, 1);
+});
+
 test('only the active chronicle pages and refreshes with SSE/revision; stale reads and 404s never replace the feed', async ctx => {
   ctx.mock.timers.enable({ apis: ['setTimeout'] });
   let stream, revision = 0;
@@ -329,7 +352,7 @@ test('only the active chronicle pages and refreshes with SSE/revision; stale rea
     }) + '\n\n'));
   }
   await setImmediate();
-  ctx.mock.timers.tick(249);
+  ctx.mock.timers.tick(59);
   assert.equal(calls.length, 5);
   ctx.mock.timers.tick(1);
   await setImmediate();

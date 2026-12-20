@@ -735,6 +735,7 @@ export function connectEvents(epoch: number) {
   }
   const close = watchEvents((event, replay) => {
     if (!active()) return;
+    if (current.mesh && event.seq > (current.mesh.event_cursor ?? -1)) current.mesh.event_cursor = event.seq;
     const { type, node_id: node, adapter_id: adapter, thread_id: thread } = event;
     if (type.startsWith('drop.')) {
       for (const listener of deferredListeners) listener(event);
