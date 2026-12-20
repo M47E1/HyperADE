@@ -206,6 +206,45 @@ class DesktopTests(IsolatedHome):
         self.invoke("darwin", "remove", status=2)
         self.assertEqual(self.command.read_bytes(), b"unrelated")
 
+    def test_exact_legacy_services_upgrade_without_enabling_or_resetting_login(self):
+        with patch.object(subprocess, "run") as run:
+            self.invoke("linux", "install", "--service")
+            current = self.unit.read_bytes()
+            self.assertIn(b"WorkingDirectory=", current)
+            self.assertIn(b"PATH=", current)
+            old = b"".join(line for line in current.splitlines(keepends=True)
+                           if not line.startswith(b"WorkingDirectory=") and b"PATH=" not in line)
+            self.unit.write_bytes(old)
+            self.invoke("linux", "install", "--service")
+            self.assertEqual(self.unit.read_bytes(), current)
+
+            self.invoke("darwin", "install", "--service")
+            agent = plistlib.loads(self.plist.read_bytes())
+            self.assertTrue(agent["WorkingDirectory"])
+            self.assertTrue(agent["EnvironmentVariables"]["PATH"])
+            for enabled in (False, True):
+                old = dict(agent, RunAtLoad=enabled)
+                del old["WorkingDirectory"], old["EnvironmentVariables"]
+                self.plist.write_bytes(plistlib.dumps(old))
+                self.invoke("darwin", "install", "--service")
+                self.assertEqual(self.plist.read_bytes(), plistlib.dumps(dict(agent, RunAtLoad=enabled)))
+            run.assert_not_called()
+
+    def test_edited_legacy_service_is_not_owned_even_with_matching_launcher(self):
+        for platform, path in (("linux", self.unit), ("darwin", self.plist)):
+            with self.subTest(platform=platform), patch.object(sys, "platform", platform):
+                shortcut, service = desktop._entries(self.script, True)
+                path.parent.mkdir(parents=True)
+                if platform == "darwin":
+                    edited = plistlib.dumps(dict(plistlib.loads(service.legacy), KeepAlive=True))
+                else:
+                    edited = service.legacy + b"# local choice\n"
+                path.write_bytes(edited)
+                for action in ("install", "remove"):
+                    self.assertIn("Refusing", self.invoke(platform, action, "--service", status=2))
+                    self.assertEqual(path.read_bytes(), edited)
+                    self.assertFalse(shortcut.path.exists())
+
     def test_linked_ancestor_and_linked_file_are_never_followed(self):
         other = self.home / "other"
         other.mkdir()

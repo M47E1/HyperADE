@@ -66,6 +66,24 @@ class GitDiffTests(unittest.TestCase):
         (self.root / "nested").mkdir()
         self.assertFalse(workspace_summary(self.root / "nested")["is_git_repo"])
 
+    def test_live_separator_is_host_metadata_not_a_git_path_rewrite(self):
+        separator = "\\" if os.name == "nt" else "/"
+        self.assertEqual(self.diff()["path_separator"], separator)
+        self.init()
+        self.write("docs/one two.txt", "café\n")
+        self.write("docs/.env", "private\n")
+        for path, redacted in (("docs/one two.txt", False), ("docs/.env", True)):
+            with self.subTest(path=path):
+                result = self.diff(path)
+                self.assertEqual(result["path_separator"], separator)
+                entry, = result["files"]
+                self.assertEqual(entry["path"], path)
+                self.assertEqual(entry["redacted"], redacted)
+                if redacted:
+                    self.assertEqual(result["diff"], "")
+                else:
+                    self.assertIn("+café\n", result["diff"])
+
     def test_unborn_all_reads_final_view_once(self):
         self.init()
         self.write("first.txt", "index\n")

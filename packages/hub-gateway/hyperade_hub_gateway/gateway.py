@@ -29,12 +29,14 @@ from hyperade_artifact_sandbox.policy import plain_segment, sensitive_segment
 from hyperade_loopback_auth import current
 from hyperade_loopback_auth.fs import ensure_state_dir, instance_lock, write_private
 from hyperade_mesh_auth import (
+    aead,
     format_public_key,
     generate_keypair,
     is_allowed_ip,
     public_key_from_seed,
 )
 from hyperade_ops_dx.handoff import plan_cross_node_handoff
+from hyperade_ops_dx.launcher import web_cache_error
 from hyperade_ops_dx.second_look import run_second_look
 from hyperade_ops_dx.task_handoff import project_handoff_provenance
 from hyperade_protocol import (
@@ -133,6 +135,24 @@ def _lan_source_ip(ip, port):
     with socket.socket(family, socket.SOCK_DGRAM) as route:
         route.connect((ip, port))
         return route.getsockname()[0]
+
+
+def _handshake_error(code):
+    # A transport exception can include addresses, credentials or peer-supplied text.
+    if code in ("optional_crypto_required", "encryption_required", "peer_key_conflict", "node_id_already_registered"):
+        return code
+    return "handshake_failed"
+
+
+def _handshake_fields(available, *, online=False, error=None, transport=None):
+    if online:
+        error = None
+    elif transport == "lan" and not available:
+        error = "optional_crypto_required"
+    elif error:
+        error = _handshake_error(error)
+    return {"crypto_available": available, "handshake_error": error,
+            "handshake_status": "connected" if online else "failed" if error else "saved"}
 
 
 def _node_state(row, *, transport, rtt_ms, configured=None, reported=None, compute=None):
@@ -382,6 +402,9 @@ class Gateway(SetupOnboarding):
         self.access = AccessVerifier(**cfg.get("cloudflare_access", {}))
         self.ingress = "cloudflare-access" if self.access.enabled else cfg["ingress_mode"]
         self.assets = AssetCache(self.web_dist)
+        self.web_error = web_cache_error(self.assets)
+        if self.web_error:
+            logger.warning("Web UI unavailable: %s", self.web_error)
         self.closed, self.lock, self.pair_lock = Event(), RLock(), RLock()
         self._decision_handlers, self._decision_handlers_lock = {}, Lock()
         self._reconciler = None
@@ -717,7 +740,8 @@ class Gateway(SetupOnboarding):
                     db.execute("DELETE FROM ssh_search_owners WHERE node_id=?", (node_id,))
                 db.execute("INSERT OR REPLACE INTO node_generations(node_id, generation) VALUES (?, ?)",
                            (node_id, gen))
-        self._mesh_generations[node_id] = gen
+        with self.lock:
+            self._mesh_generations[node_id] = gen
         return gen
 
     def _node_generation(self, node_id):
@@ -783,37 +807,32 @@ class Gateway(SetupOnboarding):
         self.purge_node_instance(node_id)
 
     def _purge_mesh_db(self, node_ids, *, reset_cursor=False):
-        if not node_ids or self.store is None:
+        # pair_lock serializes registry writers. Pending IDs stay unroutable
+        # through the entire cleanup, including search and cursor persistence.
+        cancelled_inbox, cancelled_room = 0, []
+        if self.store is not None and node_ids:
+            with self.store.transaction() as db:
+                for node_id in node_ids:
+                    old_gen = self._mesh_generations.get(node_id) or ""
+                    if not old_gen:
+                        row = db.execute("SELECT generation FROM node_generations WHERE node_id=?", (node_id,)).fetchone()
+                        if row is not None:
+                            old_gen = row[0]
+                    tasks.revoke_node(db, node_id, old_gen)
+                    events.purge_node(db, node_id)
+                    cancelled_room.extend(rooms.revoke_node(db, node_id))
+                    cancelled_inbox += inbox.cancel_node(db, node_id)
+                    db.execute("DELETE FROM node_generations WHERE node_id=?", (node_id,))
+            inbox_service.discard_decision_handlers(self, cancelled_room)
+            search.update(self.store, search.purge_nodes, set(node_ids) - self._unowned_search_ids)
+            if reset_cursor:
+                self.log.reset(self.store)
+        with self.lock:
             for node_id in node_ids:
                 self._mesh_generations.pop(node_id, None)
                 self._removed_mesh_nodes.add(node_id)
-                if node_id not in self._pending_reverse_revokes:
+                if not reset_cursor and node_id not in self._pending_reverse_revokes:
                     self._pending_mesh_cleanup.discard(node_id)
-            return
-        cancelled_inbox, cancelled_room = 0, []
-        with self.store.transaction() as db:
-            for node_id in node_ids:
-                old_gen = self._mesh_generations.get(node_id) or ""
-                if not old_gen:
-                    row = db.execute("SELECT generation FROM node_generations WHERE node_id=?", (node_id,)).fetchone()
-                    if row is not None:
-                        old_gen = row[0]
-                tasks.revoke_node(db, node_id, old_gen)
-                events.purge_node(db, node_id)
-                cancelled_room.extend(rooms.revoke_node(db, node_id))
-                cancelled_inbox += inbox.cancel_node(db, node_id)
-                db.execute("DELETE FROM node_generations WHERE node_id=?", (node_id,))
-        inbox_service.discard_decision_handlers(self, cancelled_room)
-        for node_id in node_ids:
-            self.room_runner.node_revoked(node_id)
-            self.log.purge_node(node_id)
-            self._mesh_generations.pop(node_id, None)
-            self._removed_mesh_nodes.add(node_id)
-            if node_id not in self._pending_reverse_revokes:
-                self._pending_mesh_cleanup.discard(node_id)
-        search.update(self.store, search.purge_nodes, set(node_ids) - self._unowned_search_ids)
-        if reset_cursor:
-            self.log.reset(self.store)
         if cancelled_inbox or cancelled_room:
             inbox_service.broadcast_inbox_updated(self)
 
@@ -908,8 +927,10 @@ class Gateway(SetupOnboarding):
                 stop.wait(backoff)
                 backoff = min(backoff * 2, 5)
                 continue
-            except (OSError, ValueError, TypeError, KeyError, http.client.HTTPException, AdapterError):
-                pass
+            except (OSError, ValueError, TypeError, KeyError, http.client.HTTPException, AdapterError) as exc:
+                if isinstance(client, RemoteNode) and not client.connected:
+                    # Bind the failure to this connection, never to a reusable node ID.
+                    client._hub_handshake_error = _handshake_error(getattr(exc, "code", None))
             stop.wait(0.5)
 
     def _remote_connection_changed(self, client, connected):
@@ -917,6 +938,8 @@ class Gateway(SetupOnboarding):
         with self.lock:
             if self.demo_mode or self.closed.is_set() or client.stopped.is_set() or self.remote.get(node_id) is not client:
                 return
+            if connected:
+                client._hub_handshake_error = None
             self.notify_store.dispatch_event({"type": "node.online" if connected else "node.offline",
                                               "ts": utc_now(), "node_id": node_id, "adapter_id": "system",
                                               "payload": {"node_name": client.peer["name"]}})
@@ -935,20 +958,28 @@ class Gateway(SetupOnboarding):
             except sqlite3.Error:
                 logger.warning("Could not persist external approval event")
             _, filtered = inbox_service.sync_external_approval(self, item)
-            if notify and (epoch is None or self.approvals.can_emit(item["id"], epoch=epoch, notify=True)):
-                raw_notice = {
-                    "approval_id": item["id"], "request_id": item["id"],
-                    "title": f"[{item['risk_level'].upper()}] {strip_artifacts(item['title'])}",
-                    "summary": strip_artifacts(item["summary"]),
-                }
-                notice_payload, _ = inbox_service.sanitize_approval_payload(raw_notice)
-                if filtered:
-                    notice_payload = dict(notice_payload, filtered=True)
-                notice = {
-                    "type": "turn.approval_required", "ts": item["created_at"], "node_id": "hub", "adapter_id": "mcp",
-                    "payload": notice_payload,
-                }
-                self.notify_store.dispatch_event(notice)
+        if not notify or item["status"] != "pending":
+            return
+        payload, _ = inbox_service.sanitize_approval_payload({
+            "approval_id": item["id"], "request_id": item["id"],
+            "title": f"[{item['risk_level'].upper()}] {strip_artifacts(item['title'])}",
+            "summary": strip_artifacts(item["summary"]),
+        })
+        if filtered:
+            payload = dict(payload, filtered=True)
+        notice = {"type": "turn.approval_required", "ts": item["created_at"],
+                  "node_id": "hub", "adapter_id": "mcp", "payload": payload}
+        # Cancellation takes effect in the authority before its mirror callback.
+        # Recheck *after* projection and sanitization, not before slow work.
+        try:
+            if self.approvals.get(item["id"])["status"] != "pending":
+                return
+        except AdapterError:
+            return  # Already retired.
+        if (self.demo_mode or self._closing or self.closed.is_set()
+                or (epoch is not None and not self.approvals.can_emit(item["id"], epoch=epoch, notify=True))):
+            return
+        self.notify_store.dispatch_event(notice)
 
     def _mesh_changed(self):
         try:
@@ -1417,9 +1448,11 @@ class Gateway(SetupOnboarding):
     def state(self):
         # Capture before collecting nodes so events published during recovery remain replayable.
         event_cursor = self.log.cursor()
-        peers = self._peers()
-        remote = self.remote.copy()
-        demo = self.demo_mode
+        available = aead.is_available()
+        with self.lock:
+            peers = self._peers()
+            remote = self.remote.copy()
+            demo = self.demo_mode
         if demo:
             nodes = [_node_state(
                 {"id": node.node_id, "name": node.name, "adapters": list(node.adapters),
@@ -1451,24 +1484,29 @@ class Gateway(SetupOnboarding):
                                                       extensions={}), transport="ssh", rtt_ms=None))
                     continue
                 online = node.connected
+                transport = row.get("transport") or classify_transport(row["tailscale_ip"])
+                handshake = {}
+                if transport != "ssh":
+                    handshake = _handshake_fields(available, transport=transport, online=online,
+                                                  error=getattr(node, "_hub_handshake_error", None))
                 nodes.append(_node_state(dict(row, adapters=list(node.adapters.values()), drop_enabled=_drop_enabled(node),
-                                              online=online, extensions=deepcopy(node.extensions)),
-                                         transport=row.get("transport") or classify_transport(row["tailscale_ip"]),
+                                              online=online, extensions=deepcopy(node.extensions), **handshake),
+                                         transport=transport,
                                          rtt_ms=node.rtt_ms if online else None, configured=row.get("capabilities"),
                                          reported=node.capabilities, compute=deepcopy(node.compute)))
         keys = ("id", "name", "tailscale_ip", "port", "public_key")
         ephemeral, archived = self.ephemeral.snapshot() if not demo else ([], [])
         return {"self": self._self(self.local_ip), "peers": [] if demo else [{k: n[k] for k in keys} for n in peers],
                      "nodes": nodes + ephemeral, "demo_mode": demo, "event_cursor": event_cursor,
-                     "archived_ephemeral": archived}
+                     "archived_ephemeral": archived, "crypto_available": available}
 
     def discover_nodes(self):
         if self.demo_mode:
-            return {"tailscale_available": False, "self": None, "peers": []}
+            return {"tailscale_available": False, "self": None, "peers": [], "crypto_available": aead.is_available()}
         result = self.discover(self._peers())
         if result["self"]:
             self.local_ip = result["self"]["tailscale_ip"]
-        return result
+        return dict(result, crypto_available=aead.is_available())
 
     def onboarding_qr(self, host=None):
         with self._setup_lock:
@@ -1543,13 +1581,17 @@ class Gateway(SetupOnboarding):
 
     def _ensure_pairing_identity(self):
         try:
-            self.seed = bytes.fromhex(current(self.seed_path))
-            self.public = public_key_from_seed(self.seed)
+            seed = bytes.fromhex(current(self.seed_path))
         except FileNotFoundError:
             write_private(self.seed_path, self.seed.hex().encode("ascii"))
+            return
+        public = public_key_from_seed(seed)
+        with self.lock:
+            self.seed, self.public = seed, public
 
     def _pair_node(self, request, *, owner_on_loopback):
-        with self._setup_lock, self.pair_lock:
+        epoch = self.mode_epoch()
+        with self.pair_lock:
             mutual = request.get("mutual", False)
             if mutual is True and not owner_on_loopback:
                 return reply({"error": "local_setup_only"}, 403)
@@ -1577,22 +1619,25 @@ class Gateway(SetupOnboarding):
             ip = str(ipaddress.ip_address(ip))
             if any(n["tailscale_ip"] == ip and n["port"] == port for n in self.registry["nodes"]):
                 return reply({"error": "node_already_paired"}, 409)
-            if tailnet:
-                transport, options = classify_transport(ip), {}
-                local = self.discover_nodes()["self"]
-                if not local:
-                    return reply({"error": "tailscale_unavailable"}, 503)
-                source_ip = local["tailscale_ip"]
-            else:
-                transport, options = "lan", {"allowed_cidrs": self._lan_networks}
-                try:
-                    source_ip = self._lan_source_ip(ip, port)
-                except OSError as exc:
-                    raise ValueError("No LAN route to the peer") from exc
-                if (not is_allowed_ip(source_ip, self._lan_networks) or classify_transport(source_ip) != "lan"
-                        or ipaddress.ip_address(source_ip).version != ipaddress.ip_address(ip).version):
-                    raise ValueError("Hub source IP must be inside an explicitly allowed LAN network")
-                source_ip = str(ipaddress.ip_address(source_ip))
+        if tailnet:
+            transport, options = classify_transport(ip), {}
+            local = self.discover_nodes()["self"]
+            if not local:
+                return reply({"error": "tailscale_unavailable"}, 503)
+            source_ip = local["tailscale_ip"]
+        else:
+            transport, options = "lan", {"allowed_cidrs": self._lan_networks}
+            try:
+                source_ip = self._lan_source_ip(ip, port)
+            except OSError as exc:
+                raise ValueError("No LAN route to the peer") from exc
+            if (not is_allowed_ip(source_ip, self._lan_networks) or classify_transport(source_ip) != "lan"
+                    or ipaddress.ip_address(source_ip).version != ipaddress.ip_address(ip).version):
+                raise ValueError("Hub source IP must be inside an explicitly allowed LAN network")
+            source_ip = str(ipaddress.ip_address(source_ip))
+        with (self._setup_lock if mutual else nullcontext()), self.pair_lock:
+            if self.closed.is_set() or self.mode_epoch() != epoch:
+                return reply({"error": "pairing_interrupted"}, 409)
             self._ensure_pairing_identity()
             identity = self._self(source_ip, pairing=True)
             seed = self.seed
@@ -1609,16 +1654,23 @@ class Gateway(SetupOnboarding):
         row = None
         reverse = None
         try:
-            result = self.pair(ip, port, code, identity, **options)
+            try:
+                result = self.pair(ip, port, code, identity, **options)
+            except (AdapterError, OSError, http.client.HTTPException, ValueError) as exc:
+                code = _handshake_error(getattr(exc, "code", None))
+                status = exc.status if isinstance(exc, AdapterError) else 400 if isinstance(exc, ValueError) else 502
+                return reply({"error": code, **_handshake_fields(aead.is_available(), error=code)}, status)
             peer = {k: v for k, v in result.items() if k not in ("mutual", "reverse_peer", "confirmation_id")}
             if "mutual_node" in options and result.get("mutual") is True:
                 reverse = validate_reverse_peer(result.get("reverse_peer"), ip, identity, options["mutual_node"], peer)
                 row = self._mesh_row(peer, transport, identity["id"], reverse["id"])
-            with self._setup_lock, self.pair_lock, self.lock, self.ephemeral.cv:
-                if self.demo_mode or self.closed.is_set() or (reverse and self._host_server is not server):
+            with (self._setup_lock if reverse else nullcontext()), self.pair_lock, self._hold_instance():
+                if (self.demo_mode or self.closed.is_set() or self.mode_epoch() != epoch
+                        or self.seed != seed or (reverse and self._host_server is not server)):
                     return reply({"error": "pairing_interrupted"}, 409)
                 try:
-                    old = self._check_mesh_id(peer, reverse["id"] if reverse else None)
+                    with self.lock, self.ephemeral.cv:
+                        old = self._check_mesh_id(peer, reverse["id"] if reverse else None)
                 except AdapterError as exc:
                     return reply({"error": exc.code}, exc.status)
                 if row is None:
@@ -1627,10 +1679,10 @@ class Gateway(SetupOnboarding):
                        ("public_key", "tailscale_ip", "port", "hub_id", "reverse_peer_id"))):
                     return reply({"error": "node_id_already_registered"}, 409)
                 registry = self._registry_with_peer(row)
-                previous_host = self._setup["host_node"]
                 saved_host = registered = False
                 try:
                     if reverse:
+                        previous_host = self._setup["host_node"]
                         registered = self.local.app.register_peer(reverse)
                         if provisional and self._host_revision == revision:
                             self._save_setup(host_node={"enabled": True, "port": server.server_address[1]})
@@ -1645,13 +1697,19 @@ class Gateway(SetupOnboarding):
                     if saved_host:
                         self._save_setup(host_node=previous_host)
                     raise
-                if reverse:
-                    self._mesh_changed()
+                client = self.remote.get(row["id"])
+            if reverse:
+                self._mesh_changed()
             response = {"paired": True, "peer": peer, "transport": transport}
             confirmation = result.get("confirmation_id")
             if reverse and confirmation:
                 # Do not notify the receiving side until our trust and registry writes succeed.
                 response["host_confirmed"] = self._confirm_remote_pair(row["id"], confirmation)
+            error = getattr(client, "_hub_handshake_error", None)
+            if response.get("host_confirmed") is False and not error:
+                error = "handshake_failed"
+            response.update(_handshake_fields(aead.is_available(), transport=transport,
+                                              online=getattr(client, "connected", False), error=error))
             if "mutual" in request:
                 response["mutual"] = reverse is not None
             return reply(response, 201)
@@ -1721,69 +1779,78 @@ class Gateway(SetupOnboarding):
         return validate_nodes_registry(dict(self.registry, nodes=[*nodes, row]))
 
     def _install_mesh_row(self, row, registry):
-        # A partial registry created by a new (including mutual) pairing would revoke old peers next boot.
-        if not self._registry_authoritative:
-            raise AdapterError(503, "mesh_registry_unavailable", self.registry_warning)
+        """Under pair_lock: reserve the ID, persist unlocked from Hub readers, then publish once."""
         node_id = row["id"]
-        if self.ssh_nodes.load_error:
-            raise AdapterError(503, "ssh_registry_unavailable", "SSH registry is unavailable")
-        if self.ssh_nodes.is_blocked(node_id) or node_id in self._pending_mesh_cleanup:
-            raise AdapterError(409, "node_id_already_registered", "Node identity conflicts with a registered node")
-        previous = self.remote.get(node_id)
-        replaced = previous is not None or node_id in self._removed_mesh_nodes
-        existed_gen = node_id in self._mesh_generations and not replaced
-        created_gen = None
-        purged = False
+        with self.lock, self.ephemeral.cv:
+            # Never replace a missing authoritative registry with a partial one.
+            if not self._registry_authoritative:
+                raise AdapterError(503, "mesh_registry_unavailable", self.registry_warning)
+            self._check_mesh_id(row, row.get("reverse_peer_id"))
+            base = self.registry
+            previous = self.remote.pop(node_id, None)
+            replaced = previous is not None or node_id in self._removed_mesh_nodes
+            existed_gen = node_id in self._mesh_generations and not replaced
+            self._pending_mesh_cleanup.add(node_id)
+        saved = False
+        created_gen = client = None
+        clean = not replaced
         try:
             if replaced:
-                self.remote.pop(node_id, None)
-                self._pending_mesh_cleanup.add(node_id)
-                self._scrub_node_memory(node_id)
+                with self.lock:
+                    self._scrub_node_memory(node_id)
                 self._purge_mesh_db({node_id}, reset_cursor=True)
-                self._removed_mesh_nodes.discard(node_id)
-                purged = True
+                clean = True
             gen = self._ensure_mesh_generation(node_id, force_new=replaced)
             if not existed_gen:
                 created_gen = gen
             self._save_registry(registry)
-            self._connect(row)
-            self.registry = registry
+            saved = True
+            with self.lock, self.ephemeral.cv:
+                if (self.closed.is_set() or self.demo_mode or not self._registry_authoritative or self.registry is not base
+                        or self._mesh_generations.get(node_id) != gen or node_id in self.remote
+                        or node_id not in self._pending_mesh_cleanup):
+                    raise AdapterError(409, "pairing_interrupted", "Pairing changed during persistence")
+                self._pending_mesh_cleanup.remove(node_id)
+                try:
+                    self._check_mesh_id(row, row.get("reverse_peer_id"))
+                    self._connect(row)
+                except BaseException:
+                    client = self.remote.pop(node_id, None)
+                    self._pending_mesh_cleanup.add(node_id)
+                    raise
+                self.registry = registry
+                self._removed_mesh_nodes.discard(node_id)
         except BaseException:
-            client = self.remote.get(node_id)
-            if client is not None and client is not previous:
-                self.remote.pop(node_id, None)
+            if client is not None:
                 with suppress(BaseException):
                     client.close()
+            if saved and self.registry is base:
+                try:
+                    self._save_registry(base)
+                except (AdapterError, OSError):
+                    clean = False
             if created_gen is not None:
-                self._mesh_generations.pop(node_id, None)
+                with self.lock:
+                    if self._mesh_generations.get(node_id) == created_gen:
+                        self._mesh_generations.pop(node_id)
                 if self.store is not None:
                     try:
                         with self.store.transaction() as db:
                             db.execute("DELETE FROM node_generations WHERE node_id=? AND generation=?",
                                        (node_id, created_gen))
                     except BaseException:
-                        self._pending_mesh_cleanup.add(node_id)
-            if purged:
-                self._removed_mesh_nodes.add(node_id)
-            if replaced:
-                self.remote.pop(node_id, None)
-                with suppress(BaseException):
-                    self._save_registry(self.registry)
-                if previous is not None:
-                    with suppress(BaseException):
-                        previous.close()
-            else:
-                if previous is not None:
-                    self.remote[node_id] = previous
-                with suppress(BaseException):
-                    self._save_registry(self.registry)
+                        clean = False
+            with self.lock:
+                if clean and previous is None and self.registry is base:
+                    self._pending_mesh_cleanup.discard(node_id)
             raise
-        if previous is not None:
-            with suppress(BaseException):
-                previous.close()
+        finally:
+            if previous is not None:
+                with suppress(BaseException):
+                    previous.close()
 
     def on_mutual_pair(self, mutual_node, remote_hub_peer):
-        with self.pair_lock, self.lock, self.ephemeral.cv:
+        with self.pair_lock:
             server = self._host_server
             if self.demo_mode or self.closed.is_set() or server is None:
                 return None
@@ -1797,27 +1864,31 @@ class Gateway(SetupOnboarding):
                 raise AdapterError(409, "peer_key_conflict", "Hub and node signing identities must be distinct")
             node = validate_reverse_peer(mutual_node, remote_hub_peer["tailscale_ip"], reverse, remote_hub_peer)
             reverse_id = remote_hub_peer["id"]
-            old = self._check_mesh_id(node, reverse_id)
+            with self.lock, self.ephemeral.cv:
+                old = self._check_mesh_id(node, reverse_id)
             row = dict(old or self._mesh_row(node, classify_transport(node["tailscale_ip"]), reverse["id"]),
                        **node, kind="host", transport=classify_transport(node["tailscale_ip"]),
                        hub_id=reverse["id"], reverse_peer_id=reverse_id)
             if old != row:
-                self._install_mesh_row(row, self._registry_with_peer(row))
-            if old != row:
-                self._mesh_changed()
-            return reverse
+                with self._hold_instance():
+                    self._install_mesh_row(row, self._registry_with_peer(row))
+        if old != row:
+            self._mesh_changed()
+        return reverse
 
     def on_pair_confirmed(self, receipt):
-        with self.lock:
+        with self.pair_lock:
             if self.demo_mode or self.closed.is_set():
                 return
             try:
-                self.log.add({"type": "mesh.peer_paired", "node_id": "hub", "adapter_id": "system",
-                              "ts": utc_now(), "payload": receipt})
+                with self._hold_instance():
+                    self.log.add({"type": "mesh.peer_paired", "node_id": "hub", "adapter_id": "system",
+                                  "ts": utc_now(), "payload": receipt})
             except Exception:
                 logger.warning("Could not publish host pairing updates", exc_info=True)
 
     def _save_registry(self, registry):
+        base = self.registry
         self.config.parent.mkdir(parents=True, exist_ok=True)
         tmp = None
         try:
@@ -1826,6 +1897,8 @@ class Gateway(SetupOnboarding):
                 stream.write(encode_json(registry))
                 stream.flush()
                 os.fsync(stream.fileno())
+            if self.registry is not base:
+                raise AdapterError(409, "pairing_interrupted", "Registry changed during persistence")
             os.replace(tmp, self.config)
         finally:
             if tmp is not None:
@@ -1860,22 +1933,23 @@ class Gateway(SetupOnboarding):
             revoked = False
             removed = False
             try:
-                with self.pair_lock, self.lock:
-                    if self.demo_mode:
-                        return reply({"error": "pairing_disabled_in_demo"}, 409)
-                    node_id = validate_node_id(node_id)
-                    if node_id == self.local_id:
-                        return reply({"error": "cannot_unpair_local"}, 400)
-                    if node_id in self.ssh_nodes:
-                        return reply({"error": "local_setup_only"}, 403)
-                    client = self.remote.get(node_id)
-                    if client is None:
-                        if node_id not in self._pending_mesh_cleanup and node_id not in self._pending_reverse_revokes:
-                            return reply({"error": "not_found"}, 404)
-                        if self.ssh_nodes.load_error:
-                            return reply({"error": "ssh_registry_unavailable"}, 503)
-                    self._pending_mesh_cleanup.add(node_id)
-                    self._collect_reverse_peers(node_id, client)
+                with self.pair_lock, self._hold_instance():
+                    with self.lock:
+                        if self.demo_mode:
+                            return reply({"error": "pairing_disabled_in_demo"}, 409)
+                        node_id = validate_node_id(node_id)
+                        if node_id == self.local_id:
+                            return reply({"error": "cannot_unpair_local"}, 400)
+                        if node_id in self.ssh_nodes:
+                            return reply({"error": "local_setup_only"}, 403)
+                        client = self.remote.get(node_id)
+                        if client is None:
+                            if node_id not in self._pending_mesh_cleanup and node_id not in self._pending_reverse_revokes:
+                                return reply({"error": "not_found"}, 404)
+                            if self.ssh_nodes.load_error:
+                                return reply({"error": "ssh_registry_unavailable"}, 503)
+                        self._pending_mesh_cleanup.add(node_id)
+                        self._collect_reverse_peers(node_id, client)
                     had_reverse = self._flush_reverse_revokes(node_id)
                     if had_reverse is None:
                         return reply({"error": "reverse_revoke_unavailable"}, 503)
@@ -1885,8 +1959,9 @@ class Gateway(SetupOnboarding):
                 if client is not None:
                     if not removed:
                         with self.pair_lock, self.lock:
-                            self.remote.pop(node_id, None)
-                            self._pending_mesh_cleanup.add(node_id)
+                            if self.remote.get(node_id) is client:
+                                self.remote.pop(node_id)
+                                self._pending_mesh_cleanup.add(node_id)
                     try:
                         revoked = client.revoke()
                     except BaseException:
@@ -1903,18 +1978,23 @@ class Gateway(SetupOnboarding):
 
     def _remove_mesh_nodes(self, node_ids):
         # Detach and reserve node_ids first so a DB/IO failure never leaves old peers routable or reusable.
-        clients = [client for node_id in node_ids if (client := self.remote.pop(node_id, None)) is not None]
-        self._pending_mesh_cleanup.update(node_ids)
-        for node_id in node_ids:
-            self._scrub_node_memory(node_id)
-        registry = dict(self.registry, nodes=[row for row in self.registry["nodes"] if row["id"] not in node_ids])
+        with self.lock:
+            base = self.registry
+            clients = [client for node_id in node_ids if (client := self.remote.pop(node_id, None)) is not None]
+            self._pending_mesh_cleanup.update(node_ids)
+            for node_id in node_ids:
+                self._scrub_node_memory(node_id)
+        registry = dict(base, nodes=[row for row in base["nodes"] if row["id"] not in node_ids])
         self._save_registry(registry)
-        self.registry = registry
+        with self.lock:
+            if self.registry is not base:
+                raise AdapterError(409, "pairing_interrupted", "Registry changed during removal")
+            self.registry = registry
         self._purge_mesh_db(node_ids)
         return clients
 
     def on_peer_revoked(self, peer_id):
-        with self.pair_lock, self.lock:
+        with self.pair_lock, self._hold_instance():
             matches = {n["id"] for n in self._peers() if n.get("reverse_peer_id") == peer_id}
             if matches:
                 clients = [c for nid in matches if (c := self.remote.get(nid)) is not None]
@@ -1924,7 +2004,8 @@ class Gateway(SetupOnboarding):
                     for client in clients:
                         with suppress(BaseException):
                             client.close()  # Never send another revoke from the receiving side.
-                self._mesh_changed()
+        if matches:
+            self._mesh_changed()
 
     def mode_epoch(self):
         with self._mode_cv:

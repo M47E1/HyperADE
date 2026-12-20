@@ -83,6 +83,18 @@ def _valid_receipt(data):
                for v in (data.get("turn_seq"), data.get("epoch")))
 
 
+def _executed(error):
+    return getattr(error, "executed", False) is True or getattr(error, "action_completed", False) is True
+
+
+class _NodeFailure(AdapterError):
+    def __init__(self, status, code, body):
+        super().__init__(status, code, "Room node request failed")
+        self.flags = {key: body[key] for key in ("executed", "action_completed") if type(body.get(key)) is bool}
+        self.executed = self.flags.get("executed")
+        self.action_completed = self.flags.get("action_completed")
+
+
 def _instance(node):
     # SSH authenticates /status before installing a new forwarding client.
     if isinstance(node, EmbeddedNode):
@@ -235,6 +247,10 @@ def handle_rooms(handler, hub, path, url, *, epoch, owner_on_loopback):
                     runner.task_updated(rid, epoch)
                 return reply({"task": task}, 201)
             raise AdapterError(405, "method_not_allowed", "Invalid Room method")
+    except _NodeFailure as exc:
+        if not exc.flags:
+            raise
+        return reply({"error": exc.code, "message": exc.message, **exc.flags}, exc.status)
     except rooms.RoomError as exc:
         status = 409 if isinstance(exc, rooms.CyclicDependency) else exc.status
         return reply({"error": exc.code}, status)
@@ -560,12 +576,15 @@ class RoomRunner:
         status, _, raw = response
         value = decode_json(raw, max_bytes=JSON_LIMIT)
         if not 200 <= status < 300:
-            code = value.get("error") if isinstance(value, dict) else None
+            value = value if isinstance(value, dict) else {}
+            code = value.get("error")
+            if not isinstance(code, str) or not code:
+                code = "node_request_failed"
             if (status == 404 and code == "not_found"
                     and (value.get("session_missing") is True
                          or embedded and missing_session_message(value.get("message")))):
                 code = "session_not_found"
-            raise AdapterError(status, code or "node_request_failed", "Room node request failed")
+            raise _NodeFailure(status, code, value)
         if not isinstance(value, (dict, list)):
             raise AdapterError(502, "invalid_node_response", "Invalid Room node response")
         return value
@@ -577,7 +596,15 @@ class RoomRunner:
         data = encode_json(body) if body is not None else None
         if before_send is not None:
             before_send()  # Routing may have waited for an alias update. No lock spans the request.
-        return self._result(current.request(method, target, {"Content-Type": JSON} if data else {}, data))
+        response = current.request(method, target, {"Content-Type": JSON} if data else {}, data)
+        try:
+            return self._result(response)
+        except _NodeFailure as exc:
+            # The inbox releases ordinary 4xx exceptions for retry. A completed
+            # approval must instead enter its negative-receipt reconciliation path.
+            if method == "POST" and suffix.endswith("/approve") and _executed(exc):
+                return {"ok": False, **exc.flags, "action_completed": True}
+            raise
 
     def _tree(self, seat, *, node=None):
         rows = self._request(seat, "GET", "worktrees", node=node, workspace_id=seat["workspace_id"])
@@ -743,6 +770,8 @@ class RoomRunner:
                 tree = self._request(seat, "POST", "worktrees", {"workspace_id": source, "task_id": task}, node=node)
                 break
             except AdapterError as exc:
+                if _executed(exc):
+                    raise
                 if exc.code == "not_git_repository" and isinstance(node, EmbeddedNode):
                     # A registered local directory outside any Git repo is the only fallback.
                     roots = {Path(w["path"]) for w in node.app.list_workspaces(seat["adapter_id"])
@@ -932,7 +961,7 @@ class RoomRunner:
                 if current is node:
                     self._send_stop(turn, node, target)
             except AdapterError as exc:
-                if exc.code == "thread_busy" and isinstance(turn.node, EmbeddedNode):
+                if exc.code == "thread_busy" and isinstance(turn.node, EmbeddedNode) and not _executed(exc):
                     if retry:
                         return False
                     _LOG.warning("Room stop deferred during a thread write")
@@ -1574,6 +1603,11 @@ class RoomRunner:
                 if self._running.get(turn.key) is turn:
                     self._running.pop(turn.key)
                 return
+        if _executed(exc):
+            # A negative HTTP status is not a refusal once the node acted. Do not
+            # reopen work or clear a session that may still have a live turn.
+            self._abort(turn, quarantine=bool(turn.collection))
+            return
         if isinstance(exc, AdapterError) and 400 <= exc.status < 500 and exc.status != 408 and exc.code in _REJECTED:
             turn.unconfirmed = False
         if turn.unconfirmed and (turn.collection or turn.receipt):

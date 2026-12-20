@@ -25,6 +25,8 @@ class Entry(NamedTuple):
     data: bytes
     executable: bool = False
     enabled: bytes | None = None
+    legacy: bytes | None = None
+    legacy_enabled: bytes | None = None
 
 
 def _absolute(path):
@@ -71,8 +73,12 @@ def _entries(launcher, service, port=None):
             paths = {"{{PYTHON}}": python, "{{LAUNCHER}}": script}
             agent["ProgramArguments"] = [paths.get(arg, arg) for arg in agent["ProgramArguments"]]
             agent["ProgramArguments"].extend(listen)
+            legacy = {k: v for k, v in agent.items() if k not in ("WorkingDirectory", "EnvironmentVariables")}
+            if env := {k: v for k, v in agent.get("EnvironmentVariables", {}).items() if k != "PATH"}:
+                legacy["EnvironmentVariables"] = env
             yield Entry(home / "Library/LaunchAgents" / name, plistlib.dumps(agent),
-                        enabled=plistlib.dumps(dict(agent, RunAtLoad=True)))
+                        enabled=plistlib.dumps(dict(agent, RunAtLoad=True)),
+                        legacy=plistlib.dumps(legacy), legacy_enabled=plistlib.dumps(dict(legacy, RunAtLoad=True)))
     else:
         if "=" in python:
             raise ValueError("XDG Exec does not allow '=' in the executable name")
@@ -89,7 +95,11 @@ def _entries(launcher, service, port=None):
         yield render(data / "applications/hyperade.desktop", _desktop_arg)
         if service:
             config = _absolute(os.environ.get("XDG_CONFIG_HOME") or home / ".config")
-            yield render(config / "systemd/user/hyperade-hub.service", _unit_arg)
+            unit = render(config / "systemd/user/hyperade-hub.service", _unit_arg)
+            # Derive old bytes from our template, never normalize a user's unit.
+            legacy = b"".join(line for line in unit.data.splitlines(keepends=True)
+                              if not line.startswith((b"WorkingDirectory=", b"Environment=PATH=", b'Environment="PATH=')))
+            yield unit._replace(legacy=legacy)
 
 
 def local_directory(path, *, create):
@@ -148,9 +158,12 @@ def _apply(entries, *, remove, enable):
             data = entry.enabled if enable and entry.enabled else entry.data
             if is_plain_local(path, file=True):
                 previous = stack.enter_context(parent.open_read(path.name, delete=True))
-                old = previous.read(max(len(entry.data), len(entry.enabled or b"")) + 1)
-                if old not in (entry.data, entry.enabled):
+                owned = (entry.data, entry.enabled, entry.legacy, entry.legacy_enabled)
+                old = previous.read(max(len(value) for value in owned if value is not None) + 1)
+                if old not in owned:
                     raise ValueError(f"Refusing to modify an unrelated or edited {path.name}")
+                if old == entry.legacy_enabled:
+                    data = entry.enabled
                 if not remove and (old == data or old == entry.enabled):
                     continue
             else:

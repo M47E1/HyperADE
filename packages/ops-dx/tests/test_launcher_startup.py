@@ -13,6 +13,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.parse import urlsplit
 
+from hyperade_hub_gateway.assets import AssetCache
 from hyperade_hub_gateway.gateway import Gateway
 from hyperade_hub_gateway.local import UnavailableNode
 from hyperade_hub_gateway.paths import STARTUP_HEADER, default_data_dir
@@ -79,6 +80,43 @@ class StartupTests(unittest.TestCase):
         self.assertIn("Configure a default browser", text)
         ticket = urlsplit(browser.call_args.kwargs["input"]).query.split("=")[1]
         self.assertNotIn(ticket, text)
+
+    def test_cache_rejection_reports_before_desktop_bind_or_browser(self):
+        dist = self.root / "web"
+        dist.mkdir()
+        (dist / "index.html").write_bytes(b"x" * ((8 << 20) + 1))
+        with (patch("hyperade_hub_gateway.server.GatewayServer") as bind,
+              patch.object(launcher, "_browse") as browse,
+              self.assertLogs("hyperade_hub_gateway.gateway", level="WARNING") as log):
+            text = self.invoke(*self.args, "--web-dist", str(dist), "--parent-stdin", "--isolated-token", status=2)
+        self.assertIn("unsafe /index.html", text)
+        self.assertIn("unsafe /index.html", " ".join(log.output))
+        self.assertNotIn(str(self.root), text)
+        bind.assert_not_called()
+        browse.assert_not_called()
+
+    def test_cached_entry_must_survive_the_budget_but_keeps_normal_urls(self):
+        dist = self.root / "web"
+        (dist / "assets").mkdir(parents=True)
+        index = dist / "index.html"
+        index.write_bytes(b'<script src="./assets/app%20one.js?v=2#boot"></script>')
+        (dist / "assets/app one.js").write_bytes(b"ready()")
+        cache = AssetCache(dist)
+        self.assertIsNone(launcher.web_cache_error(cache))
+        self.assertEqual(cache.get("/", {})[2], index.read_bytes())
+        full = {f"/{i}": cache.files["/assets/app one.js"] for i in range(8190)}
+        with patch.dict(cache.files, full):
+            self.assertIn("budget", launcher.web_cache_error(cache))
+        del cache.files["/assets/app one.js"]  # On disk but not admitted to the cache.
+        self.assertIn("budget", launcher.web_cache_error(cache))
+        index.write_bytes(b"\xff")
+        self.assertIn("Invalid", launcher.web_cache_error(AssetCache(dist)))
+
+    def test_demo_missing_assets_warns_without_disabling_api(self):
+        with patch("hyperade_hub_gateway.paths.DEFAULT_WEB", self.root / "absent"):
+            text = self.invoke(*self.args, "--isolated-token", "--listen", "127.0.0.1:0")
+        self.assertIn("Web UI unavailable", text)
+        self.assertIn("Hub listening:", text)
 
     def test_open_and_app_get_fresh_usable_tickets_on_verified_socket(self):
         with (self.running() as server, patch.object(launcher, "_browse") as browse,

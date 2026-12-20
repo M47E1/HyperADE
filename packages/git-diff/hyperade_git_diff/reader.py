@@ -833,7 +833,7 @@ def workspace_diff(workspace, rel_path=None, *, scope="all", context_lines=3, ma
     selected = None if rel_path is None else relative_path(rel_path)
     git = _Git(root, timeout)
     repo = git.prepare()
-    result = dict(git_available=git.available, is_git_repo=repo, scope=scope, files=[], diff="",
+    result = dict(git_available=git.available, is_git_repo=repo, scope=scope, path_separator=os.sep, files=[], diff="",
                   redacted=False, additions=0, deletions=0, binary=False, truncated=False)
     if not repo:
         if selected is not None:

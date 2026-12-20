@@ -35,11 +35,44 @@ class _EntryScripts(HTMLParser):
         self.paths.append(unquote(src.split("?", 1)[0].split("#", 1)[0]).lstrip("/"))
 
 
+def _entry_scripts(data):
+    if len(data) > 8 << 20 or not data.strip():
+        raise ValueError("Invalid index.html")
+    parser = _EntryScripts()
+    parser.feed(data.decode("utf-8"))
+    parser.close()
+    return dict.fromkeys(parser.paths)
+
+
+def _entry_path(name):
+    relative = Path(name)
+    if relative.anchor or ":" in name or "\\" in name or ".." in relative.parts or name.endswith("/"):
+        raise ValueError("Unsafe entry path")
+    return relative
+
+
+def web_cache_error(cache):
+    """Validate what the Hub can actually serve, not just the files on disk."""
+    if error := cache.validation_error:
+        return error
+    # AssetCache stops at either limit, even if index.html was admitted first.
+    size = sum(len(raw) + len(zipped or b"") for raw, zipped, *_ in cache.files.values())
+    if len(cache.files) >= 8192 or size >= 64 << 20:
+        return "Web UI asset cache budget exhausted. Use a smaller bundle."
+    try:
+        for name in _entry_scripts(cache.files["/index.html"][0]):
+            entry = cache.files.get("/" + _entry_path(name).as_posix())
+            if not entry or not entry[0]:
+                return "Missing or unsafe Web UI entry script. Check the asset cache budget and rebuild."
+    except (ValueError, AssertionError):
+        return "Invalid /index.html. Rebuild the Web UI."
+    return None
+
+
 def validate_web_dist(dist) -> list[str]:
     """Check local entry scripts without executing HTML or following links."""
     from hyperade_drop.fs import Directory
 
-    parser = _EntryScripts()
     missing = []
     try:
         root = Path(dist).absolute()
@@ -50,13 +83,10 @@ def validate_web_dist(dist) -> list[str]:
                 return ["index.html"]
         with Directory(root) as base:
             with base.open_read("index.html") as index:
-                parser.feed(index.read().decode("utf-8"))
-                parser.close()
-            for name in dict.fromkeys(parser.paths):
+                scripts = _entry_scripts(index.read((8 << 20) + 1))
+            for name in scripts:
                 try:
-                    relative = Path(name)
-                    if relative.anchor or ":" in name or "\\" in name or ".." in relative.parts or name.endswith("/"):
-                        raise ValueError("Unsafe entry path")
+                    relative = _entry_path(name)
                     with Directory(base.path / relative.parent) as parent, parent.open_read(relative.name) as script:
                         base.same_location()
                         if not script.read(1):
@@ -335,7 +365,8 @@ def _run_up(args, open_browser, stop_event, out, requested):
         marker = data / INSTANCE_LOCK
         if marker.is_file():
             instance_lock(marker).close()
-        raise RuntimeError("Web UI is not built. Run npm run build in packages/web-ui, pass --web-dist, or use --demo.")
+        raise RuntimeError("Web UI is not built. Check index.html and entry scripts, run npm run build in "
+                           "packages/web-ui, pass --web-dist, or use --demo.")
 
     from hyperade_hub_gateway.gateway import Gateway
     from hyperade_hub_gateway.server import GatewayServer
@@ -352,6 +383,11 @@ def _run_up(args, open_browser, stop_event, out, requested):
     server = worker = None
     warnings = []
     try:
+        if hub.web_error:
+            message = f"Web UI unavailable: {hub.web_error}"
+            if desktop or not args.demo:
+                raise RuntimeError(message)
+            warnings.append(message)
         if desktop:
             from .updater import UpdateManager
 
