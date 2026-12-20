@@ -295,9 +295,9 @@ class AgentProbeTests(unittest.TestCase):
     def test_posix_cli_install_paths_round_trip_through_setup_and_reload(self):
         brew, npm = "/opt/homebrew/bin/codex", "/usr/local/bin/claude"
         js = "/usr/local/lib/node_modules/@anthropic-ai/claude-code/cli.js"
-        local = "/home/alice/.claude/local/claude"
-        nvm = "/home/alice/.config/nvm/versions/node/v22/bin/codex"
-        codex = "/home/alice/.codex/bin/codex"
+        local = "/opt/user/.claude/local/claude"
+        nvm = "/opt/user/.config/nvm/versions/node/v22/bin/codex"
+        codex = "/opt/user/.codex/bin/codex"
         links = {brew: "../Cellar/codex/1/bin/codex", npm: "../lib/node_modules/@anthropic-ai/claude-code/cli.js",
                  "/tmp": "/private/tmp"}
         cases = (("codex", brew, "/opt/homebrew/Cellar/codex/1/bin/codex"),
