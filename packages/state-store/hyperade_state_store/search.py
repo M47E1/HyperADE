@@ -58,12 +58,16 @@ def detach_fts(db):
 def _rebuild_fts(db):
     try:
         db.execute("DROP TABLE IF EXISTS messages_fts")
-    except sqlite3.OperationalError:
-        # A missing/corrupt config can prevent FTS5 even opening the table
-        # for DROP. Borrow this SQLite build's format solely for disposal.
+    except sqlite3.DatabaseError:
+        if not db.in_transaction:
+            raise
+        # A damaged shadow can prevent FTS5 from opening the table for DROP.
+        # Borrow this SQLite build's complete shadow set solely for disposal.
         db.execute("CREATE VIRTUAL TABLE temp.fresh_fts USING fts5(body)")
-        db.execute("DROP TABLE IF EXISTS messages_fts_config")
-        db.execute("CREATE TABLE messages_fts_config AS SELECT * FROM temp.fresh_fts_config")
+        for name in _FTS_SHADOWS:
+            suffix = name.removeprefix("messages_fts_")
+            db.execute("DROP TABLE IF EXISTS " + name)
+            db.execute(f"CREATE TABLE {name} AS SELECT * FROM temp.fresh_fts_{suffix}")
         db.execute("DROP TABLE temp.fresh_fts")
         db.execute("DROP TABLE messages_fts")
     for name in _FTS_SHADOWS:  # An absent virtual table can leave orphan shadows.
