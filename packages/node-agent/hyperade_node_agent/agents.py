@@ -11,8 +11,6 @@ from hyperade_adapter_base.discovery import find_cli, local_executable_path, pla
 from hyperade_adapter_base.probe import (
     ERROR, MISSING, PROBE_ERRORS, acquire_probe_lock, missing, probe_cancelled, probe_error, receipt, stop_probe_on,
 )
-from hyperade_adapter_base.workspaces import _SENSITIVE
-from hyperade_artifact_sandbox.policy import sensitive_segment
 from hyperade_loopback_auth.fs import read_private, write_private
 from hyperade_protocol import ADAPTER_IDS, decode_json, encode_json, validate_adapter_id
 from hyperade_protocol.acp import acp_conflict_views, partition_stored_acp, validate_custom_acp
@@ -20,36 +18,50 @@ from hyperade_protocol.acp import acp_conflict_views, partition_stored_acp, vali
 from .discovery import _PROFILES, acp_presets
 
 LIMIT = 64 << 10
+_CREDENTIAL_DIRS = frozenset((".ssh", ".gnupg", ".aws"))
 
 
 def _has_probe(adapter):
     return callable(getattr(type(adapter), "probe", None)) or callable(getattr(adapter, "__dict__", {}).get("probe"))
 
 
-def _stored_executable(aid, value):
-    def check(path):
-        if not path.is_absolute() or any(
-                p == ".." or p.casefold() in _SENSITIVE or sensitive_segment(p) for p in path.parts[1:]):
-            raise ValueError("Invalid adapter paths")
+def _credential_path(path):
+    return any(part.casefold() in _CREDENTIAL_DIRS for part in path.parts)
 
-    if not isinstance(value, str) or len(value) > 4096 or not local_executable_path(value):
-        raise ValueError("Invalid adapter paths")
-    if os.name != "posix":
-        return value
-    path = Path(value)
-    check(path)
-    if not path.is_symlink():
-        return value  # Preserve missing ordinary paths for repair or clearing.
-    # Check before normalization can erase traversal. Reuse explicit setup's
-    # executable policy and pin its target, never the mutable alias or PATH.
+
+def _adapter_executable(aid, value, *, stored=False):
+    """Apply the same CLI policy at setup and reload."""
+    def valid(name):
+        return (isinstance(name, str) and len(name) <= 4096 and local_executable_path(name)
+                and (os.name != "posix" or not _credential_path(Path(name))))
+
+    if not valid(value):
+        return None
+    if stored and os.name != "posix":
+        return value  # Windows revalidates the saved preference at launch.
     try:
-        check(path.parent / path.readlink())
+        if os.name == "posix" and not plain_executable(value):
+            # A link may legitimately use ../Cellar or ../lib. Only check for
+            # credential directories that would disappear during resolution.
+            path = Path(value)
+            linked = False
+            for part in (*reversed(path.parents), path):
+                if part.is_symlink():
+                    linked = True
+                    if _credential_path(part.readlink()):
+                        return None
+            if stored and not linked and not path.exists():
+                return value  # Keep missing ordinary paths repairable, never dangling links.
         target = find_cli(aid, explicit=value)
     except (OSError, RuntimeError):
-        raise ValueError("Invalid adapter paths") from None
-    if not target or len(target) > 4096 or not local_executable_path(target):
+        return None
+    return target if valid(target) else None
+
+
+def _stored_executable(aid, value):
+    target = _adapter_executable(aid, value, stored=True)
+    if not target:
         raise ValueError("Invalid adapter paths")
-    check(Path(target))
     return target
 
 
@@ -213,8 +225,7 @@ class AgentManagement:
         self._agents_changed()
 
     def set_adapter_path(self, adapter_id, path):
-        if adapter_id not in _PROFILES or (path is not None and
-           (not isinstance(path, str) or len(path) > 4096 or not (path := find_cli(adapter_id, explicit=path)))):
+        if adapter_id not in _PROFILES or (path is not None and not (path := _adapter_executable(adapter_id, path))):
             raise AdapterError(400, "unsafe_executable", "请选择普通本地可执行文件的绝对路径")
         with self._probe_lock_for(adapter_id):
             with self._discovery_lock:

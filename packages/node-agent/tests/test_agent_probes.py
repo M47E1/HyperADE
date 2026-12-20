@@ -4,7 +4,7 @@ import stat
 import subprocess
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from contextlib import closing
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
 from threading import Event, Lock, RLock
 from time import monotonic, sleep
@@ -26,6 +26,31 @@ from hyperade_node_agent import NodeApp
 from hyperade_node_agent.agents import _has_probe, read_agent_config
 from hyperade_node_agent.discovery import acp_presets
 from probe_fixture import cli
+
+
+def _posix_cli(source, target, links):
+    """Fake POSIX discovery for one installed CLI; keep native private config I/O."""
+    files = {source: target}  # None means present but not executable.
+    if target:
+        files[target] = target
+
+    class FixturePath(PurePosixPath):
+        def exists(self):
+            return str(self) in files
+
+        def is_symlink(self):
+            return str(self) in links
+
+        def readlink(self):
+            return PurePosixPath(links[str(self)])
+
+    def local(value):
+        path = PurePosixPath(value)
+        return path.is_absolute() and ".." not in path.parts
+
+    return patch.multiple("hyperade_node_agent.agents", os=SimpleNamespace(name="posix"), Path=FixturePath,
+                          local_executable_path=local, plain_executable=lambda path: path if path == target else None,
+                          find_cli=lambda aid, *, explicit: files.get(explicit))
 
 
 class AgentProbeTests(unittest.TestCase):
@@ -267,13 +292,66 @@ class AgentProbeTests(unittest.TestCase):
             self.assertEqual([call.args for call in app._save_agents.call_args_list],
                              [({"dsh": str(candidate)}, []), ({}, [])])
 
+    def test_posix_cli_install_paths_round_trip_through_setup_and_reload(self):
+        brew, npm = "/opt/homebrew/bin/codex", "/usr/local/bin/claude"
+        js = "/usr/local/lib/node_modules/@anthropic-ai/claude-code/cli.js"
+        local = "/home/alice/.claude/local/claude"
+        nvm = "/home/alice/.config/nvm/versions/node/v22/bin/codex"
+        codex = "/home/alice/.codex/bin/codex"
+        links = {brew: "../Cellar/codex/1/bin/codex", npm: "../lib/node_modules/@anthropic-ai/claude-code/cli.js",
+                 "/tmp": "/private/tmp"}
+        cases = (("codex", brew, "/opt/homebrew/Cellar/codex/1/bin/codex"),
+                 ("claude-code", npm, js), ("claude-code", js, js), ("claude-code", local, local),
+                 ("codex", nvm, nvm), ("codex", codex, codex), ("codex", "/tmp/bin/codex", "/private/tmp/bin/codex"))
+        with TemporaryDirectory() as tmp:
+            config = Path(tmp) / "agent-config.json"
+            for aid, value, target in cases:
+                with self.subTest(path=value), _posix_cli(value, target, links):
+                    app = self.management_fixture()
+                    app._agent_config = config
+                    app.set_adapter_path(aid, value)
+                    self.assertEqual(json.loads(config.read_bytes())["adapter_paths"], {aid: target})
+                    self.assertEqual(read_agent_config(config)[0], {aid: target})
+                    if value != target:
+                        # Hand-written preferences still contain the alias, not the pinned path.
+                        raw = json.dumps(dict(adapter_paths={aid: value}, custom_acp=[])).encode()
+                        write_private(config, raw)
+                        self.assertEqual(read_agent_config(config)[0], {aid: target})
+                        self.assertEqual(config.read_bytes(), raw)
+
+    def test_posix_cli_setup_and_reload_reject_credential_paths_and_nonexecutables(self):
+        alias, good = "/opt/bin/codex", "/opt/bin/good"
+        cases = [(alias, None, {}), (alias, None, {alias: "inactive"}),
+                 ("/opt/bin/../bin/good", good, {}), (alias, "/opt/bin/../bin/good", {alias: "good"})]
+        for vault in (".ssh", ".gnupg", ".aws"):
+            hidden = f"/opt/bin/{vault}/codex"
+            cases.extend([(hidden, hidden, {}), (alias, hidden, {alias: "next"}),
+                          (alias, good, {alias: f"{vault}/../good"}),
+                          (alias, "/opt/tools/codex", {"/opt/bin": f"{vault}/../tools"})])
+        app = self.management_fixture()
+        with TemporaryDirectory() as tmp:
+            app._agent_config = Path(tmp) / "agent-config.json"
+            for value, target, links in cases:
+                with self.subTest(path=value, target=target, links=links), _posix_cli(value, target, links):
+                    raw = json.dumps(dict(adapter_paths={"codex": value}, custom_acp=[])).encode()
+                    write_private(app._agent_config, raw)
+                    with self.assertRaises(AdapterError) as rejected:
+                        app.set_adapter_path("codex", value)
+                    self.assertEqual(rejected.exception.code, "unsafe_executable")
+                    with self.assertRaisesRegex(ValueError, "Invalid adapter paths"):
+                        read_agent_config(app._agent_config)
+                    self.assertEqual(app._agent_config.read_bytes(), raw)
+        self.assertEqual(app._adapter_paths, {})
+        app._discover_adapters.assert_not_called()
+
     @unittest.skipUnless(os.name == "posix", "POSIX CLI symlinks")
     def test_manual_symlink_is_pinned_on_load_without_rewriting_preferences(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
             target, _ = cli(root, "approved", "ready")
-            alias = root / "dsh"
-            alias.symlink_to(target.name)
+            alias = root / "bin" / "dsh"
+            alias.parent.mkdir()
+            alias.symlink_to(Path("..") / target.name)
             config = root / "agent-config.json"
             raw = json.dumps(dict(adapter_paths={"dsh": str(alias), "codex": str(root / "missing")},
                                   custom_acp=[])).encode()
@@ -308,7 +386,10 @@ class AgentProbeTests(unittest.TestCase):
                         read_agent_config(config)
                     alias.unlink()
             alias.symlink_to(good)
-            for value in ("dsh", str(root / "child" / ".." / "dsh"), str(protected / ".." / "dsh")):
+            broken = root / "broken"
+            broken.symlink_to("missing", target_is_directory=True)
+            for value in ("dsh", str(root / "child" / ".." / "dsh"), str(protected / ".." / "dsh"),
+                          str(broken / "dsh")):
                 with self.subTest(value=value), self.assertRaises(ValueError):
                     write_private(config, json.dumps(dict(adapter_paths={"dsh": value}, custom_acp=[])).encode())
                     read_agent_config(config)
@@ -326,6 +407,7 @@ class AgentProbeTests(unittest.TestCase):
             self.assertEqual(app.set_adapter_path(adapter.id, str(link))["probe_status"], READY)
             self.assertEqual(json.loads(app._agent_config.read_bytes())["adapter_paths"], {adapter.id: str(target)})
             link.unlink()
+            self.assertEqual(read_agent_config(app._agent_config)[0], {adapter.id: str(target)})
             self.assertEqual(app.probe_adapter(adapter.id)["probe_status"], READY)
 
     def test_saved_path_rejects_symlink_swap_before_probe_and_spawn(self):
