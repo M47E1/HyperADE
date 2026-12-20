@@ -2724,8 +2724,11 @@ class RoomRunnerTests(unittest.TestCase):
                     self.api, "POST", "/api/inbox/" + item["id"] + "/resolve", {"decision": "decline"}, 409)
                 try:
                     self.assertTrue(entered.wait(3))
-                    second_call = self.api("POST", "/api/inbox/" + item["id"] + "/resolve", {"decision": "accept"})
-                    self.assertEqual((second_call["already_settled"], second_call["status"]), (True, "resolving"))
+                    second_call = self.api("POST", "/api/inbox/" + item["id"] + "/resolve", {"decision": "accept"}, 409)
+                    self.assertEqual(
+                        (second_call["error"], second_call["in_progress"], second_call["already_settled"], second_call["status"]),
+                        ("approval_in_progress", True, False, "resolving"),
+                    )
                 finally:
                     release.set()
                 retry = first_call.result(timeout=5)
