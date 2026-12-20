@@ -13,7 +13,7 @@
 .diff-grip{position:absolute;inset:0 100% 0 auto;width:12px;cursor:col-resize;touch-action:none;user-select:none}
 .diff-grip::after{content:"⋮";position:absolute;top:48%;width:100%;text-align:center;color:var(--muted)}
 dialog[open]:has(> .diff-review){
-  width:100%;height:100dvh;max-width:none;max-height:none;margin:0;inset:0;border:0;clip-path:none;
+  width:100%;height:100dvh;max-width:none;max-height:none;margin:0;inset:0;border:0;border-radius:0;clip-path:none;
   background:linear-gradient(var(--panel),var(--panel)),var(--bg);
   padding-block:max(12px,env(safe-area-inset-top)) max(12px,env(safe-area-inset-bottom))
 }
@@ -25,9 +25,9 @@ dialog:has(> .diff-review)>.dialog-heading{margin:0}
 .diff-review>:not(.diff-scroll),.diff-scroll>*{flex:none}
 .diff-review .row{gap:5px}
 .diff-review button,.diff-dock>header button{
-  min-height:28px;padding:4px 8px;clip-path:var(--chamfer-4);font:600 12px var(--ui);background:var(--card)
+  min-height:28px;padding:4px 8px;clip-path:none;border-radius:var(--ctrl-radius);font-size:12px
 }
-.diff-review button:enabled:hover,.diff-dock>header button:enabled:hover{background:color-mix(in srgb,var(--accent) 20%,var(--card))}
+.diff-dock :where(button:not(.primary,.danger)){font-weight:600;background:var(--btn-bg);border:1px solid var(--btn-border)}
 .diff-review button[aria-pressed=true]{color:var(--accent-ink);background:color-mix(in srgb,var(--accent) 16%,var(--card))}
 .diff-review textarea{width:100%;min-width:0;resize:vertical;max-height:22dvh;line-height:1.45}
 .diff-list,.diff-conflicts pre{max-height:18dvh;overflow:auto;gap:3px}
@@ -46,7 +46,7 @@ dialog:has(> .diff-review)>.dialog-heading{margin:0}
 .diff-cell[data-kind=delete]{background:color-mix(in srgb,var(--bad) 15%,transparent)}
 .diff-cell code{font:inherit;padding:2px 5px}
 .diff-cell .diff-number{
-  min-height:23px;padding:2px 4px;color:var(--muted);background:none;clip-path:none;
+  min-height:23px;padding:2px 4px;color:var(--muted);background:none;clip-path:none;border:0;box-shadow:none;
   justify-content:end;font:inherit;user-select:none
 }
 .diff-note,.diff-feedback,.diff-conflicts{padding:8px;background:color-mix(in srgb,var(--second) 10%,var(--panel))}

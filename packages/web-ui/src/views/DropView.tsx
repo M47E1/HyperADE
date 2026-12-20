@@ -66,8 +66,8 @@ export function airlockLabel(name?: string) {
 }
 
 function AirlockArt({ source, target, ephemeral }: { source?: string; target?: string; ephemeral?: boolean }) {
-  const hl = ephemeral ? '#ffba6b' : 'var(--accent)';
-  const out = ephemeral ? '#ffba6b' : 'var(--in)';
+  const hl = ephemeral ? 'var(--warn)' : 'var(--accent)';
+  const out = ephemeral ? 'var(--warn)' : 'var(--in)';
   return <svg className="airlock-svg" width={310} height={172} viewBox="0 0 310 172" fill="none" aria-hidden="true">
     <path d="M28 24H268L284 40V148H44L28 132Z" stroke="var(--hair)" strokeWidth="1" opacity=".55"/>
     <path d="M22 38V20H40M290 134V152H272" stroke={hl} strokeWidth="1.6" opacity=".85"/>
@@ -86,7 +86,7 @@ function AirlockArt({ source, target, ephemeral }: { source?: string; target?: s
     <polygon points="106,82 110,86 106,90 102,86" fill={hl}/>
     <polygon points="204,82 208,86 204,90 200,86" fill={out}/>
     <text x="45" y="78" fill="var(--muted)" fontSize="8.5" fontFamily="var(--mono)" letterSpacing=".15">{airlockLabel(source)}</text>
-    <text x="265" y="78" fill={ephemeral ? '#ffba6b' : 'var(--muted)'} fontSize="8.5" fontFamily="var(--mono)" letterSpacing=".15" textAnchor="end">{airlockLabel(target)}</text>
+    <text x="265" y="78" fill={ephemeral ? 'var(--warn)' : 'var(--muted)'} fontSize="8.5" fontFamily="var(--mono)" letterSpacing=".15" textAnchor="end">{airlockLabel(target)}</text>
   </svg>;
 }
 
@@ -447,14 +447,14 @@ export default function DropView() {
         {dropNodes.length > 0 && (dropNodes.length <= 2 ? <SegmentedSwitch kind="host" label={t('targetDevice')} count={dropNodes.length}
           active={Math.max(0, dropNodes.findIndex(r => r.id === selected))}>
           {dropNodes.map(row => <button key={row.id} type="button" disabled={Boolean(activeJob)} aria-pressed={row.id === selected}
-            data-online={nodeIsOnline(row)} onClick={() => { selectDrop(row.id); setError(''); }}><i aria-hidden="true"/>{row.name}</button>)}
+            data-online={nodeIsOnline(row)} onClick={() => { selectDrop(row.id); setError(''); }}><i aria-hidden="true"/><span title={row.name}>{row.name}</span></button>)}
         </SegmentedSwitch> : <div class="drop-pill-strip" role="group" aria-label={t('targetDevice')}>
           {dropNodes.map(row => {
             const cloud = isEphemeralNode(row);
             return <button key={row.id} type="button" disabled={Boolean(activeJob)} aria-pressed={row.id === selected}
               class={cloud ? 'is-cloud' : undefined} data-online={nodeIsOnline(row)}
               onClick={() => { selectDrop(row.id); setError(''); }}>
-              <i aria-hidden="true"/>{row.name}<small>{transportBadge(row, source?.id === row.id)}</small>
+              <i aria-hidden="true"/><span title={row.name}>{row.name}</span><small>{transportBadge(row, source?.id === row.id)}</small>
             </button>;
           })}
         </div>)}
@@ -523,7 +523,7 @@ export default function DropView() {
         <div class="read-route">
           <b>{source?.id === node?.id && node ? t('localTag') : targetBadge === 'COLAB' ? 'COLAB' : targetBadge === 'LAN' ? t('lanDirect') : 'Tailscale'}</b>
           <div class="peer-line"><i/><ArrowLeftRight size={16}/><i/></div>
-          <small><i style={{ background: targetCloud ? '#ffba6b' : canSend ? 'var(--mint-ink)' : 'var(--subtle)' }}/>{route}</small>
+          <small><i style={{ background: targetCloud ? 'var(--warn)' : canSend ? 'var(--mint-ink)' : 'var(--subtle)' }}/>{route}</small>
         </div>
         <div class={'read-device sink' + (targetCloud ? ' is-cloud' : '')}>
           <DeviceGlyph src={node && (icons?.[node.id] ?? node.icon)} remote cloud={targetCloud}/>

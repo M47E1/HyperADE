@@ -84,7 +84,7 @@ export default function UpdateModal({ info, checking, error, recheck, close }: {
         {applicable && <button type="button" class="primary" disabled={checking || applying} onClick={() => {
           setIssue(''); setProgress(t('desktopWaiting')); setApplying(true);
         }}>{t('installUpdate')}</button>}
-        {safeRelease && <a href={info.release_url} target="_blank" rel="noreferrer noopener">{t('releases')}</a>}
+        {safeRelease && <a class="update-release" href={info.release_url} target="_blank" rel="noreferrer noopener">{t('releases')}</a>}
       </div>
     </div>
   </Modal>;

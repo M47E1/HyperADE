@@ -149,6 +149,7 @@ export default {
   "gatewayConnected": "Connected to the local gateway.",
   "gatewayWaiting": "Waiting for the local gateway.",
   "phone": "Connect by QR code",
+  "reopenOnboarding": "Reopen initial setup",
   "updates": "Software updates",
   "autoUpdates": "Check for updates on startup",
   "updateHint": "Off by default. Requests only public GitHub release data. No account, device fingerprint or usage data is sent.",

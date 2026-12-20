@@ -1,19 +1,21 @@
 import { t } from '../i18n';
 import { useEffect, useState } from 'preact/hooks';
 import { createDesktopShortcut, isNative } from '../native';
-import { availableLocalAgents } from '../onboarding';
+import { availableLocalAgents, type OnboardingStep } from '../onboarding';
 import { useStore } from '../state';
 import { agentDisplay, probeLabel } from '../types';
 import { Modal, Notice } from '../ui';
-import { ThemeSwitches, type SwitchProps } from './TopbarTools';
+import { ThemePresets, ThemeSwitches, type SwitchProps } from './TopbarTools';
 import './onboarding.css';
 
-export default function OnboardingModal({ open, onComplete, onAddCompute, onOpenPair, disabled, chooseTheme }: SwitchProps & {
+export default function OnboardingModal({ open, step, onStepChange, onPause, onComplete, onAddCompute, onOpenPair,
+  disabled, chooseTheme }: SwitchProps & {
   open: boolean; onComplete: () => void; onAddCompute: () => void; onOpenPair: () => void;
+  step: OnboardingStep; onStepChange: (step: OnboardingStep) => void; onPause: () => void;
 }) {
   const steps = [t('localAgents'), t('computePair'), t('integration')];
   const local = useStore(state => state.nodes.find(node => node.transport === 'loopback'));
-  const [step, setStep] = useState(0);
+  const preset = useStore(state => state.theme.preset);
   const [shortcut, setShortcut] = useState<{ ok: boolean; message: string }>();
   const [creating, setCreating] = useState(false);
 
@@ -44,50 +46,64 @@ export default function OnboardingModal({ open, onComplete, onAddCompute, onOpen
   if (!open) return null;
 
   const agents = availableLocalAgents(local);
-  const optional = (action: () => void) => { setStep(2); action(); };
   return <Modal title={t('welcome')} close={onComplete}>
     <div class="stack onboarding">
       <ol class="onboarding-steps" aria-label={t('steps')}>
-        {steps.map((name, index) => <li key={name} aria-current={step === index ? 'step' : undefined}>
-          {index + 1}. {name}
+        {steps.map((name, index) => <li key={index}>
+          <button type="button" class="onboarding-step" aria-current={step === index ? 'step' : undefined}
+            onClick={() => onStepChange(index as OnboardingStep)}>
+            <span>{index + 1}</span>{name}
+          </button>
         </li>)}
       </ol>
       {step === 0 && <div class="stack">
-        <div class="row wrap"><ThemeSwitches disabled={disabled} chooseTheme={chooseTheme}/></div>
+        <div class="onboarding-switches row spread wrap">
+          <ThemePresets preset={preset} disabled={disabled} chooseTheme={chooseTheme}/>
+          <div class="row"><ThemeSwitches disabled={disabled} chooseTheme={chooseTheme}/></div>
+        </div>
         <h3>{t('confirmAgents')}</h3>
         {agents.length ? <ul class="onboarding-agents">
           {agents.map(agent => <li key={agent.id} class="row spread">
             <span>{agentDisplay(agent.id, agent.display_name)}</span>
-            <span class="badge">{agent.probe_status ? t(probeLabel[agent.probe_status]) : agent.online ? t('online') : t('unavailable')}</span>
+            <span class={agent.probe_status === 'ready' ? 'badge good' : 'badge'}>
+              {agent.probe_status ? t(probeLabel[agent.probe_status]) : agent.online ? t('online') : t('unavailable')}
+            </span>
           </li>)}
         </ul> : <>
           <p>{t('noLocalAgents')}</p>
-          <div><a href="#settings/agents" onClick={onComplete}>{t('setupAgentsNow')}</a></div>
+          <button type="button" class="onboarding-inline-btn" onClick={() => {
+            onPause();
+            location.hash = '#settings/agents';
+          }}>{t('setupAgentsNow')}</button>
         </>}
       </div>}
       {step === 1 && <div class="stack">
         <h3>{t('optional')}</h3>
         <p>{t('optionalHint')}</p>
-        <div class="row wrap">
-          <button type="button" onClick={() => optional(onAddCompute)}>{t('addCompute')}</button>
-          <button type="button" onClick={() => optional(onOpenPair)}>{t('pairHosts')}</button>
+        <div class="onboarding-actions">
+          <button type="button" class="onboarding-action-card" onClick={onAddCompute}>
+            <strong>{t('addCompute')}</strong><small>{t('computeCardHint')}</small><span aria-hidden="true">→</span>
+          </button>
+          <button type="button" class="onboarding-action-card" onClick={onOpenPair}>
+            <strong>{t('pairHosts')}</strong><small>{t('pairCardHint')}</small><span aria-hidden="true">→</span>
+          </button>
         </div>
       </div>}
-      {step === 2 && <div class="stack">
+      {step === 2 && <div class="onboarding-integration stack">
         <h3>{t('integration')}</h3>
         {isNative() ? <>
           <p>{t('shortcutHint')}</p>
-          <div><button type="button" disabled={creating || shortcut?.ok} onClick={() => {
+          <button type="button" class="onboarding-inline-btn" disabled={creating || shortcut?.ok} onClick={() => {
             setShortcut(undefined); setCreating(true);
-          }}>{creating ? t('makingShortcut') : t('createShortcut')}</button></div>
+          }}>{creating ? t('makingShortcut') : t('createShortcut')}</button>
           {shortcut && <Notice error={!shortcut.ok}>{shortcut.message}</Notice>}
         </> : <p>{t('browserHint')}</p>}
       </div>}
-      <footer class="row spread wrap">
-        <button type="button" onClick={onComplete}>{t('skipSetup')}</button>
+      <footer class="onboarding-footer row spread wrap">
+        <button type="button" class="ghost" onClick={onComplete}>{t('skipSetup')}</button>
         <div class="row wrap">
-          {step > 0 && <button type="button" onClick={() => setStep(step - 1)}>{t('prev')}</button>}
-          <button type="button" class="primary" onClick={step === 2 ? onComplete : () => setStep(step + 1)}>
+          {step > 0 && <button type="button" onClick={() => onStepChange(step === 2 ? 1 : 0)}>{t('prev')}</button>}
+          <button type="button" class="primary" onClick={step === 2 ? onComplete : () => onStepChange(step === 0 ? 1 : 2)}>
             {step === 2 ? t('finish') : t('next')}
           </button>
         </div>

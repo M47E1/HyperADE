@@ -111,6 +111,8 @@ export default {
   "setupAgentsNow": "Open Settings → Agents & ACP",
   "optional": "Add compute or pair computers",
   "optionalHint": "No compute slots are added by default. Skip this step or connect later with “+ Add” in the top bar.",
+  "computeCardHint": "Colab, compute & peripheral plugins",
+  "pairCardHint": "Two-way control via LAN or Tailscale",
   "shortcutHint": "Create a desktop shortcut for quick access to HyperADE.",
   "makingShortcut": "Creating…",
   "createShortcut": "Create desktop shortcut",

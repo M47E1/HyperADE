@@ -44,12 +44,15 @@ export function translationFailed(scope: Scope) {
 }
 
 export async function withScope<T>(scope: Scope, view: Promise<T>) {
-  const needed: Scope[] = scope === 'board' || scope === 'mesh' || scope === 'shared' ? [scope] : ['shared', scope];
+  const standalone = scope === 'board' || scope === 'mesh' || scope === 'shared';
+  const needed: Scope[] = standalone ? [scope] : ['shared', scope];
   const strings = needed.map(name => {
     loaded.add(name);
     return load(name, requested);
   });
-  const [result] = await Promise.all([view, ...strings]);
+  // Gate forms and dialogs alongside their view, independently of locale fallback and route-specific CSS.
+  const controls = !standalone && typeof document !== 'undefined' && import('../formControls.css');
+  const [result] = await Promise.all([view, controls, ...strings]);
   return result;
 }
 

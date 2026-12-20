@@ -10,13 +10,14 @@ import { native, titleMouse, WindowControls, post } from './native';
 import { Activity, ChatIcon, CmdIcon, FeedIcon, Send, TopoIcon } from './icons';
 import { connectEvents, getState, jumpToApproval, mutateTheme, refreshExtensions, refreshMesh, refreshTheme,
   selectCommander, syncTab, useStore, waitingElsewhere } from './state';
-import { presets, wallpaperFor } from './types';
+import { presets, tabFromHash, wallpaperFor } from './types';
 import type { Tab, ThemeConfig } from './types';
 import { ColabModal, DecisionInbox, Notice, PairModal, themeAsset } from './uiCore';
-import { hasCompletedOnboarding, markOnboardingCompleted } from './onboarding';
-import './shellActions.css';
+import { clearOnboardingCompleted, hasCompletedOnboarding, loadOnboardingProgress, markOnboardingCompleted,
+  saveOnboardingProgress } from './onboarding';
 import './style.css';
 import './controls.css';
+import './shellActions.css';
 import TopbarTools from './views/TopbarTools';
 
 type NavSlot = ReturnType<typeof extensionSlots>[number];
@@ -60,6 +61,7 @@ export interface SetupActions {
   onAddPeripheral: () => void;
   onOpenColab: () => void;
   onOpenPair: () => void;
+  onReopenOnboarding?: () => void;
 }
 
 class ViewBoundary extends Component<{ children: ComponentChildren }, { failed?: boolean }> {
@@ -172,10 +174,33 @@ export default function App() {
   const [dialog, setDialog] = useState<'compute' | 'colab' | 'pair' | 'ssh'>();
   const [notice, setNotice] = useState('');
   const [onboarded, setOnboarded] = useState(hasCompletedOnboarding);
+  const [progress, setProgress] = useState(() => loadOnboardingProgress(tab === 'theme'));
+  const { step: onboardingStep, paused: onboardingPaused } = progress;
+  const setOnboardingPaused = (paused: boolean) =>
+    setProgress(current => current.paused === paused ? current : { ...current, paused });
+  const pauseOnboarding = () => { if (!onboarded) setOnboardingPaused(true); };
   const finishOnboarding = () => { markOnboardingCompleted(); setOnboarded(true); };
+  const reopenOnboarding = () => {
+    clearOnboardingCompleted();
+    setProgress({ step: 0, paused: false });
+    setOnboarded(false);
+  };
+  useEffect(() => {
+    saveOnboardingProgress(onboarded ? undefined : progress);
+  }, [onboarded, progress]);
+
+  // Pause on navigation, not while Settings is mounted: resume and reopen work there too.
+  useEffect(() => {
+    if (onboarded) return;
+    const onHashChange = () => { if (tabFromHash(location.hash) === 'theme') setOnboardingPaused(true); };
+    window.addEventListener('hashchange', onHashChange);
+    return () => window.removeEventListener('hashchange', onHashChange);
+  }, [onboarded]);
+
   const canAdd = ready && localSetup && !demo && !switching;
-  const openSettings = () => { setAddMenu(false); location.hash = '#settings'; };
+  const openSettings = () => { setAddMenu(false); pauseOnboarding(); location.hash = '#settings'; };
   const openExtensionSetup = () => {
+    pauseOnboarding();
     setDialog(undefined);
     location.hash = '#settings/extensions';
   };
@@ -185,6 +210,7 @@ export default function App() {
     onAddPeripheral: openExtensionSetup,
     onOpenColab: () => setDialog('colab'),
     onOpenPair: () => setDialog('pair'),
+    onReopenOnboarding: reopenOnboarding,
   };
   const closeDialog = () => setDialog(undefined);
   const preset = Object.hasOwn(presets, theme.preset) ? theme.preset : 'dark';
@@ -197,12 +223,15 @@ export default function App() {
       if (event.target instanceof Node && !addMenuRef.current?.contains(event.target)) setAddMenu(false);
     };
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || document.querySelector('dialog[open]')) return;
-      if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'k') {
+      const modifier = (event.ctrlKey || event.metaKey) && !event.altKey;
+      const settingsShortcut = modifier && event.key === ',';
+      const modal = document.querySelector('dialog[open]');
+      if (event.defaultPrevented || (modal && !(settingsShortcut && modal.querySelector('.onboarding')))) return;
+      if (modifier && !event.shiftKey && event.key.toLowerCase() === 'k') {
         event.preventDefault();
         setAddMenu(false);
         setPalette(true);
-      } else if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key === ',') {
+      } else if (settingsShortcut) {
         event.preventDefault();
         openSettings();
       } else if (event.key === 'Escape' && addMenu) {
@@ -216,7 +245,7 @@ export default function App() {
       document.removeEventListener('pointerdown', onClickAway);
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, [addMenu]);
+  }, [addMenu, onboarded]);
 
   useEffect(() => {
     if (!canAdd) { setAddMenu(false); setDialog(undefined); }
@@ -387,6 +416,13 @@ export default function App() {
     </header>
     {native && <HubConnection/>}
     <main id="main" tabIndex={-1}>
+        {canAdd && !onboarded && onboardingPaused && !dialog && !inbox && <div class="onboarding-banner row spread wrap">
+          <strong role="status">{t('onboardingPaused', { step: onboardingStep + 1 })}</strong>
+          <div class="row wrap">
+            <button type="button" class="primary" onClick={() => setOnboardingPaused(false)}>{t('resumeOnboarding')}</button>
+            <button type="button" class="ghost" onClick={finishOnboarding}>{t('dismissOnboarding')}</button>
+          </div>
+        </div>}
         {waiting && !switching && <button class="approval-jump" type="button" onClick={() => jumpToApproval(waiting)}>{t('waiting')}</button>}
         {(modeError || themeError) && <Notice error>{modeError || themeError}</Notice>}
         {notice && !demo && <Notice>{notice} <button type="button" class="chip" onClick={() => setNotice('')}>{t('close')}</button></Notice>}
@@ -404,10 +440,11 @@ export default function App() {
       <CommandPalette close={() => setPalette(false)} chooseTheme={chooseTheme} disabled={!ready || themeBusy}
         setup={canAdd ? setupActions : undefined} slots={items}/>}
     {canAdd && <>
-      {!onboarded && <OnboardingModal open={!dialog && !inbox} onComplete={finishOnboarding} disabled={themeBusy} chooseTheme={chooseTheme}
+      {!onboarded && <OnboardingModal open={!onboardingPaused && !dialog && !inbox} onComplete={finishOnboarding} onPause={pauseOnboarding}
+        step={onboardingStep} onStepChange={step => setProgress({ step, paused: false })} disabled={themeBusy} chooseTheme={chooseTheme}
         onAddCompute={setupActions.onAddCompute} onOpenPair={setupActions.onOpenPair}/>}
       {dialog === 'compute' && <AddComputeModal close={closeDialog} onOpenColab={setupActions.onOpenColab}
-        onLoadPlugin={() => { if (!onboarded) finishOnboarding(); openExtensionSetup(); }}/>}
+        onLoadPlugin={openExtensionSetup}/>}
       {dialog === 'pair' && <PairModal close={closeDialog} onNotice={setNotice} onOpenColab={setupActions.onOpenColab}/>}
       {dialog === 'colab' && <ColabModal close={closeDialog} onNotice={setNotice}/>}
       {dialog === 'ssh' && <SshModal close={closeDialog} onNotice={setNotice}/>}

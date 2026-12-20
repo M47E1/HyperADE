@@ -2,3 +2,4 @@
 .update-tile{padding:8px 10px;border:1px solid var(--hair);border-radius:8px;background:var(--card);overflow-wrap:anywhere}
 .update-versions strong{display:block;margin-top:3px}
 .update-notes{max-height:175px;overflow:auto;white-space:pre-wrap}
+.update-release{display:inline-flex;align-items:center;min-height:36px;padding:0 8px;color:var(--accent-ink);text-decoration:underline;text-underline-offset:3px}

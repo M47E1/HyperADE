@@ -48,7 +48,7 @@ function Portrait({ theme }: { theme: ThemeConfig }) {
   </span>;
 }
 
-export default function ThemeView({ onAddCompute, onOpenColab, onAddPeripheral, onOpenPair }: Partial<SetupActions>) {
+export default function ThemeView({ onAddCompute, onOpenColab, onAddPeripheral, onOpenPair, onReopenOnboarding }: Partial<SetupActions>) {
   const settingsNav: ReadonlyArray<readonly [SettingsSection, string]> = [
     ['general', t('general')], ['agents', t('agentSettings')], ['compute', t('computeSettings')],
     ['extensions', t('extensionSettings')], ['appearance', t('appearance')],
@@ -160,6 +160,7 @@ export default function ThemeView({ onAddCompute, onOpenColab, onAddPeripheral, 
           <button type="button" onClick={() => setQrOpen(true)}><Smartphone size={14}/>{t('phone')}</button>
           {canAdd && onOpenPair && <button type="button" onClick={onOpenPair}>{t('pairHosts')}</button>}
           {canAdd && <button type="button" onClick={() => setSshOpen(true)}>{t('manageSsh')}</button>}
+          {canAdd && onReopenOnboarding && <button type="button" onClick={onReopenOnboarding}>{t('reopenOnboarding')}</button>}
         </div>
       </section>
       {canAdd && <ComposerSettings key={epoch}/>}

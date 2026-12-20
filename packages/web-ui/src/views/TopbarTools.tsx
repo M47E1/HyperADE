@@ -17,6 +17,14 @@ export interface SwitchProps {
   chooseTheme: (patch: Partial<ThemeConfig>) => void;
 }
 
+export function ThemePresets({ preset, disabled, chooseTheme }: SwitchProps & { preset: Preset }) {
+  return <div class="theme-switch" role="group" aria-label={t('themePresets')}>
+    {(Object.keys(presets) as Preset[]).map(id => <button key={id} type="button" class={'theme-dot ' + id}
+      aria-label={t(presets[id].label)} title={t(presets[id].label)} aria-pressed={id === preset}
+      disabled={disabled} onClick={() => chooseTheme({ preset: id })}>{preset === id && <Check size={10}/>}</button>)}
+  </div>;
+}
+
 export function ThemeSwitches({ disabled, chooseTheme }: SwitchProps) {
   const theme = useStore(state => state.theme);
   const locale = language === 'en' ? 'zh-CN' : 'en';
@@ -111,11 +119,7 @@ export default function TopbarTools({ preset, mobile, disabled, inSettings, open
   }, [inboxReady]);
 
   return <>
-    <div class="theme-switch" role="group" aria-label={t('themePresets')}>
-      {(Object.keys(presets) as Preset[]).map(id => <button key={id} type="button" class={'theme-dot ' + id}
-        aria-label={t(presets[id].label)} title={t(presets[id].label)} aria-pressed={id === preset}
-        disabled={disabled} onClick={() => chooseTheme({ preset: id })}>{preset === id && <Check size={10}/>}</button>)}
-    </div>
+    <ThemePresets preset={preset} disabled={disabled} chooseTheme={chooseTheme}/>
     {!mobile && <ThemeSwitches disabled={disabled} chooseTheme={chooseTheme}/>}
     <button type="button" class="shell-settings shell-inbox" aria-haspopup="dialog"
       disabled={demo || disabled}

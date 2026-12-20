@@ -33,7 +33,7 @@ type Props = {
 type Confirm = { kind: 'discard'; path: string } | { kind: 'push' | 'pr'; branch: string }
   | { kind: 'merge'; branch: string; target: string };
 const emptyComments: DiffComment[] = [];
-const danger = { background: 'color-mix(in srgb, var(--danger, #dc2626) 16%, var(--card))', color: 'var(--danger, #dc2626)' };
+const danger = { color: 'var(--bad)' };
 const desktop = '(min-width: 1200px)';
 const dockWidth = (n: number) => Math.max(360, Math.min(760, Math.round(n)));
 

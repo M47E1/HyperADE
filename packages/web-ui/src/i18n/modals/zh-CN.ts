@@ -111,6 +111,8 @@ export default {
   "setupAgentsNow": "前往设置 → Agent 与 ACP",
   "optional": "按需添加算力或跨机配对",
   "optionalHint": "默认不添加任何算力槽位。现在可以直接下一步，也可稍后从顶栏「+ 添加」接入。",
+  "computeCardHint": "Colab、算力与外设插件",
+  "pairCardHint": "通过局域网或 Tailscale 双向互控",
   "shortcutHint": "可在桌面创建 HyperADE 快捷方式，方便下次打开。",
   "makingShortcut": "正在创建…",
   "createShortcut": "创建桌面快捷方式",

@@ -6,18 +6,21 @@
   line-height: 1.45;
   accent-color: var(--accent-ink);
 }
-.room-ui :is(h1, h2, h3) { font-weight: 750; line-height: 1.25 }
+.room-ui :is(h1, h2, h3):not(:where(dialog *)) { font-weight: 750; line-height: 1.25 }
 .room-ui h1 { font-size: 21px }
-.room-ui h2 { font-size: 19px }
-.room-ui h3 { font-size: 16px }
+.room-ui h2:not(:where(dialog *)) { font-size: 19px }
+.room-ui h3:not(:where(dialog *)) { font-size: 16px }
 .room-ui :is(.row > *, select, input, textarea, fieldset) { min-width: 0; max-width: 100% }
-.room-ui :is(button, .room-link) {
+.room-ui :where(button:not(.primary,.icon-button,dialog *), .room-link) {
   min-height: 34px;
   padding: 6px 12px;
   background: var(--room-fill);
+  border: 1px solid var(--btn-border);
+  border-radius: var(--ctrl-radius);
+  clip-path: none;
   font-weight: 600;
 }
-.room-ui :is(button:not(:disabled):hover, .room-link:hover, button[aria-current], button[aria-pressed=true]) {
+.room-ui :is(button:not(.primary,.icon-button):enabled:hover, .room-link:hover, button[aria-current], button[aria-pressed=true]):not(:where(dialog *)) {
   background: var(--room-hot);
   color: var(--accent-ink);
 }
@@ -46,7 +49,6 @@
 .room-tile, .room-receiver { padding: 12px; background: var(--card); border-radius: 10px }
 .room-start { background: var(--room-fill) }
 .room-start ol { list-style: decimal; padding-inline-start: 1.5em; line-height: 1.7 }
-.room-start .primary { background: var(--accent-ink); color: var(--card) }
 .room-tile .room-badge, .room-message .room-badge { background: var(--panel) }
 .room-badge {
   display: inline-flex;
@@ -99,6 +101,6 @@
   .room-ui .panel { padding: 12px }
   .room-list { max-height: 23dvh }
   .room-message { max-width: 100% }
-  .room-ui :is(button, select, .room-link, summary) { min-height: 40px }
+  .room-ui :is(button, select, .room-link, summary):not(:where(dialog *)) { min-height: 40px }
   .room-ui :is(input, textarea, select) { font-size: 16px }
 }

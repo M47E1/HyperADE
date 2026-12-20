@@ -23,13 +23,15 @@
  .mesh-node text{font:650 7.4px var(--mono);fill:var(--mesh-ink);letter-spacing:.3px;paint-order:stroke;stroke:var(--bg);stroke-width:3px;stroke-linejoin:round;pointer-events:none}
  .mesh-node.is-live text,.mesh-node.is-host text{fill:var(--ink);font-weight:750}
  /* Borderless floating node pill overlaid inside canvas bottom ONLY when tapped */
- .mesh-float-pill{position:absolute;left:10px;right:10px;bottom:6px;display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 10px;border:0;background:var(--card);box-shadow:0 8px 22px rgba(14,8,28,.45);z-index:4;border-radius:0;clip-path:var(--chamfer-8)}
- .mesh-insp-copy{min-width:0;display:flex;flex-direction:column;gap:1px}
- .mesh-insp-copy strong{font-size:12px;color:var(--ink)}
+ .mesh-float-pill{position:absolute;white-space:nowrap;flex-shrink:0;left:10px;right:10px;bottom:6px;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;padding:7px 10px;border:0;background:var(--card);box-shadow:0 8px 22px rgba(14,8,28,.45);z-index:4;border-radius:0;clip-path:var(--chamfer-8)}
+ .mesh-insp-copy{flex:1 1 72px;min-width:0;display:flex;flex-direction:column;gap:1px}
+ .mesh-insp-copy strong{overflow:hidden;text-overflow:ellipsis;font-size:12px;color:var(--ink)}
  .mesh-insp-copy span{font-size:10.5px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
- .mesh-insp-act{display:flex;align-items:center;gap:5px;flex:none}
- .mesh-insp-act button{border:0;padding:4px 8px;background:color-mix(in srgb,var(--accent) 18%,transparent);color:var(--ink);font-size:11px;font-weight:600;border-radius:0;clip-path:var(--chamfer-6)}
- .mesh-insp-act .mesh-pill-close{width:24px;height:24px;padding:0;background:color-mix(in srgb,var(--ink) 8%,transparent);color:var(--muted)}
+ .mesh-insp-act{display:flex;align-items:center;gap:5px;flex-wrap:wrap;max-width:100%}
+ .mesh-insp-act small{white-space:normal;overflow-wrap:anywhere}
+ .mesh-insp-act button{white-space:nowrap;flex-shrink:0;min-height:30px;padding:4px 8px;background:var(--btn-bg);color:var(--ink);font-size:11px;font-weight:600;border-radius:var(--ctrl-radius);clip-path:none}
+ .mesh-insp-act button:enabled:hover{background:var(--btn-bg-hover)}
+ .mesh-insp-act .mesh-pill-close{width:30px;padding:0}
 
  .mobile-section{padding:3px 14px 7px;display:flex;flex-direction:column;gap:9px}
  .mobile-section .section-label{margin-top:2px}
@@ -69,13 +71,12 @@
 .mobile-fleet-strip::-webkit-scrollbar{display:none}
 .mobile-fleet-pill{flex:none;display:inline-flex;align-items:center;gap:5px;padding:5px 10px;background:var(--card);color:var(--muted);font:650 11px/1.1 var(--mono);clip-path:var(--chamfer-6)}
 .mobile-fleet-pill[aria-pressed=true]{background:color-mix(in srgb,var(--accent) 26%,var(--card));color:var(--ink)}
-.mobile-fleet-pill.is-cloud{color:#ffba6b}
-.mobile-fleet-pill.is-cloud[aria-pressed=true]{background:color-mix(in srgb,#ffba6b 26%,var(--card));color:var(--ink)}
+.mobile-fleet-pill.is-cloud{color:var(--warn)}
+.mobile-fleet-pill.is-cloud[aria-pressed=true]{background:color-mix(in srgb,var(--warn) 26%,var(--card));color:var(--ink)}
 .mobile-fleet-pill i{width:5px;height:5px;border-radius:50%;background:var(--mint-ink);flex:none}
 .mobile-fleet-pill i.off{background:var(--subtle)}
-.mobile-fleet-pill i.cloud{background:#ffba6b}
-.mobile-compute-card{padding:10px 12px;background:radial-gradient(ellipse at 85% 20%,color-mix(in srgb,#ffba6b 22%,transparent),transparent 65%),var(--card);clip-path:var(--chamfer-8);display:flex;flex-direction:column;gap:5px}
-.mobile-compute-card small{font:700 9px var(--mono);color:#ffba6b;letter-spacing:.9px}
+.mobile-fleet-pill i.cloud{background:var(--warn)}
+.mobile-compute-card{padding:10px 12px;background:radial-gradient(ellipse at 85% 20%,color-mix(in srgb,var(--warn) 22%,transparent),transparent 65%),var(--card);clip-path:var(--chamfer-8);display:flex;flex-direction:column;gap:5px}
+.mobile-compute-card small{font:700 9px var(--mono);color:var(--warn);letter-spacing:.9px}
 .mobile-compute-card strong{font:750 13.5px var(--ui);color:var(--ink)}
 .mobile-compute-card span{font:10.5px var(--mono);color:var(--muted)}
-:root[data-theme=light] .mobile-fleet-pill.is-cloud,:root[data-theme=light] .mobile-compute-card small{color:#9a5a08}

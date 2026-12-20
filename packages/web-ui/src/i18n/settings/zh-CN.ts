@@ -149,6 +149,7 @@ export default {
   "gatewayConnected": "已连接本机网关。",
   "gatewayWaiting": "正在等待本机网关连接。",
   "phone": "手机扫码接入",
+  "reopenOnboarding": "重新打开初始引导",
   "updates": "版本更新",
   "autoUpdates": "启动后自动检查新版本",
   "updateHint": "默认关闭。只请求 GitHub 的公开版本信息，不发送账号、设备指纹或使用统计。",

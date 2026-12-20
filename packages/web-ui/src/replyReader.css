@@ -1,5 +1,5 @@
-.reply-reader .cmd-viewbar{flex-wrap:wrap}
-.reply-reader .cmd-viewbar button{min-height:32px}
+.reply-reader .cmd-viewbar{margin-block:4px}
+.reply-reader .cmd-viewbar button{min-height:32px;padding-inline:10px}
 .reply-reader a{color:var(--accent-ink);text-decoration:underline;text-underline-offset:3px}
 .reply-reader pre[data-wrap=false]{white-space:pre;overflow-wrap:normal;overflow-x:auto}
 .reply-reader .reply-table{overflow-x:auto}

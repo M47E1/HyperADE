@@ -158,7 +158,7 @@ test('registered presets are not installed CLIs; id-only snapshots remain usable
   for (const probe_status of ['not_installed', 'error']) assert.equal(isAvailableAgent({ probe_status, online: true }), false);
   assert.equal(countAvailableAgents({ adapters: [...missing.adapters, { id: 'legacy' }] }), 1);
   const view = await source('views/OnboardingModal.tsx');
-  assert.match(view, /availableLocalAgents\(local\)[\s\S]*agents\.map[\s\S]*noLocalAgents[\s\S]*href="#settings\/agents" onClick=\{onComplete\}/);
+  assert.match(view, /availableLocalAgents\(local\)[\s\S]*agents\.map[\s\S]*noLocalAgents[\s\S]*<button type="button" class="onboarding-inline-btn" onClick=\{\(\) => \{\s*onPause\(\);\s*location\.hash = '#settings\/agents';\s*\}\}>\{t\('setupAgentsNow'\)\}/);
 });
 
 test('zero CLI projects no Agent cards or edges in mobile, classic and polar graphs or fleet counts', async () => {
@@ -195,6 +195,163 @@ const viewImports = {
   '../RefreshButton': data('export const RefreshButton = "button";'),
   '../openIcons': await openIconsUrl(),
 };
+
+test('first-run actions return to the same step, pause on settings navigation and only finish explicitly', async ctx => {
+  locationFor(ctx);
+  const window = new EventTarget();
+  const storage = {};
+  for (const name of ['localStorage', 'sessionStorage']) {
+    const original = Object.getOwnPropertyDescriptor(globalThis, name);
+    ctx.after(() => original ? Object.defineProperty(globalThis, name, original) : delete globalThis[name]);
+    const items = storage[name] = new Map();
+    Object.defineProperty(globalThis, name, { configurable: true, value: {
+      getItem: key => items.get(key), setItem: (key, value) => items.set(key, value), removeItem: key => items.delete(key),
+    } });
+  }
+  const { hasCompletedOnboarding, loadOnboardingProgress } = await import(await moduleUrl('onboarding.ts'));
+  const { default: Onboarding } = await import(await moduleUrl('views/OnboardingModal.tsx', {
+    ...viewImports, '../types': typesUrl,
+    '../native': data('export const isNative = () => false, createDesktopShortcut = () => {};'),
+    '../state': data('export const useStore = select => select({ nodes: [], theme: { preset: "dark" } });'),
+    './TopbarTools': data('export const ThemePresets = "presets", ThemeSwitches = "switches";'),
+    'preact/hooks': data('export const useState = v => [v, () => {}], useEffect = () => {};'),
+  }, src => src.replace("import './onboarding.css';", '')));
+  const { default: AddCompute } = await import(await moduleUrl('views/AddComputeModal.tsx', viewImports));
+  // Run the shell's actual callbacks, banner and dialog gates without mounting unrelated network effects.
+  const { render } = await import(await moduleUrl('App.tsx', { ...viewImports, './types': typesUrl }, src => `
+    import { t } from './i18n';
+    import { tabFromHash } from './types';
+    ${src.slice(src.indexOf('import { clearOnboardingCompleted'), src.indexOf("import './style.css'"))}
+    const OnboardingModal = 'tour', AddComputeModal = 'compute', PairModal = 'pair', ColabModal = 'colab';
+    export function render(useState, useEffect, window, localSetup, inbox, document) {
+      const tab = tabFromHash(location.hash), ready = true, demo = false, switching = false;
+      const setAddMenu = () => {}, themeBusy = false, chooseTheme = () => {};
+      ${src.slice(src.indexOf('const [dialog, setDialog]'), src.indexOf('const preset ='))}
+      ${src.slice(src.indexOf('const onKeyDown ='), src.indexOf('if (addMenu) document.addEventListener'))}
+      return { setupActions, openSettings, onKeyDown, tree: <>
+        ${src.slice(src.indexOf('{canAdd && !onboarded'), src.indexOf('{waiting &&'))}
+        ${src.slice(src.indexOf('{canAdd && <>'), src.lastIndexOf('</div>;'))}
+      </> };
+    }`));
+  const slots = [], cleanups = [];
+  let cursor;
+  function useState(initial) {
+    const i = cursor++;
+    if (!(i in slots)) slots[i] = typeof initial === 'function' ? initial() : initial;
+    return [slots[i], next => { slots[i] = typeof next === 'function' ? next(slots[i]) : next; }];
+  }
+  function draw(local = true, inbox = false, inTour = true) {
+    cleanups.splice(0).forEach(cleanup => cleanup?.());
+    cursor = 0;
+    const modal = { querySelector: selector => selector === '.onboarding' && inTour };
+    const shell = render(useState, fn => cleanups.push(fn()), window, local, inbox, { querySelector: () => modal });
+    const nodes = walk(shell.tree);
+    const props = type => nodes.find(n => n.type === type)?.props;
+    const tour = props('tour') && Onboarding(props('tour'));
+    const banner = nodes.find(n => n.props.class?.includes('onboarding-banner'));
+    const all = walk([tour, banner, props('compute') && AddCompute(props('compute'))]);
+    const steps = all.filter(n => n.type === 'button' && n.props.class === 'onboarding-step');
+    const click = key => {
+      const button = all.find(n => n.type === 'button' && walk(n).some(c => c.props.children === i18n.t(key)));
+      assert.ok(button, key);
+      button.props.onClick();
+    };
+    return { ...shell, props, tour, banner, steps, click };
+  }
+  const atStep = step => {
+    const { steps, banner } = draw();
+    assert.equal(banner, undefined);
+    assert.equal(steps.length, 3);
+    assert.deepEqual(steps.map(n => n.props['aria-current']), [0, 1, 2].map(i => step === i ? 'step' : undefined));
+    assert.equal(hasCompletedOnboarding(), false);
+  };
+  const paused = step => {
+    const { tour, banner } = draw();
+    assert.equal(tour, null);
+    assert.equal(walk(banner).find(n => n.type === 'strong').props.children, i18n.t('onboardingPaused', { step: step + 1 }));
+    assert.equal(hasCompletedOnboarding(), false);
+  };
+  atStep(0);
+  draw().click('setupAgentsNow');
+  assert.equal(location.hash, '#settings/agents');
+  paused(0);
+  draw().click('resumeOnboarding');
+  atStep(0);
+  draw().click('next');
+  for (const [key, type] of [['addCompute', 'compute'], ['pairHosts', 'pair']]) {
+    for (const colab of [false, true]) {
+      draw().click(key);
+      assert.equal(draw().tour, null);
+      if (colab) draw().props(type).onOpenColab();
+      draw().props(colab ? 'colab' : type).close();
+      atStep(1);
+    }
+  }
+  draw().click('addCompute');
+  draw().click('loadCompute');
+  assert.equal(location.hash, '#settings/extensions');
+  paused(1);
+  assert.equal(draw(false).banner, undefined);
+  assert.equal(draw(true, true).banner, undefined);
+  draw().setupActions.onOpenPair();
+  assert.equal(draw().banner, undefined);
+  draw().props('pair').close();
+  location.hash = '#topology';
+  slots.length = 0; // Tab reload with a paused second step.
+  paused(1);
+  draw().click('resumeOnboarding');
+  atStep(1);
+  draw().steps[2].props.onClick();
+  for (const hash of ['#settings', '#settings/compute', '#settings/agents', '#settings/extensions']) {
+    location.hash = hash;
+    window.dispatchEvent(new Event('hashchange'));
+    paused(2);
+    draw().click('resumeOnboarding');
+    atStep(2);
+  }
+  draw().steps[0].props.onClick();
+  draw().steps[1].props.onClick();
+  draw().setupActions.onAddPeripheral(); // Already at the same hash, so no hashchange.
+  paused(1);
+  draw().click('dismissOnboarding');
+  assert.equal(draw().props('tour'), undefined);
+  assert.equal(hasCompletedOnboarding(), true);
+  assert.equal(storage.sessionStorage.size, 0);
+  for (const action of ['skipSetup', 'close', 'finish']) {
+    draw().setupActions.onReopenOnboarding();
+    atStep(0);
+    assert.equal(storage.localStorage.size, 0);
+    if (action === 'finish') draw().steps[2].props.onClick();
+    if (action === 'close') draw().tour.props.close();
+    else draw().click(action);
+    assert.equal(hasCompletedOnboarding(), true);
+  }
+  draw().setupActions.onReopenOnboarding();
+  draw().click('next');
+  const shortcut = { ctrlKey: true, key: ',', preventDefault: ctx.mock.fn() };
+  draw(true, false, false).onKeyDown(shortcut); // Other dialogs retain the keyboard guard.
+  assert.equal(shortcut.preventDefault.mock.callCount(), 0);
+  draw().onKeyDown(shortcut);
+  assert.equal(shortcut.preventDefault.mock.callCount(), 1);
+  assert.equal(location.hash, '#settings');
+  paused(1);
+  const key = storage.sessionStorage.keys().next().value;
+  for (const raw of ['{', 'null', '{"step":99,"paused":"false"}']) {
+    storage.sessionStorage.set(key, raw);
+    assert.deepEqual(loadOnboardingProgress(false), { step: 0, paused: false });
+  }
+  for (const name of ['localStorage', 'sessionStorage'])
+    Object.defineProperty(globalThis, name, { configurable: true, get() { throw new Error('blocked'); } });
+  slots.length = 0;
+  paused(0); // First load directly on Settings, with both stores unavailable.
+  draw().click('resumeOnboarding');
+  draw().click('next');
+  draw().click('addCompute');
+  draw().click('loadCompute');
+  paused(1);
+  draw().click('resumeOnboarding');
+  atStep(1);
+});
 
 test('SetupPanel ACP add/remove, rescan and extension changes supersede pre-write Mesh polls without SSE', async ctx => {
   const url = await stateUrl(ctx);
@@ -432,9 +589,18 @@ test('native recovery covers pending navigation and replaces content without act
 });
 
 test('first-run dictionaries stay bilingual and views have no left accent', async () => {
-  for (const scope of ['modals', 'shell']) {
-    const keys = async lang => Object.keys((await import(new URL('../src/i18n/' + scope + '/' + lang + '.ts', import.meta.url))).default).sort();
-    assert.deepEqual(await keys('zh-CN'), await keys('en'));
+  for (const [scope, keys] of Object.entries({
+    modals: ['computeCardHint', 'pairCardHint'], shell: ['onboardingPaused', 'resumeOnboarding', 'dismissOnboarding'],
+    settings: ['reopenOnboarding'],
+  })) {
+    const messages = async lang => (await import(new URL('../src/i18n/' + scope + '/' + lang + '.ts', import.meta.url))).default;
+    const zh = await messages('zh-CN'), en = await messages('en');
+    assert.deepEqual(Object.keys(zh).sort(), Object.keys(en).sort());
+    for (const key of keys) {
+      assert.ok(zh[key]?.trim() && en[key]?.trim(), key);
+      assert.notEqual(zh[key], en[key]);
+      assert.deepEqual(zh[key].match(/\{\w+\}/g), en[key].match(/\{\w+\}/g));
+    }
   }
   for (const view of ['views/OnboardingModal', 'views/PairModal', 'views/CommanderView', 'DesktopBoard', 'MobileHome'])
     assert.doesNotMatch(await source(view + '.tsx'), /border(?:-left|-inline-start|Left)\s*:/i);

@@ -1,10 +1,169 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
-import { apiUrl, i18n, moduleUrl, typesUrl } from './load.mjs';
+import { readdir, readFile } from 'node:fs/promises';
+import postcss from 'postcss';
+import { apiUrl, i18n, localeUrl, moduleUrl, typesUrl } from './load.mjs';
 
 const setupApi = await import(await moduleUrl('views/setupApi.ts', { '../api': apiUrl }));
 const source = path => readFile(new URL('../src/' + path, import.meta.url), 'utf8');
+
+function props(css, selector) {
+  const result = {};
+  css.walkRules(rule => {
+    if (rule.selectors.includes(selector)) rule.walkDecls(d => { result[d.prop] = d.value.trim(); });
+  });
+  return result;
+}
+
+test('zero-specificity reset yields to padded controls and legible primary actions in all themes', async () => {
+  assert.match(await source('App.tsx'), /import '\.\/style\.css';\s*import '\.\/controls\.css';\s*import '\.\/shellActions\.css';/);
+  const styles = postcss.parse(await source('style.css'));
+  const controls = postcss.parse(await source('controls.css'));
+  const reset = props(styles, ':where(button)');
+  assert.equal(reset.padding, '0');
+  assert.equal(reset.background, 'transparent');
+  assert.equal(reset.gap, '6px');
+  styles.walkRules(rule => {
+    if (rule.selectors.includes('button')) rule.walkDecls(d =>
+      assert.doesNotMatch(d.prop, /^(?:background|color|padding|border|font)\b/, rule.selector));
+  });
+  const selector = ':where(.panel,.notice,dialog,.peer-pair,.theme-page,.onboarding-banner) :where(button:not(.theme-dot,.preset-card),.file-button)';
+  const base = props(controls, selector);
+  assert.equal(base['min-height'], '36px');
+  assert.equal(base.padding, '0 14px');
+  assert.equal(base.background, 'var(--btn-bg)');
+  assert.equal(base.border, '1px solid var(--btn-border)');
+  assert.equal(base['clip-path'], 'none');
+  assert.equal(base['border-radius'], 'var(--ctrl-radius)');
+  assert.equal(base['outline-offset'], '2px');
+  assert.equal(props(styles, ':is(button,input,textarea,select):focus-visible')['outline-offset'], '-3px');
+  assert.equal(props(styles, '.mast .eyebrow').color, '#ffe6f5');
+  const page = postcss.parse(await source('views/theme.css'));
+  const eyebrow = props(page, '.page-heading .eyebrow').color ?? props(styles, '.page-heading .eyebrow').color
+    ?? props(styles, '.eyebrow').color;
+  assert.equal(eyebrow, 'var(--muted)');
+  assert.equal(props(controls, '.primary').color, 'var(--btn-primary-ink)');
+  assert.equal(props(controls, '.primary').background, 'var(--accent)');
+  assert.equal(props(controls, ':root')['--danger'], 'var(--bad)');
+  const light = props(controls, ':root[data-theme=light]');
+  assert.equal(light['--bad'], '#b4235a');
+  assert.equal(light['--warn'], '#9a5a08');
+  const badge = props(postcss.parse(await source('views/update.css')), '.inbox-badge');
+  assert.equal(badge.background, 'var(--warn)');
+  assert.equal(badge.color, 'var(--warn-ink)');
+  const luminance = hex => {
+    if (hex.length === 4) hex = hex.replace(/[0-9a-f]/gi, '$&$&');
+    const [r, g, b] = hex.slice(1).match(/../g).map(channel => {
+      const v = parseInt(channel, 16) / 255;
+      return v <= .04045 ? v / 12.92 : ((v + .055) / 1.055) ** 2.4;
+    });
+    return .2126 * r + .7152 * g + .0722 * b;
+  };
+  for (const theme of ['dark', 'light', 'geek']) {
+    const root = ':root[data-theme=' + theme + ']';
+    const tokens = { ...props(styles, ':root'), ...props(styles, root), ...props(controls, ':root'), ...props(controls, root) };
+    assert.equal(tokens['--ctrl-radius'], theme === 'geek' ? '5px' : '9px');
+    assert.equal(tokens['--dialog-radius'], theme === 'geek' ? '8px' : '14px');
+    for (const [ink, fill] of [['--btn-primary-ink', '--accent'], ['--ink', '--btn-bg'], ['--ink', '--btn-bg-hover'],
+      ['--warn-ink', '--warn'], ['--bad', '--card'], ['--warn', '--card'], ['--muted', '--bg']]) {
+      const [a, b] = [ink, fill].map(name => luminance(tokens[name].replace(/var\((--[\w-]+)\)/, (_, key) => tokens[key])) + .05);
+      assert.ok(Math.max(a, b) / Math.min(a, b) >= 4.5, [theme, ink, fill].join(' '));
+    }
+  }
+});
+
+test('quiet onboarding actions have a visible rest state and sidebar hover excludes the current page', async () => {
+  const tour = postcss.parse(await source('views/onboarding.css'));
+  const ghost = props(tour, '.ghost');
+  assert.equal(ghost.border, '1px solid color-mix(in srgb,var(--hair) 72%,transparent)');
+  assert.equal(ghost.background, 'color-mix(in srgb,var(--ink) 5%,transparent)');
+  assert.equal(props(tour, '.ghost:hover:not(:disabled)')['border-color'], 'var(--btn-border-hover)');
+  const theme = postcss.parse(await source('views/theme.css'));
+  assert.equal(props(theme, '.settings-sidebar>a').border, '1px solid transparent');
+  const current = props(theme, '.settings-sidebar>a[aria-current=page]');
+  assert.equal(current.background, 'var(--card)');
+  assert.equal(current['border-color'], 'color-mix(in srgb,var(--accent) 42%,var(--hair))');
+  assert.equal(props(theme, '.settings-sidebar>a:not([aria-current=page]):is(:hover,:focus-visible)').background,
+    'color-mix(in srgb,var(--ink) 7%,transparent)');
+});
+
+test('shell and topology controls retain their own surfaces and hit targets after visiting Settings', async () => {
+  const style = postcss.parse(await source('style.css'));
+  assert.match(props(style, '.chip').background, /var\(--unit,\s*var\(--accent\)\)/);
+  assert.equal(props(style, '.unit-copy :is(button,a,input,textarea,select,[contenteditable])')['pointer-events'], 'auto');
+  assert.equal(props(style, 'input:is([type=checkbox],[type=radio])')['clip-path'], 'none');
+  const controls = postcss.parse(await source('controls.css'));
+  const standalone = controls.nodes.find(rule => rule.selector?.includes('.hub-connection button'));
+  for (const target of ['main>.row.wrap>button', '.empty-note>button', '.approval-jump']) assert.ok(standalone.selector.includes(target));
+  assert.equal(standalone.nodes.find(d => d.prop === 'background').value, 'var(--btn-bg)');
+  assert.equal(props(controls, '.approval-jump')['align-self'], 'flex-start');
+  assert.equal(props(postcss.parse(await source('views/hubConnection.css')), '.hub-connection button')['white-space'], 'nowrap');
+  const theme = postcss.parse(await source('views/theme.css'));
+  theme.walkRules(rule => rule.selectors.forEach(s => assert.doesNotMatch(s, /^\.mission-pill\b/)));
+  assert.equal(props(theme, '.preview-bust img')['object-fit'], 'contain');
+  assert.equal(props(theme, '.preset-card')['white-space'], 'normal');
+});
+
+test('Commander widgets stay horizontal and only direct dock forms receive composer geometry', async () => {
+  const css = postcss.parse(await source('ops.css'));
+  const mini = props(css, 'button.war-mini-btn');
+  assert.equal(mini.background, 'var(--btn-bg)');
+  assert.equal(mini.border, '1px solid var(--btn-border)');
+  assert.equal(mini['min-height'], '28px');
+  assert.equal(mini['clip-path'], 'none');
+  assert.equal(mini['outline-offset'], '2px');
+  assert.equal(props(css, '.commander :is(input,button):focus-visible')['outline-offset'], undefined);
+  for (const s of ['.cmd-hero', '.cmd-quota', '.cmd-actions', '.cmd-chat > .conversation-header'])
+    assert.equal(props(css, s)['flex-wrap'], 'wrap', s);
+  assert.equal(props(css, '.cmd-quota button')['white-space'], 'nowrap');
+  assert.equal(props(css, '.cmd-quota button').flex, 'none');
+  assert.equal(props(css, '.cmd-chat')['container-type'], 'inline-size');
+  assert.equal(props(css, '.cmd-chat .approval')['align-items'], 'stretch');
+  assert.equal(props(css, '.cmd-ctx-form button[type=submit]').width, 'auto');
+  css.walkRules(rule => assert.doesNotMatch(rule.selector, /\.cmd-chat\s+form\b/));
+  assert.equal(props(css, '.cmd-dock > form').display, 'flex');
+  assert.equal(props(css, '.cmd-dock > form .cmd-input-wrap')['flex-basis'], '100%');
+  const short = css.nodes.find(n => n.name === 'media' && n.params === '(max-height:560px)');
+  for (const rule of [props(short, '.cmd-dock > form'), props(css, 'html.is-vv-kbd .cmd-dock > form')]) {
+    assert.equal(rule.position, 'static');
+    assert.equal(rule.contain, 'layout');
+  }
+  assert.equal(props(css, '.cmd-alert').padding, '7px 12px');
+  assert.equal(props(css, '.cmd-project select')['line-height'], '1.3');
+});
+
+test('mobile Drop shares all host switch tokens and can truncate long device names', async () => {
+  const ops = postcss.parse(await source('ops.css'));
+  for (const key of ['--host-fill', '--host-ink', '--host-ring', '--host-live']) {
+    assert.ok(props(ops, '.drop-controls')[key]);
+    assert.equal(props(ops, '.drop-controls')[key], props(ops, '.cmd-host-row')[key]);
+    for (const theme of ['light', 'geek']) assert.ok(props(ops, ':root[data-theme=' + theme + '] :is(.cmd-host-row,.drop-controls)')[key]);
+  }
+  assert.match(await source('views/DropView.tsx'), /<SegmentedSwitch kind="host"[^]*?<span title=\{row.name\}>\{row.name\}<\/span>[^]*?<\/SegmentedSwitch>/);
+  assert.equal(props(ops, '.cmd-host-switch button > span')['text-overflow'], 'ellipsis');
+  assert.equal(props(ops, '.mobile-drop-deck .btn-refresh')['min-height'], '40px');
+});
+
+test('shared form styles gate dialogs and settings, but never block the topology layouts', async ctx => {
+  const { withScope } = await import(await localeUrl(src => src.replace("import('../formControls.css')",
+    "Promise.reject(new Error('form CSS unavailable'))")));
+  globalThis.document = {};
+  ctx.after(() => { delete globalThis.document; });
+  for (const scope of ['board', 'mesh']) assert.equal(await withScope(scope, Promise.resolve(scope)), scope);
+  for (const scope of ['modals', 'settings']) await assert.rejects(withScope(scope, Promise.resolve()), /form CSS unavailable/);
+  const css = postcss.parse(await source('formControls.css'));
+  const dialog = css.nodes.find(rule => rule.selector === 'dialog');
+  assert.equal(dialog.nodes.find(d => d.prop === 'clip-path').value, 'none');
+  assert.equal(dialog.nodes.find(d => d.prop === 'border-radius').value, 'var(--dialog-radius)');
+});
+
+test('UI styles and inline declarations contain no left accent strips', async () => {
+  for (const file of await readdir(new URL('../src/', import.meta.url), { recursive: true })) {
+    if (!/\.(css|tsx)$/.test(file)) continue;
+    const text = await source(file);
+    assert.doesNotMatch(text, /border(?:-left|-inline-start|Left|InlineStart)|\binset\s+[1-9][\d.]*\w+\s+0\b/i, file);
+  }
+});
 
 test('settings split setup and visuals without losing diagnostics, rescans, or mutations', async () => {
   const theme = await source('views/ThemeView.tsx');
@@ -39,7 +198,8 @@ test('new and legacy hash routes open the right settings section; first-run pers
     assert.equal(tabFromHash(hash), 'theme');
     assert.equal(settingsSectionFromHash(hash), section);
   }
-  const { hasCompletedOnboarding, markOnboardingCompleted, ONBOARDING_STORAGE_KEY } = await import(await moduleUrl('onboarding.ts'));
+  const { hasCompletedOnboarding, markOnboardingCompleted, clearOnboardingCompleted,
+    ONBOARDING_STORAGE_KEY } = await import(await moduleUrl('onboarding.ts'));
   const data = new Map();
   const before = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
   t.after(() => {
@@ -47,16 +207,20 @@ test('new and legacy hash routes open the right settings section; first-run pers
     else delete globalThis.localStorage;
   });
   Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
-    getItem: key => data.get(key), setItem: (key, value) => data.set(key, value),
+    getItem: key => data.get(key), setItem: (key, value) => data.set(key, value), removeItem: key => data.delete(key),
   } });
   assert.equal(ONBOARDING_STORAGE_KEY, 'hyperade-onboarded-v1');
   assert.equal(hasCompletedOnboarding(), false);
   markOnboardingCompleted();
   assert.equal(data.get(ONBOARDING_STORAGE_KEY), '1');
   assert.equal(hasCompletedOnboarding(), true);
+  clearOnboardingCompleted();
+  assert.equal(data.has(ONBOARDING_STORAGE_KEY), false);
+  assert.equal(hasCompletedOnboarding(), false);
   Object.defineProperty(globalThis, 'localStorage', { configurable: true, get() { throw new Error('blocked'); } });
   assert.equal(hasCompletedOnboarding(), false);
   assert.doesNotThrow(markOnboardingCompleted);
+  assert.doesNotThrow(clearOnboardingCompleted);
   const app = await source('App.tsx');
   assert.match(app, /state\.mesh\?\.local_setup === true[\s\S]+const canAdd = ready && localSetup && !demo && !switching/);
   assert.match(app, /\{canAdd && <div class="add-menu-wrap"/);
@@ -64,6 +228,7 @@ test('new and legacy hash routes open the right settings section; first-run pers
   assert.match(app, /canAdd && <>\s*\{!onboarded && <OnboardingModal/);
   assert.match(app, /\(event.ctrlKey \|\| event.metaKey\)[\s\S]+event.key === ','[\s\S]+openSettings\(\)/);
   assert.match(app, /onAddPeripheral: openExtensionSetup[\s\S]+\[t\('addPlugin'\), setupActions.onAddPeripheral\]/);
+  assert.match(await source('views/ThemeView.tsx'), /section === 'general' && <>[^]*?canAdd && onReopenOnboarding && <button type="button" onClick=\{onReopenOnboarding\}>\{t\('reopenOnboarding'\)\}/);
 });
 
 test('setup, host pairing and mobile toggles call the local API with the correct verbs and bodies', async t => {

@@ -1,6 +1,6 @@
 /* Lazy-loaded styles for Colab ephemeral invite & controlled compute proxy modals (zero Left Accent Border) */
 .ephem-grid{display:grid;grid-template-columns:1fr 120px;gap:8px}
-.ephem-badge{display:inline-flex;align-items:center;gap:5px;padding:3px 9px;background:color-mix(in srgb,#ffba6b 20%,var(--card));color:#ffba6b;font:700 10px/1.3 var(--mono);clip-path:var(--chamfer-4)}
+.ephem-badge{display:inline-flex;align-items:center;gap:5px;padding:3px 9px;background:var(--card);color:var(--warn);font:700 10px/1.3 var(--mono);clip-path:var(--chamfer-4)}
 .ephem-badge.ok{background:color-mix(in srgb,var(--mint-ink) 18%,var(--card));color:var(--mint-ink)}
 .ephem-code-box{display:flex;flex-direction:column;gap:7px;padding:10px 12px;background:var(--card);clip-path:var(--chamfer-6)}
 .ephem-code-head{display:flex;align-items:center;justify-content:space-between;gap:10px;font:700 10px/1.3 var(--mono);letter-spacing:.4px;color:var(--muted)}
@@ -22,10 +22,9 @@
 .ephem-kv-row small{grid-column:1 / -1;font:700 10px/1.2 var(--mono);color:var(--muted)}
 .ephem-kv-val{font:500 11px/1.4 var(--mono);color:var(--ink);overflow-wrap:anywhere;user-select:all}
 .ssh-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px}
-.ssh-node{display:flex;flex-direction:column;gap:8px;padding:10px 12px;background:var(--card);border:1px solid var(--hair);clip-path:var(--chamfer-6)}
+.ssh-node{display:flex;flex-direction:column;gap:8px;padding:10px 12px;background:var(--card);border:1px solid var(--hair);border-radius:var(--ctrl-radius);clip-path:none}
 .ssh-node-meta{font:500 11px/1.35 var(--mono);color:var(--muted);overflow-wrap:anywhere}
 .ssh-check{display:flex;align-items:center;gap:7px;font-size:12px;color:var(--ink);cursor:pointer}
 .ssh-check input{margin:0;flex:none}
-:root[data-theme=light] .ephem-badge{color:#9a5a08}
 :root[data-theme=light] .ephem-badge.ok{color:#0f6e56;background:rgba(15,110,86,.12)}
 @media(max-width:600px){.ephem-grid,.ssh-grid{grid-template-columns:1fr}}
