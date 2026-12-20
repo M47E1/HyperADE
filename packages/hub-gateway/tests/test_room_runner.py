@@ -179,6 +179,37 @@ class RoomRunnerTests(unittest.TestCase):
         return self.api("POST", "/mcp/" + operation, args, status,
                         headers={HEADER: env["HYPERADE_ROOM_TOKEN"]}, auth=False)
 
+    def test_read_only_seat_policy_dispatch_and_audit(self):
+        self.app.health.return_value["adapters"]["codex"]["policy_support"] = {"read_only": "enforced"}
+        seat, = self.room(READER)
+        self.assertEqual((seat["execution_policy"], seat["policy_enforcement"]), ("read_only", "enforced"))
+        self.send()
+        call = self.call_for(seat)
+        self.assertEqual(call[0]["execution_policy"], "read_only")
+        self.finish(call)
+        updated = self.seat(seat, permission_tier="plan")
+        self.assertEqual((updated["execution_policy"], updated["policy_enforcement"]), ("read_only", "enforced"))
+
+    @unittest.skipUnless(shutil.which("git"), "Git required")
+    def test_auto_edit_and_full_access_are_scoped_to_the_seat(self):
+        repository(self.repo)
+        self.app.data_dir = self.root
+        self.app.health.return_value["adapters"]["codex"]["policy_support"] = {
+            "workspace_auto": "enforced", "full_access": "enforced"}
+        self.app.worktrees.side_effect = lambda aid, workspace_id, action, **kw: (
+            list_worktrees(Path(self.catalog[workspace_id]), self.root) if action == "list"
+            else self.worktrees(aid, workspace_id, action, **kw))
+        seat, = self.room(dict(LOCAL, permission_tier="auto_edit"))
+        self.send()
+        first = self.call_for(seat)
+        self.assertNotEqual(first[0]["workspace_id"], "source")
+        self.assertEqual(first[0]["execution_policy"], "workspace_auto")
+        self.finish(first)
+        seat = self.seat(seat, permission_tier="full_access")
+        self.assertEqual(seat["execution_policy"], "full_access")
+        self.send()
+        self.assertEqual(self.call_for(seat)[0]["execution_policy"], "full_access")
+
     def test_room_local_capability_lifetime_epoch_and_wire_isolation(self):
         a, b = self.room(READER, SECOND, mode="independent")
         self.send("user " + "rmtok-" + "a" * 64)

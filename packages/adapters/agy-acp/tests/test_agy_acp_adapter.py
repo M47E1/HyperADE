@@ -296,9 +296,23 @@ class AcpTests(AdapterContractMixin, unittest.TestCase):
         opted_in = AgyAcpAdapter(exe=str(Path(sys.executable).resolve()), app_data_dir=self.root, spawn=self.fake.spawn,
                                  skip_permissions=True)
         self.addCleanup(opted_in.close)
+        path = Path(__file__).parents[3] / "protocol/fixtures/execution_policy.json"
+        spec = json.loads(path.read_text("utf-8"))["adapters"]["agy-acp"]
+        self.assertEqual(adapter.policy_support, spec["policy_support"])
+        self.assertEqual(opted_in.health()["policy_support"], spec["policy_support"] | spec["skip_permissions"])
         self.assertNotIn("--dangerously-skip-permissions", adapter.client.argv)
         opted_in.client.connection()
         self.assertEqual(self.fake.argv[0][-1], "--dangerously-skip-permissions")
+
+    def test_set_mode_method_not_found_still_prompts(self):
+        adapter = self.make_adapter()
+        path = Path(__file__).parents[3] / "protocol/fixtures/execution_policy.json"
+        spec = json.loads(path.read_text("utf-8"))["adapters"]["agy-acp"]
+        for policy, rpc in spec["rpc"].items():
+            tid = adapter.start_turn(TurnRequest("test", execution_policy=policy))["thread_id"]
+            calls = [m["params"] for m in self.fake.received
+                     if m.get("method") == "session/set_mode" and m["params"]["sessionId"] == tid]
+            self.assertEqual(calls, [{"sessionId": tid, "modeId": rpc["mode_role"]}] if rpc else [])
 
     def test_delegates_to_common_acp_and_keeps_native_history(self):
         from hyperade_adapter_agy_acp.store import TranscriptStore

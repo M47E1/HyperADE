@@ -1424,6 +1424,25 @@ class StateRoutes(unittest.TestCase):
             hub.log.add(turn("completed", turn_id="b"))
             self.assertEqual(self.tasks()[0]["state"], "DONE")
 
+    def test_restart_steer_projects_policy_without_changing_wire_receipt(self):
+        node = Mock()
+        adapters = {aid: {"policy_support": {"default": "enforced", "read_only": "enforced"}}
+                    for aid in ("claude-code", "agy-acp")}
+        with self.hub(node, adapters=adapters):
+            for aid, policy in (("claude-code", "default"), ("agy-acp", "read_only")):
+                base = f"/api/nodes/local/agents/{aid}"
+                fields = {} if policy == "default" else {"execution_policy": policy}
+                node.return_value = reply(dict(thread_id="thread", turn_id="a"))
+                self.api("POST", base + "/turns", dict(prompt="review", **fields))
+                before, = self.tasks("?adapter_id=" + aid)
+                restart = dict(ok=True, mode="restart", thread_id="thread", turn_id="b", **fields)
+                node.return_value = reply(restart)
+                self.assertEqual(self.api("POST", base + "/threads/thread/steer", {"text": "again"}), restart)
+                after, = self.tasks("?adapter_id=" + aid)
+                self.assertEqual((before["turn_count"], after["turn_count"]), (1, 2))
+                for row in (before, after):
+                    self.assertEqual((row["execution_policy"], row["policy_enforcement"]), (policy, "enforced"))
+
     def test_only_restart_steer_counts_as_a_new_turn(self):
         node = Mock(return_value=reply({"ok": True, "mode": "native"}))
         with self.hub(node) as hub:

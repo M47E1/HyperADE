@@ -51,6 +51,7 @@ from . import __version__, automations
 from .access import extract_access_jwt
 from .approvals import APPROVAL_LIMIT, APPROVALS_PREFIX, handle_approval_route
 from .assets import THEME_LIMIT, THEME_TYPES, serve_theme
+from .auth_tiers import FULL_ACCESS_TURN
 from .demo import DemoNode
 from .ephemeral import (COMPUTE_METHODS, COMPUTE_ROUTE, EPHEMERAL_EXEC_ROUTE, INVITE,
                         QUICK_TUNNEL, REVERSE_ROUTES, WORKER, EphemeralNode)
@@ -796,7 +797,7 @@ class Handler(BaseHTTPRequestHandler):
                 scoped = candidate
             if room_route:
                 return self._send(handle_rooms(self, hub, path, url, epoch=epoch,
-                                               owner_on_loopback=loop and self._primary_local(peer)))
+                                               owner_on_loopback=loop and scoped is None and self._direct_desktop(peer)))
             if management:
                 return self._send(automations.handle_management(self, hub, path, url, scoped=scoped, epoch=epoch))
             if made:
@@ -947,7 +948,10 @@ class Handler(BaseHTTPRequestHandler):
                           or path.startswith(APPROVALS_PREFIX + "/") and path.endswith("/respond")):
                 owner = self._direct_desktop(peer)
             try:
+                direct = (method == FULL_ACCESS_TURN.method and path.endswith(FULL_ACCESS_TURN.path)
+                          and loop and scoped is None and self._direct_desktop(peer))
                 return self._dispatch(method, path, url, scoped=scoped, owner_on_loopback=owner,
+                                      direct_loopback_owner=direct,
                                       git_body=git_body, export_body=export_body, sl_match=sl_match, epoch=epoch,
                                       local_desktop=desktop_route and loop and scoped is None and self._primary_local(peer),
                                       access_exp=access_exp, access_clock=access.clock if access is not None else None)
@@ -1067,7 +1071,7 @@ class Handler(BaseHTTPRequestHandler):
         return self._send(result)
 
     def _dispatch(self, method, path, url, *, scoped=None, owner_on_loopback=False, local_desktop=False, git_body=None,
-                  export_body=None, sl_match=None, access_exp=None, access_clock=None, epoch=None):
+                  export_body=None, sl_match=None, access_exp=None, access_clock=None, epoch=None, direct_loopback_owner=False):
         hub = self.server.gateway
         if self.command == "HEAD" and path.startswith("/api/") and path != "/api/health":
             return self._deny(405, "method_not_allowed")
@@ -1345,6 +1349,7 @@ class Handler(BaseHTTPRequestHandler):
             if export:
                 return self._export(parts[3], node, target, **export)
             result = self._forward(parts[3], node, method, target, local_desktop=local_desktop,
+                                   direct_loopback_owner=direct_loopback_owner,
                                    git_body=git_body, epoch=epoch, owner_on_loopback=owner_on_loopback)
         except (OSError, http.client.HTTPException):
             return self._deny(502, "node_transport_failed")
@@ -1370,7 +1375,7 @@ class Handler(BaseHTTPRequestHandler):
                           "X-Content-Type-Options": "nosniff"}, content))
 
     def _forward(self, node_id, node, method, target, *, local_desktop=False, git_body=None, epoch=None,
-                 owner_on_loopback=False):
+                 owner_on_loopback=False, direct_loopback_owner=False):
         hub = self.server.gateway
         is_write = method != "GET"
         allow_demo = isinstance(node, DemoNode)
@@ -1447,7 +1452,8 @@ class Handler(BaseHTTPRequestHandler):
                     reject_room_fields(object_body(body))
             if method == "POST" and re.fullmatch(PREFIX + r"/agents/[^/]+/(turns|threads/[^/]+/(approve|steer))", target):
                 return hub.task_request(node_id, node, target, headers, body, expected_epoch=epoch,
-                                        owner_on_loopback=owner_on_loopback)
+                                        owner_on_loopback=owner_on_loopback,
+                                        direct_loopback_owner=direct_loopback_owner)
             if is_write:
                 with hub.write_scope(expected_epoch=epoch, allow_demo=allow_demo):
                     hub._ensure_node(node_id, node)

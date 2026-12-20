@@ -7,7 +7,6 @@ import subprocess
 from collections import OrderedDict
 from copy import deepcopy
 from datetime import datetime, timezone
-from functools import partial
 from pathlib import Path
 from threading import Condition, Lock, Thread
 from time import monotonic
@@ -15,6 +14,7 @@ from typing import ClassVar
 from uuid import uuid4
 
 from hyperade_adapter_base import (
+    EXECUTION_POLICIES,
     AdapterError,
     EventHub,
     IdempotencyLedger,
@@ -143,6 +143,7 @@ def _delta_payloads(params):
 
 class CodexAdapter:
     id = "codex"
+    policy_support = dict.fromkeys(EXECUTION_POLICIES, "enforced")
     display_name = "Codex"
     capabilities: ClassVar[dict[str, bool]] = {
         "steer": True, "approvals": True, "media": True, "models": True, "workspaces": True,
@@ -153,8 +154,8 @@ class CodexAdapter:
         self.exe = find_cli("codex", exe)
         self.home = Path(codex_home or os.environ.get("CODEX_HOME") or Path.home() / ".codex")
         self.spawn, self.timeout = spawn or subprocess.Popen, timeout
-        if codex_home is not None:
-            self.spawn = partial(self.spawn, env=dict(os.environ, CODEX_HOME=str(self.home.absolute())))
+        self._home_env = (("CODEX_HOME", str(self.home.absolute())),) if codex_home is not None else ()
+        self._pool = {}
         self.conn, self.closed = None, False
         self.connect_lock, self.state_lock, self.submit_lock = Lock(), Condition(Lock()), Lock()
         self.events, self.ledger = EventHub(node_id, self.id), IdempotencyLedger()
@@ -169,6 +170,14 @@ class CodexAdapter:
         self.register_workspace = self.workspaces.register
         self.unregister_workspace = self.workspaces.unregister
 
+    def _detach_connections(self):
+        connections = list(self._pool.values())
+        self._pool.clear()
+        if self.conn:
+            connections.append(self.conn)
+            self.conn = None
+        return connections
+
     def refresh_executable(self, explicit=UNCHANGED, *, before_apply=None):
         with self.submit_lock, self.connect_lock:
             with self.state_lock:
@@ -178,13 +187,13 @@ class CodexAdapter:
                 exe = find_cli("codex", value)
                 if before_apply is not None:
                     before_apply()
-                conn = None
+                connections = ()
                 if exe != self.exe:
-                    conn, self.conn = self.conn, None
+                    connections = self._detach_connections()
                     self.model_cache = None
                     self._invalidate()
                 self.exe, self._explicit_exe = exe, value
-            if conn:
+            for conn in connections:
                 conn.close()
             return True
 
@@ -215,30 +224,39 @@ class CodexAdapter:
         return receipt(self.id, started, LOGIN, "Codex 尚未登录，请运行 codex login")
 
     def health(self):
-        conn = self.conn
-        return {"adapter_id": self.id, "steer_mode": "native",
+        connections = (self.conn, *self._pool.values())
+        return {"adapter_id": self.id, "steer_mode": "native", "policy_support": self.policy_support.copy(),
                 "online": bool(not self.closed and self.exe and os.path.isfile(self.exe)),
-                "connected": bool(not self.closed and conn and conn.ready and conn.alive)}
+                "connected": not self.closed and any(c and c.ready and c.alive for c in connections)}
 
-    def _connection(self, *, deadline=None):
+    def _connection(self, *, deadline=None, policy="default", worktree_env=()):
         if not (self.connect_lock.acquire() if deadline is None else
                 acquire_probe_lock(self.connect_lock, deadline - monotonic())):
             raise AdapterError(504, "timed_out", "Codex connection is busy")
         try:
-            if self.closed or not launch_executable(self.exe, self._explicit_exe):
+            exe = launch_executable(self.exe, self._explicit_exe)
+            if self.closed or not exe:
                 raise AdapterError(503, "offline", "Codex is not available")
-            if self.conn and not self.conn.alive:
-                self.conn.close()
-                self.conn = None
-            if self.conn is None:
-                exe = launch_executable(self.exe, self._explicit_exe)
-                if not exe:
-                    raise AdapterError(503, "offline", "Codex executable is no longer a plain local file")
-                check_probe_cancelled()
-                self.conn = RpcConnection.connect(
-                    exe, self.spawn, self._message, self._lost, self.timeout, deadline=deadline)
-                Thread(target=self._discover_models, args=(self.conn,), daemon=True).start()
-            return self.conn
+            key = policy, worktree_env
+            resident = key == ("default", ())
+            with self.state_lock:
+                conn = self.conn if resident else self._pool.get(key)
+            if conn and conn.alive:
+                return conn
+            if conn:
+                conn.close()
+            check_probe_cancelled()
+            conn = RpcConnection.connect(exe, self.spawn, self._message, self._lost, self.timeout,
+                                         deadline=deadline, policy=policy, extra_env=self._home_env + worktree_env)
+            with self.state_lock:
+                if not conn.alive:
+                    raise AdapterError(503, "disconnected", "Codex connection lost")
+                if resident:
+                    self.conn = conn
+                    Thread(target=self._discover_models, args=(conn,), daemon=True).start()
+                else:
+                    self._pool[key] = conn
+            return conn
         finally:
             self.connect_lock.release()
 
@@ -274,7 +292,7 @@ class CodexAdapter:
                 if self.conn is conn and not self.closed:
                     self.model_cache = model_catalog(models, default)
 
-    def list_workspaces(self):
+    def list_workspaces(self, *, _conn=None):
         with self.state_lock:
             sources = [_workspace_rows([*self.roots, *self.thread_roots])]
         explicit = {os.path.normcase(os.path.normpath(p)): p for p in self.roots}
@@ -293,7 +311,7 @@ class CodexAdapter:
                             sources.append(_workspace_rows(items, use_row_id=False))
         except (OSError, ValueError):
             pass
-        conn = self.conn
+        conn = _conn or self.conn
         if not self.closed and conn and conn.ready and conn.alive:
             try:
                 result = conn.call("project/list", {}, best_effort=True)
@@ -473,16 +491,19 @@ class CodexAdapter:
                 return dict(previous)
             params = {}
             with self.state_lock:
-                if req.thread_id and (current := self.active.get(req.thread_id)) and (req.room_mcp or current[0].room):
-                    raise AdapterError(409, "thread_busy", "Thread already has a turn")
+                if req.thread_id and (current := self.active.get(req.thread_id)):
+                    key = req.execution_policy, req.worktree_env
+                    owner = self.conn if key == ("default", ()) else self._pool.get(key)
+                    if req.room_mcp or current[0] is not owner:
+                        raise AdapterError(409, "thread_busy", "Thread already has a turn on another connection")
                 # The terminal revokes the capability immediately, but the CLI may still
                 # be flushing its transcript. Never resume from the previous snapshot.
                 if req.room_mcp and req.thread_id and not self.state_lock.wait_for(
                         lambda: all(c.room.thread != req.thread_id for c in self._rooms), self.timeout):
                     raise AdapterError(409, "thread_busy", "Previous Room process is still exiting")
-            conn = None if req.room_mcp else self._connection()
+            conn = None if req.room_mcp else self._connection(policy=req.execution_policy, worktree_env=req.worktree_env)
             if req.workspace_id is not None:
-                for workspace in self.list_workspaces():
+                for workspace in self.list_workspaces(_conn=conn):
                     if req.workspace_id in (workspace["id"], workspace["path"]):
                         params["cwd"] = workspace["path"]
                         break
@@ -502,7 +523,8 @@ class CodexAdapter:
             raise AdapterError(503, "offline", "Codex is not available")
         room = RoomLink(self._homes.prepare(req.room_mcp, cwd, req.thread_id))
         try:
-            conn = RpcConnection.connect(exe, self.spawn, self._message, self._lost, self.timeout, room=room)
+            conn = RpcConnection.connect(exe, self.spawn, self._message, self._lost, self.timeout, room=room,
+                                         policy=req.execution_policy, extra_env=req.worktree_env)
         except BaseException as exc:
             self._homes.release(room.process)
             if isinstance(exc, (ValueError, OSError, RuntimeError)):
@@ -787,6 +809,11 @@ class CodexAdapter:
 
     def _lost(self, conn, code):
         with self.state_lock:
+            if self.conn is conn:
+                self.conn = None
+            for key, pooled in list(self._pool.items()):
+                if pooled is conn:
+                    del self._pool[key]
             if conn in self._rooms:
                 self._rooms.remove(conn)
                 self._homes.release(conn.room.process, conn.room.thread)
@@ -810,14 +837,11 @@ class CodexAdapter:
                 if self.closed:
                     return
                 self.closed = True
-                rooms = list(self._rooms)
+                connections = self._detach_connections() + list(self._rooms)
                 self.active.clear()
                 self.turn_items.clear()
                 self.approvals.clear()
-            if self.conn:
-                self.conn.close()
-                self.conn = None
-            for conn in rooms:
+            for conn in connections:
                 conn.close()
             self._homes.close()
             self.events.close()

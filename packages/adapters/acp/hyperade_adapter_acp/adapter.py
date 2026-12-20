@@ -9,7 +9,7 @@ from time import monotonic, time
 from typing import ClassVar
 from uuid import uuid4
 
-from hyperade_adapter_base import AdapterError, EventHub, IdempotencyLedger, TurnRequest, normalize_turn_request
+from hyperade_adapter_base import EXECUTION_POLICIES, AdapterError, EventHub, IdempotencyLedger, TurnRequest, normalize_turn_request
 from hyperade_adapter_base.blocks import TurnBlocks, output_text
 from hyperade_adapter_base.discovery import UNCHANGED, discover_cli as find_cli, plain_executable
 from hyperade_adapter_base.probe import LOGIN, READY, login_required, missing, probe_error, receipt, stop_probe_on
@@ -19,9 +19,14 @@ from hyperade_adapter_base.models import curated_models, model_catalog, model_ro
 from hyperade_adapter_base.workspaces import WorkspaceCatalog
 from hyperade_protocol import validate_adapter_id
 
+from .permissions import permission_action
 from .transport import UNCERTAIN, AcpClient
 
 UPDATES = {"agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update"}
+_MODES = {
+    "claude-acp": {"read_only": "plan", "workspace_auto": "acceptEdits", "full_access": "bypassPermissions"},
+    "agy-acp": {p: p for p in EXECUTION_POLICIES if p != "default"},
+}
 
 
 def _probe_client(aid, client, timeout):
@@ -87,6 +92,9 @@ class _ActiveTurn:
     model: str | None
     effort: str | None
     blocks: TurnBlocks
+    execution_policy: str
+    workspace_root: Path
+    worktree_env: tuple = field(repr=False)
     parts: list[str] = field(default_factory=list)
     kinds: dict[str, str] = field(default_factory=dict)
     changes: dict[str, dict[str, str]] = field(default_factory=dict)
@@ -145,6 +153,11 @@ class AcpAdapter:
             data_dir or adapter_data(node_id, self.id), workspace_roots)
         self.local_store = self.store if history_store is None else None
         self.capabilities = dict(type(self).capabilities, approvals=skip_permissions is not True)
+        self.policy_support = (dict.fromkeys(EXECUTION_POLICIES, "enforced") if self.id in _MODES else
+                               dict(default="enforced", read_only="prompt_only", workspace_auto="prompt_only",
+                                    full_access="unsupported"))
+        if skip_permissions:
+            self.policy_support["read_only"] = "prompt_only"
         self.permissions = {}
         self.client = AcpClient([self.exe, *cli_args], self._update, spawn=spawn, timeout=timeout, explicit=exe,
                                 on_lost=self._lost, on_permission=self._permission)
@@ -172,16 +185,15 @@ class AcpAdapter:
                 exe = find_cli(name, value, windows_suffixes=suffixes)
                 if before_apply is not None:
                     before_apply()
+                connections = {}
                 if exe != self.exe:
-                    conn, self.client.conn = self.client.conn, None
+                    connections, self.client.connections = self.client.connections, {}
                     self.sessions.clear()
                     self.model_cache, self._needs_login = None, False
-                else:
-                    conn = None
                 self._launch = name, value, suffixes
                 self.client.explicit = value
                 self.exe = self.client.argv[0] = exe
-            if conn is not None:
+            for conn in connections.values():
                 conn.close()
             return True
         finally:
@@ -195,10 +207,9 @@ class AcpAdapter:
         return _probe_client(self.id, self.client, timeout) if self.health()["online"] else missing(self.id, monotonic())
 
     def health(self):
-        conn = self.client.conn
-        return {"adapter_id": self.id, "steer_mode": "restart",
+        return {"adapter_id": self.id, "steer_mode": "restart", "policy_support": self.policy_support.copy(),
                 "online": bool(not self.closed and self.exe and os.path.isfile(self.exe)),
-                "connected": bool(not self.closed and conn and conn.ready and conn.alive),
+                "connected": not self.closed and any(c.ready and c.alive for c in tuple(self.client.connections.values())),
                 **({"needs_login": True} if self._needs_login else {})}
 
     def reset_login_status(self):
@@ -267,6 +278,8 @@ class AcpAdapter:
 
     def start_turn(self, req):
         req = normalize_turn_request(req)
+        if self.policy_support[req.execution_policy] == "unsupported":
+            raise AdapterError(400, "unsupported_policy", "Unsupported ACP execution policy")
         with self.submit_lock:
             previous = self.ledger.get(req.request_id) if req.request_id else None
             if isinstance(previous, AdapterError):
@@ -301,7 +314,9 @@ class AcpAdapter:
         workspace = req.workspace_id or saved_workspace or next(iter(roots), None)
         if workspace not in roots or (saved_workspace and saved_workspace != workspace):
             raise AdapterError(400, "invalid_request", "Unknown or different workspace")
-        conn = self.client.connection()
+        policy = req.execution_policy
+        mode = _MODES.get(self.id, {}).get(policy)
+        conn = self.client.connection(policy=policy if mode else "default", extra_env=req.worktree_env)
         prompt, items = prompt_images(req.prompt, req.attachments, allow_images=conn.image,
                                       native_types=("image", "audio", "resource", "resource_link"))
         if session is None or session["conn"] is not conn:
@@ -321,6 +336,12 @@ class AcpAdapter:
                 session.update(conn=conn, stamp=time())
                 self._config(session, result if isinstance(result, dict) else {})
                 self.sessions[tid] = session
+        if mode:
+            try:
+                conn.call("session/set_mode", {"sessionId": tid, "modeId": mode}, self.timeout)
+            except AdapterError as exc:
+                if exc.code != "unsupported":
+                    raise
         for category, value in (("model", req.model), ("thought_level", req.effort)):
             if value is None:
                 continue
@@ -353,7 +374,8 @@ class AcpAdapter:
                      or (models.get("currentModelId") if isinstance(models, dict) else None))
             effort = _option(config, "thought_level").get("currentValue")
             run = self.active[tid] = _ActiveTurn(conn, turn, req.model or model, req.effort or effort,
-                                                TurnBlocks(self.events, tid, turn))
+                                                TurnBlocks(self.events, tid, turn), policy, Path(roots[workspace]),
+                                                req.worktree_env)
             session["messages"].append({"role": "user", "text": req.prompt.strip()})
             session["stamp"] = time()
             self.events.publish("turn.started", {"turn_id": turn}, thread_id=tid)
@@ -454,25 +476,44 @@ class AcpAdapter:
                 raise AdapterError(504, "timed_out", "ACP did not confirm cancellation")
             if active.error is not None:
                 raise active.error
-            req = TurnRequest(text, thread_id=thread_id, model=active.model, effort=active.effort)
+            req = TurnRequest(text, thread_id=thread_id, model=active.model, effort=active.effort,
+                              execution_policy=active.execution_policy, worktree_env=active.worktree_env)
             result = self._start(req)
-            return {"ok": True, "mode": "restart", "thread_id": thread_id, "turn_id": result["turn_id"]}
+            receipt = {"ok": True, "mode": "restart", "thread_id": thread_id, "turn_id": result["turn_id"]}
+            if active.execution_policy != "default":
+                receipt.update(execution_policy=active.execution_policy,
+                               policy_enforcement=self.policy_support[active.execution_policy])
+            return receipt
 
     def _permission(self, conn, peer_id, params):
         if not isinstance(params, dict) or type(peer_id) not in (int, str):
             return False
         tid, tool, options = (params.get(k) for k in ("sessionId", "toolCall", "options"))
-        if (not isinstance(tid, str) or not isinstance(tool, dict) or not isinstance(options, list)
-                or not options or not all(isinstance(o, dict) and isinstance(o.get("optionId"), str)
-                                          and o["optionId"] for o in options)):
+        if not isinstance(tid, str) or not isinstance(tool, dict):
             return False
         with self.lock:
             run = self.active.get(tid)
+            if (not isinstance(options, list) or not options or not all(
+                    isinstance(o, dict) and isinstance(o.get("optionId"), str) and o["optionId"] for o in options)):
+                if run and run.execution_policy == "read_only":
+                    conn.reply_permission(peer_id)
+                    return True
+                return False
             if self.closed or not run or run.conn is not conn or run.stopping or not self.capabilities["approvals"]:
                 conn.reply_permission(peer_id)
                 return True
             if any(p[:3] == (tid, conn, peer_id) for p in self.permissions.values()):
                 return True
+            if self.policy_support[run.execution_policy] == "enforced":
+                action = permission_action(run.execution_policy, run.workspace_root, tool)
+                if action:
+                    choice = next((o["optionId"] for o in options if o.get("kind") == action), None)
+                    if choice:
+                        conn.reply_permission(peer_id, choice)
+                        return True
+                    if action == "reject_once":
+                        conn.reply_permission(peer_id)
+                        return True
             rid = uuid4().hex
             payload = {
                 "turn_id": run.id, "request_id": rid, "summary": tool.get("title") or "ACP tool permission",
@@ -526,8 +567,9 @@ class AcpAdapter:
             active = tuple(self.active.values())
             self._cancel_permissions(None)
             self.events.close()
-        if pending and self.client.conn:
-            self.client.conn.flush()
+        if pending:
+            for conn in {run.conn for run in active}:
+                conn.flush()
         self.client.close()
         for run in active:
             run.done.wait(1)

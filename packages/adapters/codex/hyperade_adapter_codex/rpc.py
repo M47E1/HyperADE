@@ -19,6 +19,8 @@ from ._projection import room_history_channels
 MAX_LINE = 4 << 20
 FLAGS = ("--enable", "default_mode_request_user_input",
          "--disable", "defer_async_user_messaging")
+_POLICIES = {"read_only": ("read-only", "never"), "workspace_auto": ("workspace-write", "on-request"),
+             "full_access": ("danger-full-access", "never")}
 
 
 def _missing_thread(message, thread_id):
@@ -34,7 +36,7 @@ def _missing_thread(message, thread_id):
 
 
 class RpcConnection:
-    def __init__(self, argv, spawn, on_message, on_lost, timeout, room=None):
+    def __init__(self, argv, spawn, on_message, on_lost, timeout, room=None, *, extra_env=None):
         self.room = room
         self.timeout, self.on_message, self.on_lost = timeout, on_message, on_lost
         self.identity = object()
@@ -45,6 +47,8 @@ class RpcConnection:
         self.workers = []
         try:
             options = {"env": room.process.env, "cwd": str(room.process.home)} if room else {}
+            if extra_env:
+                options["env"] = dict(options.get("env", os.environ)) | dict(extra_env)
             self.proc = start_process_group(spawn, windows_command(argv), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                             stderr=subprocess.PIPE, **options)
         except (OSError, ValueError):
@@ -77,14 +81,16 @@ class RpcConnection:
         return not self.dead.is_set() and self.proc.poll() is None
 
     @classmethod
-    def connect(cls, exe, spawn, on_message, on_lost, timeout, *, deadline=None, room=None):
+    def connect(cls, exe, spawn, on_message, on_lost, timeout, *, deadline=None, room=None,
+                policy="default", extra_env=None):
         extra = room.process.configure("codex") if room else []
-        # Host opt-in only, never a turn parameter. Keep it on feature-flag retries.
-        if os.environ.get("HYPERADE_CODEX_FULL_ACCESS") == "1":
-            extra.extend(["-c", "sandbox_mode=danger-full-access", "-c", "approval_policy=never"])
+        mode = "full_access" if policy == "default" and os.getenv("HYPERADE_CODEX_FULL_ACCESS") == "1" else policy
+        if mode != "default":
+            sandbox, approval = _POLICIES[mode]
+            extra.extend(["-c", f"sandbox_mode={sandbox}", "-c", f"approval_policy={approval}"])
         for flags in (FLAGS, ()):
             conn = cls([exe, "app-server", *flags, *extra, "--listen", "stdio://"],
-                       spawn, on_message, on_lost, timeout, room)
+                       spawn, on_message, on_lost, timeout, room, extra_env=extra_env)
             try:
                 conn.call("initialize", {
                     "clientInfo": {"name": "hyperade", "version": "1.0.2"},

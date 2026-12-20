@@ -12,9 +12,15 @@ Start with a scripted protocol test, then integrate with a Node Agent. Launch a 
 
 Only the first tier reflects live CLI verification. [DSH](../packages/adapters/dsh/README.md) uses the headless CLI with JSON output, not a desktop session.
 
+**Claude ACP** (`claude-acp`) is a separate built-in bridge, not the native `claude-code` adapter. Install `@agentclientprotocol/claude-agent-acp` on the node (`npm install -g @agentclientprotocol/claude-agent-acp`). Make `claude-agent-acp` available on the node's PATH, then rescan for automatic discovery. The bridge uses ACP v1 over stdio.
+
 The [universal ACP engine](../packages/adapters/acp/README.md) also accepts the `HYPERADE_ACP_CUSTOM` environment variable as a JSON array, for example `[{"id":"extra-acp","display_name":"Extra ACP","command":"extra","args":["--acp"]}]`. Set it on the machine running the CLI, on an operator-controlled node. Use a distinct ID matching `^[a-z0-9][a-z0-9_-]{0,31}$`. Installed presets can be discovered automatically; `HYPERADE_ENABLE_ADAPTERS` lets the operator select IDs explicitly. The Hub gets custom IDs from the paired node's health snapshot over the protected hop and checks the pinned identity, rather than accepting IDs from browser input. No additional adapter dependency is needed in the Hub.
 
 ## 1. Implement `AgentAdapter`
+
+See the [execution policy contract](../packages/protocol/fixtures/execution_policy.json). Advertise `policy_support` on the adapter and in `health()`: `enforced` means a CLI or permission gate applies the policy, `prompt_only` is advisory, and `unsupported` rejects the request. Omitting `execution_policy` preserves host defaults. Explicit `read_only` overrides host launch defaults; `workspace_auto` requires a verified managed worktree; `full_access` requires the direct desktop owner and embedded node. Retain policy and node-only worktree parameters on steer; never accept `worktree_env` from the wire.
+
+Claude ACP and Antigravity try `session/set_mode` and independently gate ACP permission requests. Read-only denies unrecognized or mutating requests before the inbox. This gate only covers requests the CLI sends; permission bypass downgrades read-only to `prompt_only`. Unverified ACP integrations must not claim hard read-only.
 
 Keep the adapter in its own import package alongside the [existing adapters](../packages/adapters/). Depend on Python 3.10+ and [adapter base](../packages/adapters/base/README.md), not on the Hub, its HTTP server, or another adapter. The [protocol source](../packages/adapters/base/hyperade_adapter_base/protocol.py) defines the exact method signatures.
 

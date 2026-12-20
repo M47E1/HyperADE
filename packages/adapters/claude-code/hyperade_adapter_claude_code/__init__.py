@@ -6,7 +6,7 @@ from pathlib import Path
 from threading import Lock, Thread
 from time import monotonic, sleep
 from uuid import uuid4
-from hyperade_adapter_base import AdapterError, EventHub, IdempotencyLedger, TurnRequest, normalize_turn_request
+from hyperade_adapter_base import EXECUTION_POLICIES, AdapterError, EventHub, IdempotencyLedger, TurnRequest, normalize_turn_request
 from hyperade_adapter_base.discovery import UNCHANGED, discover_cli as find_cli, prepare_cli_change, require_launch_executable
 from hyperade_adapter_base.probe import probe_auth_status
 from hyperade_adapter_base.media import encode_prompt, media_descriptor, prompt_with_files
@@ -51,14 +51,17 @@ class _Drain(io.RawIOBase):
 @dataclass
 class _Turn(ProcessTurn):
     source: IndexedContent = field(default_factory=IndexedContent)
+    execution_policy: str = "default"
+    worktree_env: tuple = field(default=(), repr=False)
 
 class ClaudeCodeAdapter:
     id, display_name = "claude-code", "Claude Code"
+    policy_support = dict.fromkeys(EXECUTION_POLICIES, "enforced")
     capabilities = {"steer": True, "approvals": False, "media": True, "models": True, "workspaces": True}
     def __init__(self, *, node_id="local", cli_path=None, projects_dir=None, default_cwd=None,
                  spawn=None, permission_mode=None, exit_timeout=5.0):
         self._explicit_cli = cli_path
-        self._cli, self._homes = self._find_cli(), RoomHomes()
+        self._cli, self._homes = find_cli("claude", cli_path, windows_suffixes=(".exe", ".cmd", ".ps1")), RoomHomes()
         self._default = os.path.abspath(default_cwd or os.getcwd())
         self._disk = Projection(projects_dir if projects_dir is not None else Path.home() / ".claude/projects")
         self._permission, self._spawn, self._exit_timeout = permission_mode, spawn or sp.Popen, exit_timeout
@@ -66,7 +69,6 @@ class ClaudeCodeAdapter:
         self._lock, self._submit, self._active, self._aliases = Lock(), Lock(), {}, {}
         self._recent, self._closed, self._created = {}, False, WorkspaceCatalog(workspace)
         self.register_workspace, self.unregister_workspace = self._created.register, self._created.unregister
-    def _find_cli(self): return find_cli("claude", self._explicit_cli, windows_suffixes=(".exe", ".cmd", ".ps1"))
     def refresh_executable(self, explicit=UNCHANGED, *, before_apply=None):
         with self._submit, self._lock:
             if self._closed or self._active: return False
@@ -78,7 +80,7 @@ class ClaudeCodeAdapter:
         self.id, [self._cli] if self.health()["online"] else [], timeout, spawn=self._spawn, explicit=self._explicit_cli)
     def health(self):
         return dict(online=bool(not self._closed and self._cli and os.path.isfile(self._cli)),
-                    adapter_id=self.id, cli_path=self._cli, steer_mode="restart")
+                    adapter_id=self.id, cli_path=self._cli, steer_mode="restart", policy_support=self.policy_support.copy())
     def list_models(self): return curated_models(self.id)
     def _merged(self, disk):
         return disk | {key: row for key, row in self._recent.items()
@@ -119,8 +121,10 @@ class ClaudeCodeAdapter:
         exe = require_launch_executable(self._cli if not self._closed else None, self._explicit_cli,
                                         "Claude Code CLI is unavailable", code="unavailable")
         argv = [exe, "-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages"]
+        permission = {"default": self._permission, "read_only": "plan", "workspace_auto": "acceptEdits",
+                      "full_access": "bypassPermissions"}[req.execution_policy]
         for flag, value in (("--resume" if resume else "--session-id", key), ("--model", req.model), ("--effort", req.effort),
-                            ("--permission-mode", self._permission)):
+                            ("--permission-mode", permission)):
             if value is not None:
                 if not isinstance(value, str) or not value.strip() or value.startswith("-") or any(ord(c) < 32 for c in value):
                     raise AdapterError(400, "invalid_request", f"Invalid value for {flag}")
@@ -129,8 +133,7 @@ class ClaudeCodeAdapter:
     def start_turn(self, req: TurnRequest):
         req = normalize_turn_request(req)
         if len(req.attachments) > 8: raise AdapterError(400, "invalid_request", "Too many attachments")
-        paths = [media_descriptor(part)["path"] for part in req.attachments]
-        prompt = prompt_with_files(req.prompt, paths)
+        prompt = prompt_with_files(req.prompt, [media_descriptor(part)["path"] for part in req.attachments])
         disk = self._disk.read(self._aliases.get(req.thread_id, req.thread_id))
         with self._submit: return self._start(req, disk, prompt)
     def _start(self, req, disk, prompt, continued=None):
@@ -141,11 +144,10 @@ class ClaudeCodeAdapter:
             if key in self._active: raise AdapterError(409, "conflict", "A turn is already running on this session")
             rows = self._merged(disk)
             previous = rows.get(key, {})
-            cwd = previous.get("cwd") or self._default
+            cwd, history = previous.get("cwd") or self._default, previous.get("messages", [])
             if req.workspace_id is not None:
                 try: cwd = self._workspaces(rows)[req.workspace_id]["path"]
                 except KeyError as exc: raise AdapterError(404, "not_found", "Claude Code workspace not found") from exc
-            history = previous.get("messages", [])
             room = self._homes.prepare(req.room_mcp, cwd, resume) if req.room_mcp else None
             text = room.guard.final_text(req.prompt) if room else req.prompt
             row = {"id": key, "title": previous.get("title") or title(text), "cwd": cwd,
@@ -154,7 +156,7 @@ class ClaudeCodeAdapter:
         child = None
         try:
             prompt = encode_prompt(room.guard.final_text(prompt) if room else prompt)
-            child = launch_turn(self._spawn, self._command(key, resume, req), cwd, room)
+            child = launch_turn(self._spawn, self._command(key, resume, req), cwd, room, extra_env=req.worktree_env)
             for name in ("stdout", "stderr"):
                 if isinstance(pipe := getattr(child, name, None), (io.BufferedReader, io.FileIO)):
                     setattr(child, name, io.BufferedReader(_Drain(child, pipe, self._exit_timeout)))
@@ -164,7 +166,8 @@ class ClaudeCodeAdapter:
                     raise AdapterError(409, "conflict", "A turn is already running on this session")
                 blocks = Reply(self._hub, key, continued.blocks.turn_id if continued else uuid4().hex)
                 run = _Turn(child, row, continued.initial if continued else key,
-                            continued.request_id if continued else req.request_id, req.model, req.effort, blocks, room)
+                            continued.request_id if continued else req.request_id, req.model, req.effort, blocks, room,
+                            execution_policy=req.execution_policy, worktree_env=req.worktree_env)
                 Thread(target=self._read, args=(run, prompt), daemon=True).start()
                 self._active[key], self._recent[key] = run, row
                 reply = {"accepted": True, "status": "running", "thread_id": key,
@@ -180,24 +183,20 @@ class ClaudeCodeAdapter:
             raise
     def _emit(self, run, kind, **payload):
         self._hub.publish(kind, {"request_id": run.request_id, "initial_thread_id": run.initial,
-                                 "turn_id": run.blocks.turn_id, **payload},
-                          thread_id=run.thread["id"])
+                                 "turn_id": run.blocks.turn_id, **payload}, thread_id=run.thread["id"])
     def _identify(self, run, key):
         old = run.thread["id"]
         if not isinstance(key, str) or not key.strip() or key == old: return
         if key in self._active or key in self._aliases: raise ValueError("Conflicting CLI session id")
         self._aliases = {alias: key if target == old else target for alias, target in self._aliases.items()}
         self._aliases[old] = key
-        self._active[key] = self._active.pop(old)
-        self._recent[key] = self._recent.pop(old)
+        self._active[key], self._recent[key] = self._active.pop(old), self._recent.pop(old)
         run.thread["id"] = run.blocks.thread_id = key
         self._emit(run, "thread.updated")
     def _content(self, run, updates, *, final=False):
         for name, piece in run.source.project(updates, run.room and run.room.guard, final=final):
-            if name == "tool":
-                run.blocks.tool_part(*piece)
-                continue
-            run.blocks.text(piece, name)
+            if name == "tool": run.blocks.tool_part(*piece)
+            else: run.blocks.text(piece, name)
             if name == "text" and piece:
                 run.reply.append(piece)
                 run.thread["updated_at"] = stamp()
@@ -210,8 +209,7 @@ class ClaudeCodeAdapter:
             self._identify(run, meta["session_id"])
             if run.model is None and isinstance(meta["model"], str): run.model = meta["model"]
             if isinstance(meta["session_id"], str) and meta["session_id"]: run.ready.set()
-            if kind == "result" and not row.get("is_error"):
-                self._content(run, source.result(row.get("result")))
+            if kind == "result" and not row.get("is_error"): self._content(run, source.result(row.get("result")))
             return
         event, message = obj(row.get("event")), obj(row.get("message"))
         if kind == "stream_event":
@@ -219,8 +217,7 @@ class ClaudeCodeAdapter:
             if (subtype == "message_start" and isinstance(msg := event.get("message"), dict)
                     and ("id" not in msg or isinstance(msg["id"], str) and msg["id"])):
                 self._content(run, source.begin(msg.get("id")))
-            if subtype not in ("content_block_start", "content_block_delta") or type(index) is not int or index < 0:
-                return
+            if subtype not in ("content_block_start", "content_block_delta") or type(index) is not int or index < 0: return
             block = obj(event.get("content_block" if subtype == "content_block_start" else "delta"))
             if block.get("type") not in ("text", "text_delta", "thinking", "thinking_delta", "tool_use", "tool_result"): return
             field = block["type"].removesuffix("_delta")
@@ -255,8 +252,7 @@ class ClaudeCodeAdapter:
             row = frame(raw)
             with self._lock:
                 if not run.cancelled: self._frame(run, row)
-            if row.get("type") == "result" and row.get("is_error"):
-                error = "Claude Code reported a turn error"
+            if row.get("type") == "result" and row.get("is_error"): error = "Claude Code reported a turn error"
         try:
             code, failed = stream_prompt(child, prompt, LINE_LIMIT, receive, exit_timeout=self._exit_timeout)
             error = error or (f"Claude Code exited with status {code}" if code else None)
@@ -270,8 +266,7 @@ class ClaudeCodeAdapter:
     def _finish(self, run, error, *, cancelled=False, continuing=False):
         with self._lock:
             key = run.thread["id"]
-            if self._active.get(key) is not run or run.cancelled != cancelled:
-                return
+            if self._active.get(key) is not run or run.cancelled != cancelled: return
             self._active.pop(key)
             self._content(run, run.source.boundary(), final=True)
             if run.room: self._homes.release(run.room, key)
@@ -293,8 +288,7 @@ class ClaudeCodeAdapter:
             self._close_if_idle()
     def _cancel(self, run, *, restart=False, grace=2):
         stopped = False
-        try:
-            stopped = terminate_process(run.process, grace)
+        try: stopped = terminate_process(run.process, grace)
         finally:
             error = (None if restart and stopped else
                      "Claude Code turn cancelled" if stopped else "Could not stop Claude Code turn")
@@ -320,6 +314,7 @@ class ClaudeCodeAdapter:
                 raise AdapterError(504, "timed_out", "Could not stop Claude Code turn")
             if not restart: return {"ok": True, "thread_id": run.thread["id"]}
             req = TurnRequest(text, thread_id=run.thread["id"], model=run.model, effort=run.effort,
+                              execution_policy=run.execution_policy, worktree_env=run.worktree_env,
                               room_mcp=run.room.launch if run.room else None)
             try:
                 result = self._start(req, self._disk.read(req.thread_id), text, run if run.room else None)
@@ -329,6 +324,8 @@ class ClaudeCodeAdapter:
                         self._emit(run, "turn.failed", error="Claude Code restart failed")
                 raise
             mode = {} if run.room else {"mode": "restart"}
+            if not run.room and run.execution_policy != "default":
+                mode.update(execution_policy=run.execution_policy, policy_enforcement=self.policy_support[run.execution_policy])
             return {"ok": True, "thread_id": thread_id, "turn_id": result["turn_id"], **mode}
     def answer_approval(self, *args, **kwargs):
         raise AdapterError(400, "unsupported", "Claude Code adapter does not support interactive approvals")

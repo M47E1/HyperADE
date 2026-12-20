@@ -1,4 +1,5 @@
 from contextlib import ExitStack
+from ipaddress import ip_address
 import json
 import os
 from pathlib import Path
@@ -10,16 +11,38 @@ import unittest
 from unittest.mock import Mock, patch
 from urllib.parse import urlencode
 
-from hyperade_adapter_base import EventHub
+from hyperade_adapter_base import AdapterError, EventHub
 from hyperade_adapter_base.workspaces import WorkspaceCatalog
+from hyperade_hub_gateway.auth_tiers import check_turn_execution_policy
 from hyperade_hub_gateway.gateway import Gateway
 from hyperade_hub_gateway.local import EmbeddedNode
-from hyperade_hub_gateway.server import GatewayServer
+from hyperade_hub_gateway.server import GatewayServer, Handler
 from hyperade_node_agent import NodeApp, NodeServer
 from test_hub_gateway import TOKEN, request, running
 
 LOCAL = "/api/nodes/local/agents/codex"
 TREES = LOCAL + "/worktrees"
+
+
+class TurnPolicyTests(unittest.TestCase):
+    def test_contract_guards_require_positive_evidence(self):
+        fixture = Path(__file__).parents[2] / "protocol/fixtures/execution_policy.json"
+        spec = json.loads(fixture.read_text("utf-8"))
+        facts = dict(direct_loopback_owner=True, is_local_embedded=True, is_managed_worktree=True,
+                     adapter_meta=spec["adapters"]["codex"])
+        for policy in spec["policies"]:
+            self.assertEqual(check_turn_execution_policy(policy, **facts), (policy, "enforced"))
+        self.assertEqual(check_turn_execution_policy("default", **dict(facts, adapter_meta={})),
+                         ("default", "prompt_only"))
+        for policy, change, code in (
+            ("full_access", {"direct_loopback_owner": 1}, "owner_loopback_required"),
+            ("full_access", {"is_local_embedded": False}, "owner_loopback_required"),
+            ("full_access", {"adapter_meta": spec["adapters"]["experimental_acp"]}, "unsupported_policy"),
+            ("workspace_auto", {"is_managed_worktree": None}, "worktree_required_for_auto"),
+        ):
+            with self.assertRaises(AdapterError) as caught:
+                check_turn_execution_policy(policy, **(facts | change))
+            self.assertEqual(dict(status=caught.exception.status, code=caught.exception.code), spec["error_codes"][code])
 
 
 @unittest.skipUnless(shutil.which("git"), "Git required")
@@ -72,6 +95,65 @@ class WorktreeRoutes(unittest.TestCase):
         actual, _, raw = request(self.port, method, target, body, **kwargs)
         self.assertEqual(actual, status, raw)
         return json.loads(raw)
+
+    def test_turn_policy_ingress_matrix(self):
+        hub = self.start()
+        self.assertEqual(hub.route_node("POST", TREES + "/prune", ""),
+                         (hub.local, "/node/v1/agents/codex/worktrees/prune"))
+        tunnel = self.stack.enter_context(running(self.primary.tunnel_listener(0, "mobile.example.test", Mock())))
+        body = {"execution_policy": "full_access", "prompt": "review"}
+        target = LOCAL + "/turns"
+        denied = "owner_loopback_required"
+        with patch.object(hub.local, "request") as dispatch:
+            for headers in ({"Sec-CH-UA-Mobile": "?1"}, {"User-Agent": "Mobile Safari"},
+                            {"Authorization": "Bearer test"}, {"Forwarded": "for=127.0.0.1"}):
+                self.assertEqual(self.call("POST", target, 403, body, headers=headers)["error"], denied)
+            with patch.object(Handler, "_ingress", return_value=ip_address("100.64.0.2")):
+                self.assertEqual(self.call("POST", target, 403, body)["error"], denied)
+            with patch.object(self.primary, "borrowed", True), patch("hyperade_protocol.listeners.tailnet_ipv4"), \
+                    patch("hyperade_hub_gateway.server.tailnet_ipv4"):
+                self.assertEqual(self.call("POST", target, 403, body)["error"], denied)
+            status, _, raw = request(tunnel.server_port, "POST", target, body, {"Host": tunnel.tunnel_host})
+            self.assertEqual((status, json.loads(raw)["error"]), (403, denied))
+            for value in ("bogus", None, []):
+                self.assertEqual(self.call("POST", target, 400, dict(body, execution_policy=value))["error"],
+                                 "unsupported_policy")
+            hub.local.app._health["codex"]["policy_support"] = {"full_access": "unsupported"}
+            self.assertEqual(self.call("POST", target, 400, body)["error"], "unsupported_policy")
+            dispatch.assert_not_called()
+
+    def test_turn_policy_worktree_binding_receipt_and_default(self):
+        hub = self.start()
+        app = hub.local.app
+        app._health["codex"]["policy_support"] = dict(workspace_auto="enforced", full_access="enforced")
+        tree = self.call("POST", TREES, 201, self.payload)
+        target = LOCAL + "/turns"
+        auto = dict(prompt="review", execution_policy="workspace_auto")
+        plain = self.root / "plain"
+        plain.mkdir()
+        app._adapters["codex"].register_workspace(plain, Path.is_dir)
+        with patch.object(app, "start_turn") as submit:
+            for wid in (str(self.repo), str(plain), "unknown", None):
+                res = self.call("POST", target, 400, dict(auto, workspace_id=wid))
+                self.assertEqual(res["error"], "worktree_required_for_auto")
+            submit.assert_not_called()
+            submit.return_value = dict(thread_id="one", turn_id="t1")
+            body = dict(auto, workspace_id=tree["workspace_id"])
+            receipt = self.call("POST", target, 200, body)
+            self.assertEqual((receipt["execution_policy"], receipt["policy_enforcement"]), ("workspace_auto", "enforced"))
+            with hub.store.transaction() as db:
+                row = db.execute("SELECT execution_policy,policy_enforcement FROM tasks WHERE thread_id='one'").fetchone()
+                self.assertEqual(tuple(row), ("workspace_auto", "enforced"))
+            with patch.object(app, "get_thread", return_value={"id": "one", "workspace_id": tree["workspace_id"]}):
+                submit.return_value = dict(thread_id="one", turn_id="t2")
+                self.call("POST", target, 200, dict(auto, thread_id="one"))
+                res = self.call("POST", target, 400, dict(auto, thread_id="one", workspace_id=str(self.repo)))
+                self.assertEqual(res["error"], "worktree_required_for_auto")
+            submit.return_value = dict(thread_id="two", turn_id="t3")
+            self.call("POST", target, 200, dict(auto, execution_policy="full_access"))
+            submit.return_value = dict(thread_id="three", turn_id="t4")
+            self.assertEqual(self.call("POST", target, 200, {"prompt": " original "}), submit.return_value)
+            self.assertEqual(submit.call_args.args[1], {"prompt": " original "})
 
     def test_embedded_workspace_registration_dirty_refusal_and_local_force(self):
         hub = self.start()
@@ -138,7 +220,15 @@ class WorktreeRoutes(unittest.TestCase):
                                                       code=peer.issue_pairing_code().code))
         hub.remote["peer"].refresh_adapters()
         remote = "/api/nodes/peer/agents/codex/worktrees"
+        turns = "/api/nodes/peer/agents/codex/turns"
+        self.assertEqual(self.call("POST", turns, 403, dict(prompt="x", execution_policy="full_access"))["error"],
+                         "owner_loopback_required")
         created = self.call("POST", remote, 201, dict(self.payload, task_id="peer-task", base_ref="main"))
+        with patch.object(peer, "start_turn", return_value=dict(thread_id="peer-thread", turn_id="turn")) as submit:
+            auto = dict(prompt="review", execution_policy="workspace_auto")
+            self.assertEqual(self.call("POST", turns, 400, auto | self.payload)["error"], "worktree_required_for_auto")
+            submit.assert_not_called()
+            self.call("POST", turns, 200, dict(auto, workspace_id=created["workspace_id"]))
         path = Path(created["path"])
         self.assertTrue(path.is_relative_to(peer.data_dir))
         self.assertEqual(self.call("GET", remote + self.query, 200)[1]["path"], str(path))
@@ -201,4 +291,8 @@ class WorktreeRoutes(unittest.TestCase):
         with patch("subprocess.Popen", side_effect=AssertionError("unexpected child process")):
             self.assertEqual(self.call("GET", trees + "?workspace_id=sample-project", 200), [])
             self.call("POST", trees, 409, {"workspace_id": "sample-project"})
+            self.call("POST", trees + "/prune", 409, {"workspace_id": "sample-project"})
+            res = self.call("POST", trees.removesuffix("worktrees") + "turns", 403,
+                            dict(prompt="test", execution_policy="full_access"))
+            self.assertEqual(res["error"], "owner_loopback_required")
             self.call("DELETE", trees + "/task?workspace_id=sample-project", 409)

@@ -643,6 +643,27 @@ class TestClaudeCodeAdapter(AdapterContractMixin, unittest.TestCase):
         self.assertEqual(events[-1].thread_id, canonical)
         self.assertFalse(adapter.get_thread(initial)["running"])
 
+    def test_execution_policy_argv_and_steer(self):
+        path = Path(__file__).parents[3] / "protocol/fixtures/execution_policy.json"
+        spec = json.loads(path.read_text("utf-8"))["adapters"]["claude-code"]
+        adapter, _, _ = self.make_fixture()
+        self.assertEqual(adapter.policy_support, spec["policy_support"])
+        self.assertEqual(adapter.health()["policy_support"], spec["policy_support"])
+        for policy, args in spec["cli_args"].items():
+            argv = adapter._command("id", None, TurnRequest("review", execution_policy=policy))
+            self.assertEqual(argv[argv.index("--session-id") + 2:], args)
+
+        adapter, _, calls = self.make_fixture(permission_mode="bypassPermissions", hold=True)
+        env = (("HYPERADE_WORKTREE_SLOT", "5"),)
+        tid = adapter.start_turn(TurnRequest("review", execution_policy="read_only", worktree_env=env))["thread_id"]
+        restart = adapter.steer_or_stop(tid, "steer", "continue")
+        self.assertEqual((restart["execution_policy"], restart["policy_enforcement"]), ("read_only", "enforced"))
+        self.assertEqual(len(calls), 2)
+        for argv, options, _ in calls:
+            self.assertEqual(argv[-2:], spec["cli_args"]["read_only"])
+            self.assertNotIn("bypassPermissions", argv)
+            self.assertEqual(options["env"]["HYPERADE_WORKTREE_SLOT"], "5")
+
     def test_soft_steer_resumes_same_session_with_model_and_effort(self):
         adapter, _, calls = self.make_fixture(remap_session=True, hold=True)
         self.assertEqual(adapter.health()["steer_mode"], "restart")

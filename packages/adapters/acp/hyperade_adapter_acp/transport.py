@@ -1,6 +1,7 @@
 """Resident ACP v1 transport. A replacement connection never inherits writes."""
 
 import json
+import os
 import subprocess
 from concurrent.futures import Future, TimeoutError
 from itertools import count
@@ -18,11 +19,12 @@ UNCERTAIN = {"disconnected", "protocol_error", "timed_out"}
 
 
 class AcpConnection:
-    def __init__(self, argv, spawn, on_update, on_lost=None, on_permission=None):
+    def __init__(self, argv, spawn, on_update, on_lost=None, on_permission=None, *, extra_env=None):
         argv = windows_command(argv)
+        options = {"env": os.environ.copy() | dict(extra_env)} if extra_env else {}
         try:
             self.proc = start_process_group(spawn, argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                              stderr=subprocess.PIPE)
+                              stderr=subprocess.PIPE, **options)
         except OSError as exc:
             raise AdapterError(503, "offline", "Cannot start ACP") from exc
         self.on_update, self.ready = on_update, False
@@ -187,6 +189,8 @@ class AcpConnection:
 
 def _rpc_error(error):
     message, code = str(error.get("message", "ACP RPC failed")), error.get("code")
+    if code in (-32601, "unsupported"):
+        return AdapterError(400, "unsupported", message)
     lower = (message + " " + str(error.get("data", ""))).lower().replace("_", " ")
     if code in (-32000, 401) or any(s in lower for s in ("auth required", "authentication required", "sign in")):
         return AdapterError(503, "auth_required", message)
@@ -198,8 +202,6 @@ def _rpc_error(error):
         return AdapterError(400, "cancelled", message)
     if code in (404, -32002) or "not found" in lower:
         return AdapterError(404, "not_found", message)
-    if code == -32601:
-        return AdapterError(400, "unsupported", message)
     return AdapterError(400, "rpc_error", message)
 
 
@@ -209,25 +211,31 @@ class AcpClient:
         self.explicit = explicit
         self.spawn, self.on_update, self.timeout = spawn or subprocess.Popen, on_update, timeout
         self.on_lost, self.on_permission = on_lost, on_permission
-        self.conn, self.closed, self.lock = None, False, Lock()
+        self.connections, self.closed, self.lock = {}, False, Lock()
 
-    def connection(self, timeout=None):
+    @property
+    def conn(self):
+        return self.connections.get(("default", ()))
+
+    def connection(self, timeout=None, *, policy="default", extra_env=()):
+        # A session mode (especially bypassPermissions) must not leak into a default turn.
+        key = policy, extra_env
         deadline = None if timeout is None else monotonic() + timeout
         if not (self.lock.acquire() if timeout is None else acquire_probe_lock(self.lock, timeout)):
             raise AdapterError(504, "timed_out", "ACP connection is busy")
         try:
             if self.closed or not self.argv or not self.argv[0]:
                 raise AdapterError(503, "offline", "ACP is not available")
-            if self.conn:
-                if (self.conn.alive and launch_executable(self.argv[0], self.explicit)
-                        and (timeout is None or not getattr(self.conn, "needs_login", False))):
-                    return self.conn
-                self.conn.close()
-                self.conn = None
+            if conn := self.connections.get(key):
+                if (conn.alive and launch_executable(self.argv[0], self.explicit)
+                        and (timeout is None or not getattr(conn, "needs_login", False))):
+                    return conn
+                self.connections.pop(key).close()
             if not launch_executable(self.argv[0], self.explicit):
                 raise AdapterError(503, "offline", "ACP executable is no longer a plain local file")
             check_probe_cancelled()
-            conn = AcpConnection(self.argv, self.spawn, self.on_update, self.on_lost, self.on_permission)
+            conn = AcpConnection(self.argv, self.spawn, self.on_update, self.on_lost, self.on_permission,
+                                 extra_env=extra_env)
             try:
                 remaining = self.timeout if deadline is None else min(self.timeout, deadline - monotonic())
                 if remaining <= 0:
@@ -246,7 +254,7 @@ class AcpClient:
                 conn.close()
                 raise
             conn.ready = True
-            self.conn = conn
+            self.connections[key] = conn
             return conn
         finally:
             self.lock.release()
@@ -256,6 +264,6 @@ class AcpClient:
     def close(self):
         with self.lock:
             self.closed = True
-            if self.conn:
-                self.conn.close()
-                self.conn = None
+            for conn in self.connections.values():
+                conn.close()
+            self.connections.clear()

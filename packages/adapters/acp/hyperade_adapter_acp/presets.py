@@ -4,6 +4,7 @@ from hyperade_adapter_base import strict_json_loads
 from hyperade_protocol.acp import validate_custom_acp
 
 ACP_PRESETS = {
+    "claude-acp": {"display_name": "Claude ACP", "command": "claude-agent-acp", "args": ()},
     "opencode": {"display_name": "OpenCode", "command": "opencode", "args": ("acp",)},
     "gemini-cli": {"display_name": "Gemini CLI", "command": "gemini", "args": ("--acp",)},
     "kimi-code": {"display_name": "Kimi Code", "command": "kimi", "args": ("acp",), "experimental": True},

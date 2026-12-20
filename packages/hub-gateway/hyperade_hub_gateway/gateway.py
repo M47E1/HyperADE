@@ -18,7 +18,7 @@ from itertools import islice
 from pathlib import Path
 from threading import Condition, Event, Lock, RLock, Thread, get_ident, local
 from time import monotonic, time
-from urllib.parse import quote, unquote
+from urllib.parse import quote, unquote, urlencode
 
 from hyperade_adapter_base import AdapterError, utc_now
 from hyperade_adapter_base.blocks import redact
@@ -61,6 +61,7 @@ from hyperade_state_store.db import add_clip, delete_clip, list_clips
 from . import inbox_service
 from .access import AccessVerifier
 from .approvals import ExternalApprovalStore
+from .auth_tiers import check_turn_execution_policy, policy_enforcement, turn_adapter_meta
 from .assets import AssetCache
 from .automations import Automations
 from .demo import DemoNode
@@ -94,7 +95,7 @@ class HubDatabaseTooNew(ValueError):
 _NODE = r"/api/nodes/([a-z0-9][a-z0-9_-]{0,31})"
 _ROUTE = re.compile(
     _NODE + r"(/(?:agents/[^/]+/"
-    r"(?:health|probe|workspaces|worktrees|models|threads(?:/[^/]+(?:/(?:steer|stop|approve))?)?|turns|git/(?:summary|diff))|"
+    r"(?:health|probe|workspaces|worktrees(?:/prune)?|models|threads(?:/[^/]+(?:/(?:steer|stop|approve))?)?|turns|git/(?:summary|diff))|"
     r"agents/(?:setup|rescan|path|custom-acp)|"
     r"artifacts/(?:img|html|file)/[a-z0-9_-]+|media|drop/(?:init|chunk|finish|cancel|recent|status)|"
     r"drop/(?:outbox(?:/share)?|download/[a-f0-9]{32})|"
@@ -1236,8 +1237,43 @@ class Gateway(SetupOnboarding):
             return seen
         return current_id
 
+    @staticmethod
+    def _managed_worktree(node, adapter, request):
+        """Match the exact registered root against the node's Git-verified list, not a sibling checkout."""
+        def read(suffix):
+            status, _, raw = node.request("GET", f"{PREFIX}/agents/{adapter}/{suffix}", {}, None)
+            return decode_json(raw, max_bytes=JSON_LIMIT) if status == 200 else None
+
+        wid = request.get("workspace_id")
+        tid = request.get("thread_id")
+        try:
+            if isinstance(tid, str) and tid:
+                thread = read("threads/" + quote(tid, safe=""))
+                if not isinstance(thread, dict) or thread.get("id") != tid:
+                    return False
+                bound = thread.get("workspace_id")
+                if wid is not None and wid != bound:
+                    return False
+                wid = bound
+            if not isinstance(wid, str) or not wid:
+                return False
+            catalog = read("workspaces")
+            paths = [w["path"] for w in catalog if w.get("id") == wid or adapter == "codex" and w.get("path") == wid]
+            if len(paths) != 1 or not isinstance(paths[0], str) or not paths[0]:
+                return False
+            if isinstance(node, EmbeddedNode):
+                root = Path(paths[0])
+                if root.parent.parent != node.app.data_dir / "worktrees" or root.resolve() != root:
+                    return False
+            trees = read("worktrees?" + urlencode({"workspace_id": wid}))
+            return any(row.get("is_hyperade") is True and row.get("path") == paths[0]
+                       and row.get("task_id") and row.get("branch") == "hyperade/" + row["task_id"]
+                       for row in trees)
+        except (AdapterError, OSError, http.client.HTTPException, ValueError, TypeError, AttributeError, KeyError, RuntimeError):
+            return False
+
     def task_request(self, node_id, node, target, headers, body, *, expected_epoch=None, expected_session=None,
-                     validate_receipt=None, owner_on_loopback=False, room_mcp=None):
+                     validate_receipt=None, owner_on_loopback=False, direct_loopback_owner=False, room_mcp=None):
         """Only successful user commands can reopen a finished turn or answer a wait."""
         route, _, query = target.partition("?")
         _, adapter, *path, action = route.removeprefix(PREFIX + "/").split("/")
@@ -1251,6 +1287,14 @@ class Gateway(SetupOnboarding):
         approval = ((node_id, adapter, thread), request.get("request_id")) if action == "approve" else None
         with self.write_scope(expected_epoch=expected_epoch, allow_demo=isinstance(node, DemoNode)):
             self._ensure_node(node_id, node)
+            if action == "turns":
+                policy = request.get("execution_policy", "default")
+                policy, enforcement = check_turn_execution_policy(
+                    policy, direct_loopback_owner=direct_loopback_owner,
+                    is_local_embedded=(not self.demo_mode and node_id == self.local_id
+                                       and isinstance(node, EmbeddedNode) and node is self.local),
+                    is_managed_worktree=policy == "workspace_auto" and self._managed_worktree(node, adapter, request),
+                    adapter_meta=turn_adapter_meta(node, adapter))
             with self.log.command(approval) as since:
                 if approval and not isinstance(node, DemoNode):
                     settled = inbox_service.resolve_approve_route(
@@ -1275,8 +1319,14 @@ class Gateway(SetupOnboarding):
                         if validate_receipt is None:
                             raise
                         raise AdapterError(502, "invalid_turn_receipt", "Invalid node turn receipt") from None
-                    if action == "steer" and receipt.get("mode") != "restart":
-                        return result
+                    if action == "steer":
+                        if receipt.get("mode") != "restart":
+                            return result
+                        policy = receipt.get("execution_policy", "default")
+                        enforcement = policy_enforcement(policy, turn_adapter_meta(node, adapter))
+                    receipt.update(execution_policy=policy, policy_enforcement=enforcement)
+                    if action == "turns" and "execution_policy" in request:
+                        result = result[0], result[1], encode_json(receipt)
                     for name in ("workspace_id", "request_id"):
                         if name in request:
                             receipt[name] = request[name]
@@ -2592,7 +2642,8 @@ class Gateway(SetupOnboarding):
             return None, ""
         workspace = (suffix.startswith("/agents/") and suffix.count("/") == 3
                      and suffix.endswith(("/workspaces", "/worktrees")))
-        post = suffix in ("/media", "/drop/init", "/drop/chunk", "/drop/finish", "/drop/cancel", "/drop/status") or (
+        prune = suffix.startswith("/agents/") and suffix.endswith("/worktrees/prune")
+        post = prune or suffix in ("/media", "/drop/init", "/drop/chunk", "/drop/finish", "/drop/cancel", "/drop/status") or (
             suffix.startswith("/agents/") and suffix.endswith(("/turns", "/steer", "/stop", "/approve"))
             and ("/threads/" not in suffix or suffix.count("/") == 5))
         if checkpoint:
@@ -2609,7 +2660,7 @@ class Gateway(SetupOnboarding):
             raise AdapterError(403, "git_actions_disabled_in_demo", "Demo Git actions are disabled")
         if checkpoint and demo:
             raise AdapterError(403, "checkpoints_disabled_in_demo", "Demo checkpoints are disabled")
-        if demo and (method == "DELETE" or method == "POST" and workspace and suffix.endswith("/worktrees")):
+        if demo and (method == "DELETE" or method == "POST" and (prune or workspace and suffix.endswith("/worktrees"))):
             raise AdapterError(409, "worktrees_disabled_in_demo", "Demo worktrees are read-only")
         if ext and demo:
             self.require_live_extensions()

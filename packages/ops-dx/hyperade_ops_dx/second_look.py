@@ -86,19 +86,18 @@ def decode_second_look_request(body: bytes) -> dict:
 
 
 def classify_read_only_mode(adapter_id: str, metadata=None, *, skip_permissions: bool = False) -> str:
-    """Return 'enforced' only when the target adapter explicitly enforces hard read-only.
-
-    Built-in adapters currently share TurnRequest without a per-turn read-only field,
-    so they honestly report 'prompt_only' unless an adapter instance itself advertises
-    verified hard read-only enforcement with permission bypass disabled.
-    """
+    """Only local metadata without a permission bypass can attest enforcement."""
     if skip_permissions and adapter_id == "agy-acp":
         return "prompt_only"
-    if not isinstance(metadata, dict) or metadata.get("skip_permissions") is True:
+    if (not isinstance(metadata, dict) or metadata.get("skip_permissions") or metadata.get("is_remote")
+            or metadata.get("is_local_embedded") is False):
         return "prompt_only"
     caps = metadata.get("capabilities")
-    if adapter_id == "agy-acp" and isinstance(caps, dict) and caps.get("approvals") is False:
+    if isinstance(caps, dict) and (caps.get("skip_permissions") or adapter_id == "agy-acp" and caps.get("approvals") is False):
         return "prompt_only"
+    support = metadata.get("policy_support")
+    if "policy_support" in metadata:
+        return "enforced" if isinstance(support, dict) and support.get("read_only") == "enforced" else "prompt_only"
     if metadata.get("read_only_mode") == "enforced" or (
         isinstance(caps, dict) and caps.get("read_only_enforced") is True
     ):
@@ -420,7 +419,8 @@ def _adapter_metadata(node, adapter_id: str):
 def _target_snapshot(instance, metadata):
     if not isinstance(instance, str) or not instance.strip() or not isinstance(metadata, dict):
         return None
-    return instance, metadata.get("skip_permissions"), metadata.get("read_only_mode"), metadata.get("capabilities")
+    return (instance, metadata.get("skip_permissions"), metadata.get("read_only_mode"),
+            metadata.get("capabilities"), metadata.get("policy_support"))
 
 
 def _live_target(node, adapter_id):
@@ -454,9 +454,11 @@ def _target_workspace(source_node_id, target_node_id, source_adapter_id, target_
 
 
 def _fit_turn_payload(prompt_kwargs: dict, diff_text: str, diff_truncated: bool,
-                      request_id: str, workspace_id: str | None) -> tuple[bytes, bool]:
+                      request_id: str, workspace_id: str | None, *, request_read_only: bool) -> tuple[bytes, bool]:
     payload = {"request_id": request_id, "prompt": build_second_look_prompt(
         **prompt_kwargs, diff_text=diff_text, diff_truncated=diff_truncated)}
+    if request_read_only:
+        payload["execution_policy"] = "read_only"
     if workspace_id is not None:
         payload["workspace_id"] = workspace_id
     encoded = encode_json(payload)
@@ -634,8 +636,13 @@ def run_second_look(hub, node_id: str, adapter_id: str, raw_tid: str, body: byte
             "reply_truncated": reply_truncated,
             "branch": branch,
         }
+        # The legacy read_only_enforced capability alone does not imply support for a new wire field.
+        support = target_meta.get("policy_support")
+        request_read_only = (support.get("read_only") in ("enforced", "prompt_only") if isinstance(support, dict)
+                             else target_meta.get("read_only_mode") == read_only_mode == "enforced")
         turn_body, fit_truncated = _fit_turn_payload(
             prompt_kwargs, diff_text, diff_truncated, "sl-" + token_hex(16), target_ws_id,
+            request_read_only=request_read_only,
         )
         turn_headers = {"Content-Type": JSON, "Content-Length": str(len(turn_body))}
         if remote:

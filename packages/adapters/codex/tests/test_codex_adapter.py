@@ -72,6 +72,7 @@ class FakeCodex:
 
     def spawn(self, argv, **kwargs):
         self.argv.append(argv)
+        self.env = kwargs.get("env", {})
 
         def handler(source, output, stderr):
             if self.reject_flags and "--enable" in argv:
@@ -842,6 +843,18 @@ class CodexTests(AdapterContractMixin, unittest.TestCase):
         self.addCleanup(adapter.close)
         return adapter
 
+    def test_cold_read_only_turn_resolves_rpc_only_workspace_on_its_own_connection(self):
+        adapter = self.make_adapter(workspace_roots=())
+        self.write_projects([])
+        self.assertEqual(adapter.list_workspaces(), [])
+        adapter.start_turn(TurnRequest("review", workspace_id="project", execution_policy="read_only"))
+        self.assertIsNone(adapter.conn)
+        self.assertEqual(len(self.fake.argv), 1)
+        self.assertIn("sandbox_mode=read-only", self.fake.argv[0])
+        calls = [m for m in self.fake.received if m.get("method") in ("project/list", "thread/start", "turn/start")]
+        self.assertEqual([m["method"] for m in calls], ["project/list", "thread/start", "turn/start"])
+        self.assertEqual([m["params"]["cwd"] for m in calls[1:]], [str(self.home)] * 2)
+
     def test_workspace_multi_root_reordering_keeps_names_ids_and_turn_cwd(self):
         adapter = self.make_adapter(workspace_roots=())
         code, docs = str(self.home / "代码"), str(self.home / "文档")
@@ -938,6 +951,54 @@ class CodexTests(AdapterContractMixin, unittest.TestCase):
         self.fake.projects = {"data": 1}
         self.write_projects({"not-a-path": {"name": "Missing root"}})
         self.assertEqual(adapter.list_workspaces(), [])
+
+    @patch.dict(os.environ, HYPERADE_CODEX_FULL_ACCESS="0")
+    def test_execution_policy_contract_and_pool(self):
+        path = Path(__file__).parents[3] / "protocol/fixtures/execution_policy.json"
+        spec = json.loads(path.read_text("utf-8"))["adapters"]["codex"]
+        adapter = self.make_adapter()
+        self.assertEqual(adapter.policy_support, spec["policy_support"])
+        self.assertEqual(adapter.health()["policy_support"], spec["policy_support"])
+        for policy, args in spec["cli_args"].items():
+            req = TurnRequest("review", execution_policy=policy)
+            adapter.start_turn(req)
+            argv = self.fake.argv[-1]
+            self.assertEqual(argv[argv.index("--disable") + 2:argv.index("--listen")], args)
+            adapter.start_turn(req)
+        self.assertEqual(len(self.fake.argv), 4)
+        resident = adapter.conn
+        for slot in ("1", "2", "2"):
+            adapter.start_turn(TurnRequest("isolated", worktree_env=(("HYPERADE_WORKTREE_SLOT", slot),)))
+            self.assertEqual(self.fake.env["HYPERADE_WORKTREE_SLOT"], slot)
+            self.assertEqual(self.fake.env["CODEX_HOME"], str(self.home))
+        self.assertEqual(len(self.fake.argv), 6)
+        self.assertIs(adapter.conn, resident)
+
+    def test_pool_retires_lost_and_replaced_connections(self):
+        adapter = self.make_adapter()
+        lost = adapter._connection(policy="read_only")
+        lost.close()
+        self.assertFalse(adapter._pool)
+        read = adapter._connection(policy="read_only")
+        default = adapter._connection()
+        with patch("hyperade_adapter_codex.adapter.find_cli", return_value=None):
+            self.assertTrue(adapter.refresh_executable())
+        self.assertFalse(adapter._pool or adapter.conn or read.alive or default.alive)
+
+    @patch.dict(os.environ, HYPERADE_CODEX_FULL_ACCESS="1")
+    def test_explicit_policy_overrides_host_even_on_retry_and_room(self):
+        adapter = self.make_adapter()
+        self.fake.reject_flags = True
+        adapter.start_turn(TurnRequest("review", execution_policy="read_only"))
+        self.fake.reject_flags = False
+        adapter.start_turn(TurnRequest("room", room_mcp=self.room_launch(), execution_policy="workspace_auto",
+                                       worktree_env=(("HYPERADE_PORT_BASE", "3000"),)))
+        self.assertEqual(self.fake.env["HYPERADE_PORT_BASE"], "3000")
+        self.assertEqual(len(self.fake.argv), 3)
+        for argv in self.fake.argv:
+            expected = ["sandbox_mode=workspace-write", "approval_policy=on-request"] if "--strict-config" in argv else [
+                "sandbox_mode=read-only", "approval_policy=never"]
+            self.assertEqual([argv[i+1] for i, arg in enumerate(argv) if arg == "-c"], expected)
 
     @patch.dict(os.environ, HYPERADE_CODEX_FULL_ACCESS="1")
     def test_host_full_access_for_resident_retry_and_room(self):

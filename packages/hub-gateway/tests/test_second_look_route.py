@@ -178,6 +178,16 @@ class SecondLookRouteTests(unittest.TestCase):
                 self.assertEqual(res["error"], "ingress_denied")
             read.assert_not_called()
 
+    def test_review_dispatches_explicit_policy_only_to_capable_targets(self):
+        adapters = {aid: _make_adapter("local", aid, self.repo) for aid in ("codex", "claude-code", "agy-acp")}
+        adapters["claude-code"].policy_support = {"read_only": "enforced"}
+        adapters["agy-acp"].policy_support = {"read_only": "prompt_only"}
+        self._start(adapters=adapters)
+        for aid, level in (("claude-code", "enforced"), ("agy-acp", "prompt_only")):
+            res = self._call("POST", f"{BASE}/rev/second-look", 201, {"target_adapter_id": aid})
+            self.assertEqual(res["read_only_mode"], level)
+            self.assertEqual(adapters[aid]._captured[0].execution_policy, "read_only")
+
     def test_encoded_tid_redaction_read_only_modes_and_worktree_untouched(self):
         self._start()
         (self.repo / "app.py").write_bytes(b"value = 2\n")
@@ -210,6 +220,7 @@ class SecondLookRouteTests(unittest.TestCase):
         claude = self.local_adapters["claude-code"]
         self.assertEqual(len(claude._captured), 1)
         req = claude._captured[0]
+        self.assertEqual(req.execution_policy, "default")
         self.assertIsNone(req.thread_id)
         self.assertIn("value = 2", req.prompt)
         self.assertIn("Done using", req.prompt)

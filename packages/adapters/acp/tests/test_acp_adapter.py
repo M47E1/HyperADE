@@ -19,9 +19,12 @@ class Peer:
         self.reject, self.serial, self.image = "reject_once", 0, None
         self.updates = []
         self.reply = "Reply"
+        self.tool = {"title": "Confirm fixture", "toolCallId": "tool"}
+        self.envs = []
 
     def spawn(self, argv, **options):
         self.args.append(argv)
+        self.envs.append(options.get("env", {}))
         return PipeProcess(self.run, **options)
 
     def run(self, stream, out, stop):
@@ -60,7 +63,7 @@ class Peer:
                     if self.reject:
                         options.append({"kind": self.reject, "optionId": "no", "name": "No"})
                     send(id="permission", method="session/request_permission", params={
-                        "sessionId": tid, "toolCall": {"title": "Confirm fixture", "toolCallId": "tool"},
+                        "sessionId": tid, "toolCall": self.tool,
                         "options": options})
                 if self.hold:
                     sessions[tid] = rid
@@ -80,10 +83,12 @@ class AcpTests(AdapterContractMixin, unittest.TestCase):
         self.peer = Peer()
         return self.adapter(**kwargs)
 
-    def adapter(self, **kwargs):
-        return AcpAdapter(adapter_id="opencode", display_name="Fixture ACP", cli_name="fixture",
+    def adapter(self, adapter_id=None, **kwargs):
+        preset = ACP_PRESETS.get(adapter_id, {"display_name": "Fixture ACP", "command": "fixture", "args": ()})
+        options = {"exe": str(Path(sys.executable).resolve()), "spawn": self.peer.spawn, "cli_args": preset["args"]}
+        return AcpAdapter(adapter_id=adapter_id or "opencode", display_name=preset["display_name"], cli_name=preset["command"],
                           data_dir=self.root / "threads", workspace_roots=[self.root],
-                          timeout=2, prompt_timeout=4, **({"exe": str(Path(sys.executable).resolve()), "spawn": self.peer.spawn} | kwargs))
+                          timeout=2, prompt_timeout=4, **(options | kwargs))
 
     def _wire_adapter(self):
         adapter = self._contract_adapter()
@@ -93,6 +98,7 @@ class AcpTests(AdapterContractMixin, unittest.TestCase):
     def test_builtin_presets(self):
         self.assertEqual({k: (p["display_name"], p["command"], p["args"]) for k, p in ACP_PRESETS.items()}, {
             "opencode": ("OpenCode", "opencode", ("acp",)),
+            "claude-acp": ("Claude ACP", "claude-agent-acp", ()),
             "gemini-cli": ("Gemini CLI", "gemini", ("--acp",)),
             "kimi-code": ("Kimi Code", "kimi", ("acp",)),
             "qwen-code": ("Qwen Code", "qwen", ("--acp",)),
@@ -107,6 +113,78 @@ class AcpTests(AdapterContractMixin, unittest.TestCase):
                 self.assertEqual(validate_adapter_id(aid), aid)
                 self.assertEqual(ADAPTER_IDS.count(aid), 1)
                 self.assertIs(preset.get("experimental", False), aid in experimental)
+
+    def test_execution_policy_contract_and_handshake(self):
+        path = Path(__file__).parents[3] / "protocol/fixtures/execution_policy.json"
+        specs = json.loads(path.read_text("utf-8"))["adapters"]
+        for aid in ("claude-acp", "kimi-code", "custom"):
+            adapter = self.make_adapter(adapter_id=aid)
+            self.addCleanup(adapter.close)
+            spec = specs[aid if aid == "claude-acp" else "experimental_acp"]
+            self.assertEqual(adapter.policy_support, spec["policy_support"])
+            self.assertEqual(adapter.health()["policy_support"], spec["policy_support"])
+            for policy, rpc in spec["rpc"].items():
+                req = TurnRequest("test", execution_policy=policy)
+                if adapter.policy_support[policy] == "unsupported":
+                    with self.assertRaises(AdapterError) as caught:
+                        adapter.start_turn(req)
+                    self.assertEqual((caught.exception.status, caught.exception.code), (400, "unsupported_policy"))
+                    continue
+                tid = adapter.start_turn(req)["thread_id"]
+                self.assertEqual(self.peer.inbox[0]["method"], "initialize")
+                calls = [m["params"] for m in self.peer.inbox
+                         if m.get("method") == "session/set_mode" and m["params"]["sessionId"] == tid]
+                self.assertEqual(calls, [{"sessionId": tid, "modeId": rpc["mode_role"]}] if rpc else [])
+
+    def test_read_only_denies_writes_before_inbox_even_after_steer(self):
+        adapter = self.make_adapter(adapter_id="claude-acp")
+        self.addCleanup(adapter.close)
+        self.peer.hold = self.peer.ask = True
+        self.peer.tool = {"kind": "edit", "title": "Review"}
+        env = (("HYPERADE_WORKTREE_SLOT", "6"),)
+        with patch.object(adapter.events, "publish", wraps=adapter.events.publish) as publish:
+            tid = adapter.start_turn(TurnRequest("review", execution_policy="read_only", worktree_env=env))["thread_id"]
+            answers = lambda: [m["result"]["outcome"] for m in self.peer.inbox if m.get("id") == "permission"]
+            until(lambda: len(answers()) == 1)
+            self.peer.tool = {"kind": "read", "name": "RunShellCommand"}
+            self.peer.reject = None
+            restart = adapter.steer_or_stop(tid, "steer", "continue")
+            self.assertEqual((restart["execution_policy"], restart["policy_enforcement"]), ("read_only", "enforced"))
+            until(lambda: len(answers()) == 2)
+            self.assertEqual(answers(), [{"outcome": "selected", "optionId": "no"}, {"outcome": "cancelled"}])
+            self.assertFalse(any(c.args[0] == "turn.approval_required" for c in publish.call_args_list))
+        self.assertFalse(adapter.permissions)
+        self.assertEqual([e["HYPERADE_WORKTREE_SLOT"] for e in self.peer.envs], ["6"])
+        self.assertEqual([m["params"]["modeId"] for m in self.peer.inbox
+                          if m.get("method") == "session/set_mode"], ["plan", "plan"])
+
+    def test_permission_matrix(self):
+        options = [{"kind": "allow_once", "optionId": "yes"}, {"kind": "reject_once", "optionId": "no"}]
+        for policy in ("read_only", "workspace_auto", "full_access"):
+            adapter = self.make_adapter(adapter_id="claude-acp")
+            self.addCleanup(adapter.close)
+            self.peer.hold = True
+            tid = adapter.start_turn(TurnRequest("test", execution_policy=policy))["thread_id"]
+            conn = adapter.active[tid].conn
+            calls = [{"kind": "edit", "locations": [{"path": "a.txt"}]},
+                     {"kind": "execute"}, {"kind": "read", "title": "WriteFile"}, {},
+                     {"kind": "edit", "locations": [{"path": "a.txt"}, {"path": "../b.txt"}]},
+                     {"kind": "edit", "locations": [{"path": ".env"}]}, {"kind": "edit"},
+                     {"kind": "edit", "locations": [{"path": "a.txt"}], "rawInput": {"command": "run"}},
+                     {"kind": "other"}, {"kind": "delete"}, {"kind": "move"},
+                     {"kind": "think", "rawInput": {"command": "run"}},
+                     {"kind": "read", "title": "read file"}]
+            with patch.object(conn, "reply_permission") as reply:
+                for i, tool in enumerate(calls):
+                    adapter._permission(conn, i, dict(sessionId=tid, options=options, toolCall=tool))
+                if policy == "read_only":
+                    self.assertEqual([c.args for c in reply.call_args_list], [(i, "no") for i in range(len(calls)-1)])
+                elif policy == "workspace_auto":
+                    reply.assert_called_once_with(0, "yes")
+                else:
+                    self.assertIn((0, "yes"), [c.args for c in reply.call_args_list])
+                    self.assertIn((5, "no"), [c.args for c in reply.call_args_list])
+            self.assertEqual(len(adapter.permissions) + reply.call_count, len(calls))
 
     def test_custom_validation(self):
         preset = {"id": "extra", "display_name": "Extra", "command": "extra-cli", "args": ["--acp"]}

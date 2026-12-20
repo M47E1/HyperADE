@@ -85,6 +85,13 @@ class SecondLookUnitTests(unittest.TestCase):
                 decode_thread_id(bad)
 
     def test_skip_permissions_and_read_only_classification(self):
+        meta = {"policy_support": {"read_only": "enforced"}}
+        self.assertEqual(classify_read_only_mode("codex", meta), "enforced")
+        for flags in ({"skip_permissions": True}, {"capabilities": {"approvals": False}},
+                      {"is_remote": True}, {"is_local_embedded": False}):
+            self.assertEqual(classify_read_only_mode("agy-acp", meta | flags), "prompt_only")
+        self.assertEqual(classify_read_only_mode("codex", {"policy_support": {"read_only": "prompt_only"},
+                                                            "read_only_mode": "enforced"}), "prompt_only")
         self.assertTrue(skip_permissions_enabled({"HYPERADE_AGY_SKIP_PERMISSIONS": "1"}))
         for env in ({}, {"HYPERADE_AGY_SKIP_PERMISSIONS": "0"}, {"HYPERADE_AGY_SKIP_PERMISSIONS": "true"}):
             self.assertFalse(skip_permissions_enabled(env))

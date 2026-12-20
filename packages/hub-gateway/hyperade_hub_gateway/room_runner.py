@@ -32,6 +32,7 @@ from hyperade_protocol.extensions import extension_query
 from hyperade_state_store import rooms
 from hyperade_state_store.artifacts import strip_artifacts
 
+from .auth_tiers import turn_adapter_meta
 from .inbox_service import _UNSET, turn_evidence
 from .local import EmbeddedNode, object_body
 from .remote import JSON, JSON_LIMIT, PREFIX, missing_session_message, reply
@@ -47,14 +48,19 @@ _END = ("turn.completed", "turn.failed", "turn.stopped")
 _INACTIVE = ("removed", "dormant")
 _FENCE_NONE, _FENCE_ALIAS, _FENCE_ALL = 0, 1, 2
 _REJECTED = ("thread_busy", "stale_turn_seq", "adapter_busy", "turn_rejected", "worktree_isolation_required",
+             "unsupported_policy", "worktree_required_for_auto", "owner_loopback_required",
              "adapter_retired", "invalid_request", "unsupported", "not_found", "auth_required", "payload_too_large",
              "session_not_found", "thread_not_found", "denied")
 _RULES = ("Never push or merge. Never share raw directories, credentials, logs or environment. "
           "For cross-node handoff use Task Handoff (verify patch_sha256) and Drop v2. "
           "Ask the operator for approval when required; silence is not consent.")
-_TIERS = {"read_only": "Read only. Do not write any files or run mutating commands.",
-          "plan": "Plan only. Do not edit.", "ask": "Ask before editing.",
-          "auto_edit": "Edit only this workspace.", "full_access": "Local owner authorized full access."}
+_TIERS = {
+    "read_only": ("read_only", "Read only. Do not write any files or run mutating commands."),
+    "plan": ("read_only", "Plan only. Do not edit."),
+    "ask": ("default", "Ask before editing."),
+    "auto_edit": ("workspace_auto", "Edit only this workspace."),
+    "full_access": ("full_access", "Local owner authorized full access."),
+}
 
 
 def worktree_task_id(room_id, nickname, seat_epoch, max_nick=20, *, seat_id=None, attempt=0):
@@ -677,9 +683,18 @@ class RoomRunner:
     def _context(self, seat, owner):
         return self.hub.room_permission_context(seat["node_id"], owner_on_loopback=owner)
 
+    def _seat_policy(self, seat, tier, owner):
+        if not isinstance(seat["node_id"], str) or not isinstance(tier, str) or tier not in _TIERS:
+            raise rooms.InvalidRoomInput()
+        context = self._context(seat, owner)
+        node = self.hub._peek_node(seat["node_id"])
+        meta = dict(turn_adapter_meta(node, seat["adapter_id"]), id=seat["adapter_id"])
+        return dict(context, execution_policy=_TIERS[tier][0],
+                    policy_enforcement=rooms.permission_enforcement(meta | context, tier))
+
     def _add(self, db, rid, data, owner):
         _fields(data, _TARGET, "nickname permission_tier is_starter")
-        return rooms.add_seat(db, rid, **data, **self._context(data, owner))
+        return rooms.add_seat(db, rid, **data, **self._seat_policy(data, data.get("permission_tier", "ask"), owner))
 
     def create(self, data, owner):
         _fields(data, "title mode", "max_turns seats")
@@ -1358,11 +1373,11 @@ class RoomRunner:
                 elif replace:
                     target = {k: data.get(k, before[k]) for k in _TARGET.split()}
                     seat = rooms.seat_rebind(*args, **target, permission_tier=data.get("permission_tier"),
-                                             **self._context(target, owner), **options)
+                                             **self._seat_policy(target, "ask", owner), **options)
                     # Rebind deliberately resets privileges to ask. Only carry an
                     # explicit restriction across it, never a more permissive tier.
                     if data.get("permission_tier") == "read_only":
-                        seat = rooms.seat_set_permission(*args, "read_only", **self._context(target, owner))
+                        seat = rooms.seat_set_permission(*args, "read_only", **self._seat_policy(target, "read_only", owner))
                 elif action == "dormant":
                     self._release(db, rid, sid)
                     rooms._cancel_decisions(db, rid, options["cancelled_decision_ids"], seat_id=sid)
@@ -1378,7 +1393,8 @@ class RoomRunner:
                             s["status"] in ("busy", "waiting") for s in rooms.list_seats(db, rid)):
                         _phase(db, rid, "idle")
                 else:
-                    seat = rooms.seat_set_permission(*args, data["permission_tier"], **context)
+                    tier = data["permission_tier"]
+                    seat = rooms.seat_set_permission(*args, tier, **self._seat_policy(before, tier, owner))
                     if before["permission_tier"] != seat["permission_tier"]:
                         seat = rooms.seat_afresh(*args, **context)
             if action == "stop" and rid in self._blind:
@@ -1756,11 +1772,16 @@ class RoomRunner:
                 if turn.collection:
                     turn.collection.pending.add((*turn.origin, turn.workspace_id))
 
-            tier = _TIERS[turn.seat["permission_tier"]]
+            policy, tier = _TIERS[turn.seat["permission_tier"]]
             prompt = f"{_RULES}\n{tier}\n\n" + self.hub.room_broker.guard.final_text(turn.prompt)
             if turn.collection:
                 prompt = "Answer independently. Do not access peer messages, search or artifacts.\n" + prompt
             body = {"workspace_id": turn.workspace_id, "request_id": turn.request_id, "prompt": prompt}
+            support = turn_adapter_meta(turn.node, turn.seat["adapter_id"]).get("policy_support")
+            if (policy != "default" and isinstance(support, dict) and support.get(policy) in ("enforced", "prompt_only")
+                    and (policy != "workspace_auto" or turn.seat["worktree_task_id"])
+                    and (policy != "full_access" or turn.owner and isinstance(turn.node, EmbeddedNode))):
+                body["execution_policy"] = policy
             if turn.seat["thread_id"]:
                 body["thread_id"] = turn.seat["thread_id"]
             raw = encode_json(body)
@@ -1778,7 +1799,7 @@ class RoomRunner:
             turn.unconfirmed = True
             response = self.hub.task_request(turn.seat["node_id"], turn.node, target,
                                              {"Content-Type": JSON, "Content-Length": str(len(raw))}, raw,
-                                             validate_receipt=validate, room_mcp=launch)
+                                             validate_receipt=validate, room_mcp=launch, direct_loopback_owner=turn.owner)
             receipt = self._result(response, embedded=isinstance(turn.node, EmbeddedNode))
             try:
                 with self.hub.lock:
