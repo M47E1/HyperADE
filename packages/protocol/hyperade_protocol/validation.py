@@ -183,7 +183,8 @@ def validate_nodes_registry(value: object, *, strict_transport: bool = False) ->
     registry = _record(value, "registry", "schema hub nodes")
     if type(registry["schema"]) is not int or registry["schema"] != 1:
         raise ValueError("schema must be integer 1")
-    hub = _record(registry["hub"], "hub", "ingress_mode", "listen allowed_cidrs lan_pair_cidrs cloudflare_access")
+    hub = _record(registry["hub"], "hub", "ingress_mode",
+                  "listen allowed_cidrs lan_pair_cidrs require_encryption cloudflare_access")
     if hub["ingress_mode"] not in ("tailscale-direct", "cloudflare-access"):
         raise ValueError("invalid ingress_mode")
     if "listen" in hub:
@@ -193,6 +194,8 @@ def validate_nodes_registry(value: object, *, strict_transport: bool = False) ->
             raise ValueError("allowed_cidrs must be an array")
         for cidr in hub["allowed_cidrs"]:
             ipaddress.ip_network(_text(cidr, "CIDR", _CIDR))
+    if type(hub.get("require_encryption", False)) is not bool:
+        raise ValueError("require_encryption must be boolean")
     if "lan_pair_cidrs" in hub:
         if not isinstance(hub["lan_pair_cidrs"], list):
             raise ValueError("lan_pair_cidrs must be an array")

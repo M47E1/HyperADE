@@ -70,8 +70,8 @@ from .local import EmbeddedNode, UnavailableNode, create_local_node, object_body
 from .notify import NotifyStore
 from .paths import INSTANCE_LOCK, read_registry, startup_paths
 from .remote import (JSON, JSON_LIMIT, MEDIA_LIMIT, PREFIX, CursorReset, RemoteNode, adapter_allowlist,
-                     drop_media_name, pair_remote_node, reply, snapshot_capabilities, snapshot_compute,
-                     valid_media_mime, validate_reverse_peer)
+                     check_pairing_transport, drop_media_name, pair_remote_node, reply, snapshot_capabilities,
+                     snapshot_compute, valid_media_mime, validate_reverse_peer)
 from .room_broker import RoomBroker
 from .room_runner import RoomRunner
 from .ssh_nodes import SshNodeManager
@@ -81,6 +81,15 @@ from .theme import ThemeStore
 from .updater import UpdateManager
 
 logger = logging.getLogger(__name__)
+
+
+class MissingHubIdentity(ValueError):
+    """A registry with remote peers needs the original signing identity."""
+
+
+class HubDatabaseTooNew(ValueError):
+    """StateStore refused a schema from a newer Hub."""
+
 
 _NODE = r"/api/nodes/([a-z0-9][a-z0-9_-]{0,31})"
 _ROUTE = re.compile(
@@ -350,6 +359,7 @@ class EventLog:
                 yield b"event: heartbeat\ndata: " + encode_json(
                     {"type": "heartbeat", "seq": 0, "ts": utc_now(), "node_id": "hub",
                      "adapter_id": "codex", "payload": {}}) + b"\n\n"
+            # Yield outside ready: a stalled /api/events writer must never stall a publisher.
             for seq, prefix, data, _, local_only, *_ in rows:
                 if stopped() or self.floor != floor:
                     return
@@ -416,6 +426,7 @@ class Gateway(SetupOnboarding):
         # Only owner-initiated requests take this guard; incoming Node callbacks never do.
         self._mesh_requests = Lock()
         self._write_local = local()
+        self._extension_version = 0
         self._drain_timeout = 10.0
         self._close_lock_timeout = 2.0
         self._active_writes = 0
@@ -513,7 +524,15 @@ class Gateway(SetupOnboarding):
             directory = lock.anchored_dir()
             self._store_identity = lock.file_stat("state.db", reserve=True)
             lock.verify_dir(self.data)
-            store = StateStore(directory)
+            try:
+                store = StateStore(directory)
+            except ValueError as exc:
+                # Only the store's version check can diagnose an incompatible database.
+                detail = str(exc).lower()
+                if (("schema" in detail or "database" in detail or "state.db" in detail)
+                        and ("newer" in detail or "too new" in detail)):
+                    raise HubDatabaseTooNew("Hub database version is too new; check state.db") from exc
+                raise
             self._verify_instance(store)
             self.store = store
         else:
@@ -575,7 +594,7 @@ class Gateway(SetupOnboarding):
                 self.public = public_key_from_seed(self.seed)
             except FileNotFoundError:
                 if peers:
-                    raise ValueError("Paired peers require the original hub identity") from None
+                    raise MissingHubIdentity("Paired peers require the original hub identity") from None
             for row in peers:
                 self._connect(row)
         if not getattr(self, "_local_started", False):
@@ -1085,8 +1104,9 @@ class Gateway(SetupOnboarding):
     def resolve_decision(self, item_id, decision, **kwargs):
         return inbox_service.resolve_decision(self, item_id, decision, **kwargs)
 
-    def resolve_external_approval(self, approval_id, decision, *, expected_epoch=None):
-        return inbox_service.resolve_external_approval(self, approval_id, decision, expected_epoch=expected_epoch)
+    def resolve_external_approval(self, approval_id, decision, *, expected_epoch=None, owner_on_loopback=False):
+        return inbox_service.resolve_external_approval(self, approval_id, decision, expected_epoch=expected_epoch,
+                                                       owner_on_loopback=owner_on_loopback)
 
     def resolve_inbox_request(self, item_id, payload, *, expected_epoch=None, owner_on_loopback=False):
         return inbox_service.resolve_inbox_request(self, item_id, payload, expected_epoch=expected_epoch,
@@ -1429,6 +1449,7 @@ class Gateway(SetupOnboarding):
     def _connect(self, row):
         # Registry entries without hub_id were paired with the visible local ID.
         client = RemoteNode(row, row.get("hub_id", self.local_id), self.seed,
+                            require_encryption=self.require_encryption,
                             on_connection_change=self._remote_connection_changed)
         self._conn_seq += 1
         client._hub_conn_id = self._conn_seq
@@ -1575,6 +1596,37 @@ class Gateway(SetupOnboarding):
                                                      and self.ingress == "tailscale-direct"),
                     **({"error": self._mobile_error or self._setup_error} if self._mobile_error or self._setup_error else {}))
 
+    @property
+    def require_encryption(self):
+        return bool((getattr(self, "registry", None) or {}).get("hub", {}).get("require_encryption", False))
+
+    def lan_security(self):
+        with self.lock:
+            return {"require_encryption": self.require_encryption,
+                    "lan_pair_cidrs": list(self.registry["hub"].get("lan_pair_cidrs", ())),
+                    "crypto_available": aead.is_available()}
+
+    def set_lan_security(self, changes):
+        if not isinstance(changes, dict) or not changes or changes.keys() - {"lan_pair_cidrs", "require_encryption"}:
+            raise ValueError("Expected LAN pairing policy")
+        # An outbound pairing releases pair_lock during the network exchange.
+        with self._mesh_requests, self.pair_lock, self._hold_instance():
+            if not self._registry_authoritative:
+                raise AdapterError(503, "mesh_registry_unavailable", "Restore nodes.json before editing")
+            cfg = self.registry["hub"] | deepcopy(changes)
+            registry = validate_nodes_registry(dict(self.registry, hub=cfg))
+            networks = tuple(map(ipaddress.ip_network, cfg.get("lan_pair_cidrs", ())))
+            self._save_registry(registry)
+            with self.lock:
+                required = cfg.get("require_encryption", False)
+                if required != self.require_encryption:
+                    for row in self._peers():
+                        client = self.remote.get(row["id"])
+                        if isinstance(client, RemoteNode):
+                            client.set_require_encryption(required)
+                self.registry, self._lan_networks = registry, networks
+                return self.lan_security()
+
     def pair_node(self, request, *, owner_on_loopback=True):
         with self._mesh_requests:
             return self._pair_node(request, owner_on_loopback=owner_on_loopback)
@@ -1619,6 +1671,7 @@ class Gateway(SetupOnboarding):
             ip = str(ipaddress.ip_address(ip))
             if any(n["tailscale_ip"] == ip and n["port"] == port for n in self.registry["nodes"]):
                 return reply({"error": "node_already_paired"}, 409)
+            check_pairing_transport(ip, self.require_encryption)
         if tailnet:
             transport, options = classify_transport(ip), {}
             local = self.discover_nodes()["self"]
@@ -1712,7 +1765,7 @@ class Gateway(SetupOnboarding):
                 with self.pair_lock:
                     existing = any(n["id"] == row["id"] and n["public_key"] == row["public_key"] for n in self._peers())
                 if not existing:
-                    cleanup = RemoteNode(row, identity["id"], seed)
+                    cleanup = RemoteNode(row, identity["id"], seed, require_encryption=self.require_encryption)
                     try:
                         cleanup.revoke()
                     finally:
@@ -1765,7 +1818,9 @@ class Gateway(SetupOnboarding):
     def _registry_with_peer(self, row):
         validate_nodes_registry(dict(self.registry, nodes=[row]), strict_transport=True)
         nodes = [n for n in self.registry["nodes"] if n["id"] != row["id"]]
-        return validate_nodes_registry(dict(self.registry, nodes=[*nodes, row]))
+        registry = validate_nodes_registry(dict(self.registry, nodes=[*nodes, row]))
+        self._registry_bytes(registry)  # Before reverse registration or detaching a previous generation.
+        return registry
 
     def _install_mesh_row(self, row, registry):
         """Under pair_lock: reserve the ID, persist unlocked from Hub readers, then publish once."""
@@ -1846,6 +1901,7 @@ class Gateway(SetupOnboarding):
             local_ip = server.server_address[0]
             if not is_allowed_ip(mutual_node["tailscale_ip"], TAILNET):
                 return None
+            check_pairing_transport(mutual_node["tailscale_ip"], self.require_encryption)
             self._ensure_pairing_identity()
             reverse = self._self(local_ip, pairing=True)
             if any(reverse["id"] == peer["id"] or reverse["public_key"] == peer["public_key"]
@@ -1876,14 +1932,22 @@ class Gateway(SetupOnboarding):
             except Exception:
                 logger.warning("Could not publish host pairing updates", exc_info=True)
 
+    @staticmethod
+    def _registry_bytes(registry):
+        raw = encode_json(registry)
+        if len(raw) > 1 << 20:
+            raise AdapterError(413, "registry_too_large", "nodes.json exceeds 1 MiB")
+        return raw
+
     def _save_registry(self, registry):
         base = self.registry
+        raw = self._registry_bytes(registry)
         self.config.parent.mkdir(parents=True, exist_ok=True)
         tmp = None
         try:
             with tempfile.NamedTemporaryFile(dir=self.config.parent, delete=False) as stream:
                 tmp = Path(stream.name)
-                stream.write(encode_json(registry))
+                stream.write(raw)
                 stream.flush()
                 os.fsync(stream.fileno())
             if self.registry is not base:
@@ -2280,6 +2344,35 @@ class Gateway(SetupOnboarding):
     def require_live_extensions(self):
         if self.demo_mode:
             raise AdapterError(409, "extensions_disabled_in_demo", "Extensions are disabled in demo mode")
+
+    def _extension_change(self, reason, action, *args, **kwargs):
+        from .extensions import publish_extension_update
+
+        # Reload consumes the reason on this thread. A config-only save may not reload.
+        previous = getattr(self._write_local, "extension_reason", None)
+        self._write_local.extension_reason = reason
+        try:
+            result = action(*args, **kwargs)
+            if self._write_local.extension_reason:
+                publish_extension_update(self)
+            return result
+        finally:
+            self._write_local.extension_reason = previous
+
+    def install_extension(self, *args, **kwargs):
+        return self._extension_change("install", super().install_extension, *args, **kwargs)
+
+    def toggle_extension(self, ext_id, payload):
+        reason = "enable" if isinstance(payload, dict) and payload.get("enabled") else "disable"
+        return self._extension_change(reason, super().toggle_extension, ext_id, payload)
+
+    def delete_extension(self, ext_id):
+        return self._extension_change("remove", super().delete_extension, ext_id)
+
+    def extension_config(self, ext_id, values=None):
+        if not isinstance(values, dict) or "_preflight" in values:
+            return super().extension_config(ext_id, values)
+        return self._extension_change("config", super().extension_config, ext_id, values)
 
     def _peek_node(self, node_id):
         """Identity check under the registry lock, including inside a store transaction."""

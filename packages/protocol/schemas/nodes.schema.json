@@ -21,8 +21,10 @@
           },
           "default": ["127.0.0.0/8", "100.64.0.0/10"]
         },
+        "require_encryption": {"type": "boolean", "default": false},
         "lan_pair_cidrs": {
           "type": "array",
+          "default": [],
           "description": "Outbound LAN pairing only. Each RFC1918 or IPv6 ULA prefix must be a valid network with no host bits set.",
           "items": {
             "type": "string",

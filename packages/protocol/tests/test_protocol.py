@@ -382,6 +382,21 @@ class ValidationTests(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         p.validate_nodes_registry(value, strict_transport=True)
 
+    def test_optional_encryption_policy_preserves_legacy_wire_shape(self):
+        fields = schema("nodes")["$defs"]["hub"]["properties"]
+        self.assertEqual(fields["lan_pair_cidrs"]["default"], [])
+        self.assertIs(fields["require_encryption"]["default"], False)
+        value = registry()
+        self.assertNotIn("require_encryption", p.validate_nodes_registry(value)["hub"])
+        for option in (False, True):
+            value["hub"]["require_encryption"] = option
+            self.assertIs(p.validate_nodes_registry(value)["hub"]["require_encryption"], option)
+            self.assertNotIn("lan_pair_cidrs", value["hub"])
+        for option in (0, 1, None, "false", [], {}):
+            value["hub"]["require_encryption"] = option
+            with self.subTest(option=option), self.assertRaises(ValueError):
+                p.validate_nodes_registry(value)
+
     def test_lan_pair_cidrs_is_independent_and_strict(self):
         value = registry()
         self.assertNotIn("lan_pair_cidrs", p.validate_nodes_registry(value)["hub"])

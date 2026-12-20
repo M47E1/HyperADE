@@ -1391,8 +1391,17 @@ def reload_registries(hub, app):
         raise AdapterError(503, "state_lock_timeout", "Extension state changed during reload")
     _close_pair(old, old_node)
     if old is not None and not hub.demo_mode:
+        publish_extension_update(hub)
+
+
+def publish_extension_update(hub):
+    with hub.lock:
+        reason = getattr(hub._write_local, "extension_reason", None) or "reload"
+        hub._write_local.extension_reason = None
+        # A restarted Hub can replay earlier versions from its persistent event log.
+        hub._extension_version = max(hub._extension_version, hub.log.cursor()) + 1
         hub._publish({"type": "extensions.updated", "node_id": "hub", "adapter_id": "system",
-                      "ts": utc_now(), "payload": {}}, demo=False)
+                      "ts": utc_now(), "payload": {"reason": reason, "version": hub._extension_version}}, demo=False)
 
 
 def extension_listing(hub):

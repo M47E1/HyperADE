@@ -54,7 +54,7 @@ def validate_cloudflare(value):
 
 
 def validate_setup(value):
-    _fields(value, {"custom_acp", "ext_dirs", "host_node", "mobile_tailscale", "cloudflare_tunnel"})
+    _fields(value, {"custom_acp", "ext_dirs", "host_node", "mobile_tailscale", "cloudflare_tunnel", "crypto_python"})
     host = _fields(value.get("host_node", {}), {"enabled", "port"})
     mobile = _fields(value.get("mobile_tailscale", {}), {"enabled"})
     port = host.get("port", 18090)
@@ -64,11 +64,17 @@ def validate_setup(value):
     paths = value.get("ext_dirs", [])
     if not isinstance(paths, list) or len(paths) > 32:
         raise ValueError("Invalid extension directory list")
-    return {"custom_acp": validate_custom_acp(value.get("custom_acp", [])),
-            "ext_dirs": list(merge_dirs(map(ext_path, paths))),
-            "host_node": {"enabled": host.get("enabled", False), "port": port},
-            "mobile_tailscale": {"enabled": mobile.get("enabled", False)},
-            "cloudflare_tunnel": validate_cloudflare(value.get("cloudflare_tunnel", {}))}
+    settings = {"custom_acp": validate_custom_acp(value.get("custom_acp", [])),
+                "ext_dirs": list(merge_dirs(map(ext_path, paths))),
+                "host_node": {"enabled": host.get("enabled", False), "port": port},
+                "mobile_tailscale": {"enabled": mobile.get("enabled", False)},
+                "cloudflare_tunnel": validate_cloudflare(value.get("cloudflare_tunnel", {}))}
+    if "crypto_python" in value:
+        path = value["crypto_python"]
+        if not isinstance(path, str) or not path.strip() or len(path) > 4096 or not path.isprintable():
+            raise ValueError("Invalid crypto_python")
+        settings["crypto_python"] = path
+    return settings
 
 
 class SetupStore:
@@ -77,9 +83,9 @@ class SetupStore:
         self.legacy_path = data / "setup.json"
         self.custom_acp_conflicts = []
 
-    def load(self):
+    def _read(self):
         try:
-            with private_directory(self.path.parent):
+            with private_directory(self.path.parent, create=False):
                 raw = read_private(self.path, max_bytes=SETUP_LIMIT)
         except FileNotFoundError:
             # Don't ask the private-file reader to validate the mode of an
@@ -87,20 +93,30 @@ class SetupStore:
             try:
                 self.legacy_path.lstat()
             except FileNotFoundError:
-                self.custom_acp_conflicts = []
-                return validate_setup({})
+                return {}
             raw = read_private(self.legacy_path, max_bytes=SETUP_LIMIT)
         value = decode_json(raw, max_bytes=SETUP_LIMIT)
         if not isinstance(value, dict):
             raise ValueError("Invalid setup fields")
+        return value
+
+    def load(self):
+        value = self._read()
         value["custom_acp"], conflicts = partition_stored_acp(
             value.get("custom_acp", []), value.pop("custom_acp_conflicts", []))
         value = validate_setup(value)
         self.custom_acp_conflicts = conflicts
         return value
 
-    def save(self, value, *, keep_conflicts=()):
+    def save(self, value, *, keep_conflicts=(), clear_crypto_python=False):
+        # Ordinary setup forms omit the CLI-only interpreter. Only a switch to the managed venv clears it.
+        if not clear_crypto_python and isinstance(value, dict) and "crypto_python" not in value:
+            stored = self._read()
+            if "crypto_python" in stored:
+                value = dict(value, crypto_python=stored["crypto_python"])
         value = validate_setup(value)
+        if clear_crypto_python:
+            value.pop("crypto_python", None)
         conflicts = [row for row in self.custom_acp_conflicts if row in keep_conflicts]
         raw = encode_json(dict(value, custom_acp_conflicts=conflicts) if conflicts else value)
         if len(raw) > SETUP_LIMIT:

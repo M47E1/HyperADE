@@ -15,6 +15,8 @@ from typing import NamedTuple
 from hyperade_artifact_sandbox.policy import sensitive_segment
 from hyperade_drop.fs import Directory, Part, is_plain_local
 
+from .crypto_env import DEFAULT_FLAGS
+
 _ROOT = Path(__file__).resolve().parents[3]
 _TEMPLATES = _ROOT / "packaging"
 _PROTECTED = {".bashrc", ".zshrc", *("." + agent for agent in ("claude", "codex"))}
@@ -62,7 +64,8 @@ def _port(value):
 def _entries(launcher, service, port=None):
     home = _absolute(Path.home())
     python, script = str(_absolute(sys.executable)), str(_absolute(launcher))
-    command = [python, "-I", "-S", "-B", script]
+    # Keep the bootstrap stable and isolated. "up" revalidates crypto-venv on every launch.
+    command = [python, *DEFAULT_FLAGS, script]
     listen = ["--listen", f"127.0.0.1:{port}"] if port is not None else []
     if sys.platform == "darwin":
         shortcut = "#!/bin/sh\nexec " + shlex.join([*command, "up", "--app", *listen]) + "\n"
@@ -70,9 +73,7 @@ def _entries(launcher, service, port=None):
         if service:
             name = "io.hyperade.hub.plist"
             agent = plistlib.loads((_TEMPLATES / "macos" / (name + ".tmpl")).read_bytes())
-            paths = {"{{PYTHON}}": python, "{{LAUNCHER}}": script}
-            agent["ProgramArguments"] = [paths.get(arg, arg) for arg in agent["ProgramArguments"]]
-            agent["ProgramArguments"].extend(listen)
+            agent["ProgramArguments"] = [*command, "up", *listen]
             legacy = {k: v for k, v in agent.items() if k not in ("WorkingDirectory", "EnvironmentVariables")}
             if env := {k: v for k, v in agent.get("EnvironmentVariables", {}).items() if k != "PATH"}:
                 legacy["EnvironmentVariables"] = env

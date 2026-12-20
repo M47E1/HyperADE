@@ -119,6 +119,7 @@ class _HubOptions(TypedDict, total=False):
     listen: str
     allowed_cidrs: list[str]
     lan_pair_cidrs: list[str]
+    require_encryption: bool
     cloudflare_access: CloudflareAccess
 
 

@@ -346,5 +346,6 @@ def handle_approval_route(handler, hub, method, path, url, *, owner_on_loopback,
         data = object_body(handler._body(APPROVAL_LIMIT))
         if data.keys() != {"decision"}:
             return _err(handler, "GET", 400, "invalid_request")
-        return _run_write(handler, hub, epoch, lambda: hub.resolve_external_approval(aid, data["decision"], expected_epoch=epoch))
+        return _run_write(handler, hub, epoch, lambda: hub.resolve_external_approval(
+            aid, data["decision"], expected_epoch=epoch, owner_on_loopback=owner_on_loopback))
     return _err(handler, method, 404, "not_found")

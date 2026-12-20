@@ -77,9 +77,10 @@ _INBOX_RESOLVE = re.compile(r"/api/inbox/([A-Za-z0-9_-]{1,128})/resolve")
 UPDATE = "/api/system/update/"
 OPEN_WORKSPACE = "/api/local/open-workspace"
 _FIREWALL = "/api/setup/firewall"
+_LAN_SECURITY = "/api/setup/lan-security"
 _SETUP_ROUTES = {
     "/api/setup/state": "GET", "/api/setup/rescan": "POST",
-    _FIREWALL: "GET",
+    _FIREWALL: "GET", _LAN_SECURITY: "GET",
     "/api/setup/custom-acp": "POST", "/api/setup/ext-dirs": "POST",
     "/api/mesh/host-node": "GET", "/api/mesh/host-node/enable": "POST",
     "/api/mesh/host-node/code": "POST", "/api/mesh/host-node/disable": "POST",
@@ -409,6 +410,11 @@ class Handler(BaseHTTPRequestHandler):
         return (self._one("Sec-CH-UA-Mobile") == "?1"
                 or re.search(r"Mobile|Android|iPhone|iPad", self._one("User-Agent", ""), re.I))
 
+    def _direct_desktop(self, peer):
+        return (self.server is self.server.gateway._primary and self._primary_local(peer)
+                and not self._mobile() and "Authorization" not in self.headers
+                and "X-HyperADE-Room-Token" not in self.headers)
+
     def _update_route(self, path, url, peer, *, epoch=None):
         srv, hub = self.server, self.server.gateway
         if not self._primary_local(peer):
@@ -555,7 +561,8 @@ class Handler(BaseHTTPRequestHandler):
                     or self._one("Transfer-Encoding") is not None):
                 return self._deny(400, "invalid_request")
             content_length = self._length()
-            if self.command in ("PUT", "PATCH", "OPTIONS"):
+            lan_put = self.command == "PUT" and path == _LAN_SECURITY
+            if self.command in ("PUT", "PATCH", "OPTIONS") and not lan_put:
                 if 0 < content_length <= max(APPROVAL_LIMIT, 16384):
                     with suppress(OSError, ValueError, DropError):
                         self._body(max(APPROVAL_LIMIT, 16384))
@@ -563,7 +570,7 @@ class Handler(BaseHTTPRequestHandler):
             terminal = TERMINAL_ROUTE.fullmatch(path)
             management = path == automations.ROOT or path.startswith(automations.ROOT + "/")
             webhook = automations.WEBHOOK.fullmatch(path)
-            if self.command != "POST" and content_length:
+            if self.command != "POST" and not lan_put and content_length:
                 if terminal or path.startswith("/api/rooms/") or management or webhook:
                     self._drain_reject()
                 return self._deny(400, "invalid_request")
@@ -572,7 +579,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self._ephemeral(path, url)
                 self._drain_reject()
                 return self._deny(403, "ingress_denied")
-            if self.command not in ("GET", "HEAD", "POST", "DELETE"):
+            if self.command not in ("GET", "HEAD", "POST", "DELETE") and not lan_put:
                 self._length()
                 self._drain_reject()
                 return self._deny(405, "method_not_allowed")
@@ -603,6 +610,14 @@ class Handler(BaseHTTPRequestHandler):
             deferred_body = (quick_tunnel or ephem_exec or sl_match or composer or management or webhook) and self.command == "POST"
             export_body = self._body(1024) if self.command == "POST" and THREAD_EXPORT.fullmatch(url.path) else None
             peer = self._ingress(hub)
+            if path == _LAN_SECURITY:
+                deferred_body = True
+                if peer is None or tunnel or not self._direct_desktop(peer):
+                    self._drain_reject(SETUP_LIMIT)
+                    return self._deny(403, "local_setup_only")
+                if self.path != path:
+                    self._drain_reject(SETUP_LIMIT)
+                    return self._deny(400, "invalid_request")
             made = MADE_ROUTE.fullmatch(path)
             if made and (tunnel or peer is None or not self._primary_local(peer) or self._mobile()
                          or self._one("Authorization")):
@@ -769,7 +784,7 @@ class Handler(BaseHTTPRequestHandler):
                             return self._deny(403, "forbidden")
                         return self._send(registry.dispatch("bot-bridge", "POST", "inbound", {}, self.headers, body))
                 if candidate is None or not hub.ephemeral.accepts_compute_token(compute[1], candidate):
-                    if sl_match or composer or terminal or room_route or management:
+                    if sl_match or composer or terminal or room_route or management or path == _LAN_SECURITY:
                         self._drain_reject()
                     return self._deny(401, "authentication_required")
                 scoped = candidate
@@ -917,8 +932,12 @@ class Handler(BaseHTTPRequestHandler):
             slots = srv._sse_slots if self.command == "GET" and path == "/api/events" else None
             if slots is not None and not slots.acquire(blocking=False):
                 return self._deny(503, "event_stream_limit")
+            owner = loop and scoped is None
+            if owner and (_INBOX_RESOLVE.fullmatch(path) or path.endswith("/approve")
+                          or path.startswith(APPROVALS_PREFIX + "/") and path.endswith("/respond")):
+                owner = self._direct_desktop(peer)
             try:
-                return self._dispatch(method, path, url, scoped=scoped, owner_on_loopback=loop and scoped is None,
+                return self._dispatch(method, path, url, scoped=scoped, owner_on_loopback=owner,
                                       git_body=git_body, export_body=export_body, sl_match=sl_match, epoch=epoch,
                                       local_desktop=desktop_route and loop and scoped is None and self._primary_local(peer),
                                       access_exp=access_exp, access_clock=access.clock if access is not None else None)
@@ -944,7 +963,8 @@ class Handler(BaseHTTPRequestHandler):
         hub = self.server.gateway
         if not owner_on_loopback:
             return self._deny(403, "local_setup_only")
-        if self.command == "HEAD" or method != _SETUP_ROUTES[path]:
+        lan_write = path == _LAN_SECURITY and method in ("PUT", "POST")
+        if self.command == "HEAD" or (method != _SETUP_ROUTES[path] and not lan_write):
             return self._deny(405, "method_not_allowed")
         if url.query or url.path != path:
             return self._deny(400, "invalid_request")
@@ -954,6 +974,9 @@ class Handler(BaseHTTPRequestHandler):
                     result = hub.cloudflare_state()
                 elif path == _FIREWALL:
                     result = hub.setup_firewall(epoch)
+                elif path == _LAN_SECURITY:
+                    with hub.write_scope(expected_epoch=epoch):
+                        result = hub.lan_security()
                 else:
                     result = hub.setup_state() if path == "/api/setup/state" else hub.host_node_state()
             else:
@@ -962,7 +985,9 @@ class Handler(BaseHTTPRequestHandler):
                 payload = object_body(self._body(SETUP_LIMIT) or b"{}")
                 with hub.write_scope(expected_epoch=epoch, allow_demo=False,
                                      demo_error=("setup_disabled_in_demo", 409, "示范模式不修改本机配置。")):
-                    if path == "/api/setup/rescan":
+                    if path == _LAN_SECURITY:
+                        result = hub.set_lan_security(payload)
+                    elif path == "/api/setup/rescan":
                         if payload:
                             raise ValueError("Unexpected rescan payload")
                         result = hub.setup_rescan()
@@ -979,6 +1004,8 @@ class Handler(BaseHTTPRequestHandler):
                     else:
                         result = hub.host_node_action(path.rsplit("/", 1)[1], payload)
         except AdapterError as exc:
+            if path == _LAN_SECURITY:
+                self._drain_reject(SETUP_LIMIT)
             self.close_connection = True
             return self._send(reply({"error": exc.code, "message": exc.message}, exc.status))
         except ValueError:

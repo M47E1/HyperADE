@@ -795,6 +795,8 @@ def resolve_approve_route(hub, node_id, node, target, headers, body, request, *,
                     raise AdapterError(409, "unconfirmed_receipt", "Room turn not yet confirmed")
                 try:
                     turn = hub.room_runner.decision_turn(key, generation, run, {})
+                except rooms.FullAccessLocalOnly as exc:
+                    raise AdapterError(403, exc.code, "Local owner required") from None
                 except rooms.RoomError:
                     raise AdapterError(409, "stale_epoch", "Room turn is no longer active") from None
                 if turn:
@@ -1062,7 +1064,9 @@ def _settle_local_source(hub, item, decision, terminal, reason, answer, *, owner
         else:
             outcome = handler(item, decision, reason, answer)
     except rooms.RoomError as exc:
-        # A retired binding is terminal, not a retryable rejection that restores its callback.
+        if isinstance(exc, rooms.FullAccessLocalOnly) and owner_on_loopback is not True:
+            # The local owner can retry. Denial for the owner means the seat is no longer local.
+            return _dispatch_error(hub, item, 403, exc.code, reason, handler)
         state = _finish(hub, item_id, "cancelled", exc.code)
         if state != "cancelled":
             return _unconfirmed(hub, item_id, completed=False)
@@ -1192,7 +1196,7 @@ def cancel_external_approval(hub, approval_id):
     return snap
 
 
-def resolve_external_approval(hub, approval_id, decision, *, expected_epoch=None):
+def resolve_external_approval(hub, approval_id, decision, *, expected_epoch=None, owner_on_loopback=False):
     """Route POST /api/approvals/external/{id}/respond through unified settlement."""
     with hub.lock:
         snap = hub.approvals.get(approval_id)
@@ -1204,7 +1208,8 @@ def resolve_external_approval(hub, approval_id, decision, *, expected_epoch=None
             raise ValueError("Expected decision 'approve' or 'deny'")
 
     canonical = "accept" if decision == "approve" else "decline"
-    status, _, raw = resolve_decision(hub, row["id"], canonical, expected_epoch=expected_epoch)
+    status, _, raw = resolve_decision(hub, row["id"], canonical, expected_epoch=expected_epoch,
+                                      owner_on_loopback=owner_on_loopback)
     result = decode_json(raw)
     if status != 200:
         raise ApprovalSettlementError(status, result)

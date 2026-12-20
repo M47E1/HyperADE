@@ -101,7 +101,7 @@ REPLY = dict(ephemeral="3" * 64, ttl_seconds=1, signature="4" * 128)
 HUB = dict(ingress_mode="tailscale-direct")
 ACCESS = dict(enabled=True, issuer="https://example.org", aud="demo", owner_email="owner@example.org")
 FULL_HUB = dict(ingress_mode="cloudflare-access", listen="127.0.0.1:18089", allowed_cidrs=["192.0.2.0/24"],
-                lan_pair_cidrs=["192.168.1.0/24"], cloudflare_access=ACCESS)
+                lan_pair_cidrs=["192.168.1.0/24"], require_encryption=True, cloudflare_access=ACCESS)
 NODE = dict(PEER, adapters=[], drop_enabled=False)
 CAPS = dict(agents=True, compute=False, telemetry=True, drop=True)
 FULL_NODE = dict(REMOTE, adapters=["sample"], drop_enabled=True, icon="chip", kind="host",

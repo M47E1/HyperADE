@@ -489,8 +489,8 @@ def _run_up(args, open_browser, stop_event, out, requested):
             "qr_url": qr_url, "qr_svg": qr_svg, "qr_svg_path": qr_svg_path, "warnings": warnings}
 
 
-def main(argv=None) -> int:
-    from hyperade_hub_gateway.paths import default_data_dir
+def main(argv=None, *, launcher=None) -> int:
+    from hyperade_hub_gateway.paths import default_data_dir, startup_paths
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--listen", help=f"IP:port (default: config or {DEFAULT_LISTEN}; 0 picks a free port)")
@@ -506,11 +506,21 @@ def main(argv=None) -> int:
         parser.add_argument("--" + flag, action="store_true")
     args = parser.parse_args(argv)
     try:
+        if launcher is not None:
+            from .crypto_env import relaunch_hub
+
+            data, *_ = startup_paths(args.data_dir, args.config, args.ext_dir, args.web_dist,
+                                     shared_token=not args.isolated_token)
+            code = relaunch_hub(data, launcher, ["up", *(sys.argv[1:] if argv is None else argv)])
+            if code is not None:
+                return code
         run_up(args)
     except KeyboardInterrupt:
         pass
-    except sqlite3.DatabaseError:
-        print("hyperade up: cannot open Hub database; check state.db.", file=sys.stderr)
+    except sqlite3.DatabaseError as exc:
+        from hyperade_hub_gateway.__main__ import database_diagnostic
+
+        print(f"hyperade up: {database_diagnostic(exc)}", file=sys.stderr)
         return 2
     except (OSError, RuntimeError, ValueError, http.client.HTTPException) as exc:
         print(f"hyperade up: {exc}", file=sys.stderr)

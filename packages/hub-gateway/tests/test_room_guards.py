@@ -88,11 +88,12 @@ class RoomHubTests(unittest.TestCase):
             self.assertEqual(handler.call_args.args[1:], ("answer", "", "yes"))
             # Neither the original request nor the last resolution grants loopback authority.
             blocked = self.decision(hub, seat, "blocked", handler)
+            guard = hub._decision_handlers[blocked["id"]]
             status, _, raw = hub.resolve_decision(blocked["id"], "accept", owner_on_loopback=False)
             self.assertEqual((status, json.loads(raw)["error"]), (403, "full_access_local_only"))
             with hub.store.transaction() as db:
-                self.assertEqual(inbox.get_item(db, blocked["id"])["status"], "cancelled")
-            self.assertNotIn(blocked["id"], hub._decision_handlers)
+                self.assertEqual(inbox.get_item(db, blocked["id"])["status"], "pending")
+            self.assertIs(hub._decision_handlers[blocked["id"]], guard)
             handler.assert_called_once()
             app.request.assert_not_called()
         with self.hub() as hub:
@@ -230,7 +231,9 @@ class RoomHubTests(unittest.TestCase):
                                           is_local_embedded=True, is_loopback_owner=True)
             status, _, raw = hub.resolve_decision(first["id"], "accept", owner_on_loopback=True)
             self.assertEqual((status, json.loads(raw)["error"]), (403, "full_access_local_only"))
+            self.assertNotIn(first["id"], hub._decision_handlers)
             with hub.store.transaction() as db:
+                self.assertEqual(inbox.get_item(db, first["id"])["status"], "cancelled")
                 rooms.seat_dormant(db, ROOM, seat["id"])
             status, _, raw = hub.resolve_decision(second["id"], "accept", owner_on_loopback=True)
             self.assertEqual((status, json.loads(raw)["error"]), (409, "stale_epoch"))

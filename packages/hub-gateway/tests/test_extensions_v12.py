@@ -975,7 +975,8 @@ def register_hub(ctx):
             self.assertNotEqual(modules[base], result["module"])
             self.assertEqual(result["version"], "one")
         event, = read_events(self.server.server_port, f"/api/events?since={since}", 1)
-        self.assertEqual((event["type"], event["payload"]), ("extensions.updated", {}))
+        self.assertEqual((event["type"], event["payload"]),
+                         ("extensions.updated", {"reason": "reload", "version": 1}))
         # Modifying backend.py (even preserving mtime) blocks automatic reload until explicitly confirmed.
         old2 = self.hub.local.app.extensions
         backend = ext / "backend.py"

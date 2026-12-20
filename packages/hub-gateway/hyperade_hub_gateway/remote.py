@@ -219,12 +219,29 @@ class RemoteNode:
         for _, conn in idle:
             conn.close()
 
+    def set_require_encryption(self, required):
+        # Fence an old offer and any open plaintext SSE/requests without retiring the peer.
+        with self._pool_lock, self._session_lock:
+            if self.require_encryption == required:
+                return
+            self.require_encryption = required
+            if required:
+                self._invalidate_flight()
+                session = self.store.get(self.sid)
+                if session and session.version != 2:
+                    self.store.revoke(self.sid)
+                for conn in self._active:
+                    if conn.mesh_version != 2:
+                        conn.interrupt()
+
     @contextmanager
-    def _exchange(self, method, target, body=None, headers=None, *, pool=True, timeout=None):
+    def _exchange(self, method, target, body=None, headers=None, version=2, *, pool=True, timeout=None):
         conn = None
         with self._pool_lock:
             if self.stopped.is_set():
                 raise ConnectionError("Remote client is closed")
+            if version != 2 and not self._allow_v1():
+                raise AdapterError(502, "encryption_required", "Mesh encryption is required")
             while pool and self._idle:
                 stamp, candidate = self._idle.pop()
                 if time.monotonic() - stamp <= 15:
@@ -233,6 +250,7 @@ class RemoteNode:
                 candidate.close()
             if conn is None:
                 conn = _Connection(self.peer, self.timeout if timeout is None else timeout, self.stopped)
+            conn.mesh_version = version
             self._active.add(conn)
         timer = Timer(timeout, conn.interrupt) if timeout is not None else None
         if timer:
@@ -251,7 +269,7 @@ class RemoteNode:
                 timer.cancel()
             with self._pool_lock:
                 self._active.discard(conn)
-                if reused and not self.stopped.is_set() and len(self._idle) < self.max_idle:
+                if reused and not conn.interrupted and not self.stopped.is_set() and len(self._idle) < self.max_idle:
                     self._idle.append((time.monotonic(), conn))
                 else:
                     conn.close()
@@ -276,7 +294,8 @@ class RemoteNode:
         for version in ((2, 1) if available else (1,)):
             hello = ClientHandshake(self.node_id, self.peer["id"], self.seed, self.key, store, version=version)
             path = PREFIX + ("/handshake/v2" if version == 2 else "/handshake")
-            with self._exchange("POST", path, encode_json(asdict(hello.hello)), {"Content-Type": JSON}) as response:
+            with self._exchange("POST", path, encode_json(asdict(hello.hello)), {"Content-Type": JSON},
+                                version) as response:
                 if version == 2 and response.status in (404, 405):
                     if not self._allow_v1():
                         raise AdapterError(502, "encryption_required", "Node does not support mesh encryption")
@@ -286,7 +305,10 @@ class RemoteNode:
                 if response.status != 200 or _media(response) != JSON:
                     raise ValueError("Handshake rejected")
                 reply_type = ServerHelloV2 if version == 2 else ServerHello
-                return store, hello.finish(reply_type(**decode_json(_bounded(response, 4096))))
+                session = hello.finish(reply_type(**decode_json(_bounded(response, 4096))))
+                if session.version != version:
+                    raise AdapterError(502, "encryption_required", "Unexpected mesh session version")
+                return store, session
 
     def _live_session(self):
         session = self.store.get(self.sid)
@@ -366,7 +388,8 @@ class RemoteNode:
                 outgoing = aead.outer_headers(outgoing, length)
                 data = session.frames(method, target, stream_id).encode(body or b"", length)
             # A pooled control socket would retain its shorter timeout.
-            with self._exchange(method, target, data, outgoing, pool=pool and timeout is None, timeout=timeout) as response:
+            with self._exchange(method, target, data, outgoing, session.version,
+                                pool=pool and timeout is None, timeout=timeout) as response:
                 failed = response.status == 401 and response.headers.get("X-HyperADE-Auth-Failed") == "1"
                 if session.version == 2:
                     if _media(response) == aead.CONTENT_TYPE:
@@ -689,12 +712,23 @@ def validate_reverse_peer(value, address, *identities):
     return peer
 
 
-def pair_remote_node(tailscale_ip, port, code, local_peer, *, allowed_cidrs=None, mutual_node=None):
+def check_pairing_transport(address, require_encryption):
+    if require_encryption:
+        if not aead.is_available():
+            raise AdapterError(501, "optional_crypto_required", "Mesh encryption requires cryptography")
+        # /pair precedes the signed session. Only the tailnet protects this HTTP exchange.
+        if classify_peer_address(address) != "tailscale":
+            raise AdapterError(403, "encryption_required", "Plaintext LAN pairing is disabled")
+
+
+def pair_remote_node(tailscale_ip, port, code, local_peer, *, allowed_cidrs=None, mutual_node=None,
+                     require_encryption=False):
     """Pair with a tailnet address by default, or an explicitly allowed safe prefix."""
     networks = validate_pairing_cidrs(TAILNET if allowed_cidrs is None else allowed_cidrs)
     if (not is_allowed_ip(tailscale_ip, networks) or type(port) is not int or not 1024 <= port <= 65535
             or not isinstance(code, str) or not re.fullmatch(r"[0-9]{6}", code)):
         raise ValueError("Expected an allowed pairing IP, node port and six-digit code")
+    check_pairing_transport(tailscale_ip, require_encryption)
     basic = {"code": code, "peer": local_peer}
 
     def exchange(payload):
