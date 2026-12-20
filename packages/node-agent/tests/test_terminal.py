@@ -7,6 +7,8 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from threading import Event, Lock, Thread
@@ -18,6 +20,7 @@ from unittest.mock import Mock, call, patch
 from hyperade_adapter_base import AdapterError
 from hyperade_adapter_base.workspaces import WorkspaceCatalog
 from hyperade_drop import is_plain_local
+from hyperade_git_ops import create_worktree, worktree_runtime_env
 from hyperade_node_agent import NodeApp, terminal as term
 from hyperade_protocol import encode_json
 
@@ -520,7 +523,7 @@ class RealTerminalTests(unittest.TestCase):
         adapter = SimpleNamespace(register_workspace=self.catalog.register)
         self.manager = term.TerminalManager(lambda wid: term.registered_workspace([adapter], wid))
         self.addCleanup(self.shutdown)
-        with patch.dict(os.environ, SHELL="/bin/sh", HYPERADE_TEST_SECRET="not-for-child"):
+        with patch.dict(os.environ, SHELL="/bin/sh", HYPERADE_TEST_SECRET="not-for-child", HYPERADE_PORT_BASE="bad"):
             status, _, raw = self.manager.request("POST", None, None, {}, b'{"workspace_id":"fixture","cols":160}')
         self.assertEqual(status, 201)
         result = json.loads(raw)
@@ -593,6 +596,36 @@ class RealTerminalTests(unittest.TestCase):
         finally:
             stream.close()
         self.fail("expected terminal marker missing")
+
+    @unittest.skipUnless(shutil.which("git"), "Git required")
+    def test_worktree_environment_replaces_inherited_values_in_child(self):
+        self.run_python("import os; assert not any(k.upper().startswith('HYPERADE_') for k in os.environ); "
+                        "print('PLAIN'+str(42))")
+        self.until(b"PLAIN42")
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name).resolve()
+        if not is_plain_local(root):
+            self.skipTest("Cannot pin a disposable worktree directory")
+        repo = root / "repo"
+        repo.mkdir()
+        env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+        env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+        for args in (("init", "--template=", "-b", "main"), ("commit", "--allow-empty", "-m", "base")):
+            subprocess.run(["git", "-c", "core.hooksPath=" + os.devnull, "-c", "user.name=Test",
+                            "-c", "user.email=test@example.invalid", *args], cwd=repo, env=env,
+                           check=True, capture_output=True, timeout=10)
+        task = Path(create_worktree(repo, root, "job", slot_id=2)["path"])
+        self.catalog.unregister(self.root)
+        self.catalog.register(task, is_plain_local)
+        self.manager.env_for = lambda path: worktree_runtime_env(path, root) + (
+            ("HYPERADE_TEST_SECRET", "denied"), ("OTHER_INJECTION", "denied"))
+        with patch.dict(os.environ, SHELL="/bin/sh", HYPERADE_PORT_BASE="bad", HYPERADE_TEST_SECRET="secret"):
+            self.tid = self.manager.create("fixture", cols=160)["terminal_id"]
+        self.addCleanup(self.manager.request, "DELETE", self.tid, None, {}, b"")
+        self.run_python("import os; e=os.environ; assert 'HYPERADE_TEST_SECRET' not in e and 'OTHER_INJECTION' not in e; "
+                        "print('RUNTIME',e['HYPERADE_WORKTREE_ID'],e['HYPERADE_WORKTREE_SLOT'],e['HYPERADE_PORT_BASE'])")
+        self.until(b"RUNTIME job 2 19020")
 
     def test_resize_ctrl_c_reconnect_and_exit(self):
         self.assertEqual(self.manager.request("POST", self.tid, "resize", {}, b'{"cols":150,"rows":37}')[0], 200)

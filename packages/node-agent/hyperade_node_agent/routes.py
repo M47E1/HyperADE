@@ -126,6 +126,10 @@ def _worktrees(app, method, aid, tail, query, body, remote):
         if (args.keys() - {"workspace_id", "task_id", "base_ref", "allow_env_include"}
                 or "task_id" in args and not isinstance(args["task_id"], str)):
             raise ValueError("Invalid worktree options")
+    elif method == "POST" and tail == ["prune"] and not query:
+        action, args = "prune", json_body(body)
+        if args.keys() - {"workspace_id", "target_ref"} or not isinstance(args.get("target_ref", "HEAD"), str):
+            raise AdapterError(400, "invalid_request", "Invalid worktree prune options")
     elif method == "DELETE" and len(tail) == 1 and not body:
         if (query.keys() - {"workspace_id", "force", "delete_branch"}
                 or any(query.get(k, "0") not in ("0", "1") for k in ("force", "delete_branch"))):

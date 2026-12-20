@@ -13,9 +13,10 @@ import stat
 from tempfile import TemporaryDirectory, TemporaryFile
 from unicodedata import normalize
 
-from .provenance import (CHECKPOINT_KINDS as _KINDS, CHECKPOINT_PREFIX as _PREFIX, CONTENT_LIMIT,
-                         OID as _OID, Origins, checkpoint_scope as _raw_scope, index_entries,
-                         inherited_sources, recent_checkpoint)
+from hyperade_git_diff.provenance import (
+    CHECKPOINT_KINDS as _KINDS, CHECKPOINT_PREFIX as _PREFIX, CONTENT_LIMIT, OID as _OID, Origins,
+    checkpoint_scope as _raw_scope, index_entries, inherited_sources, recent_checkpoint,
+)
 from .runner import AGENT_DIRS, Git, GitOpError
 from .worktree import _plain, _protected as _identity
 

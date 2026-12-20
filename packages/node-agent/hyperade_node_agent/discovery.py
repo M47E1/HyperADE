@@ -72,6 +72,7 @@ _PROFILES = {
     "auggie": ("Augment Code", "auggie", "", ""),
     "cline": ("Cline", "cline", "", ""),
     "copilot": ("GitHub Copilot", "copilot", "", ""),
+    "claude-acp": ("Claude ACP", "claude-agent-acp", "npm install -g @agentclientprotocol/claude-agent-acp", "claude"),
 }
 
 

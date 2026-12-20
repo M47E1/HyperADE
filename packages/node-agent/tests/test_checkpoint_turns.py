@@ -3,6 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
+from pathlib import Path
 import shutil
 import subprocess
 from time import monotonic
@@ -143,14 +144,56 @@ class CheckpointTurns(unittest.TestCase):
             self.app.start_turn(aid, dict(thread_id="missing", workspace_id=str(self.repo), prompt="no"))
         self.assertEqual(error.exception.status, 404)
         self.assertEqual(ops.list_checkpoints(self.repo, "codex\0missing"), [])
-        self.assertEqual(self.app.list_workspaces(aid)[0]["id"], "project")
+        workspace_id = self.app.list_workspaces(aid)[0]["id"]
+        self.assertEqual(workspace_id, str(self.repo))
         first = self.app.start_turn(aid, dict(workspace_id=str(self.repo), prompt="first"))
         with self.assertRaises(AdapterError) as error:
-            self.app.start_turn(aid, dict(workspace_id="project", prompt="second"))
+            self.app.start_turn(aid, dict(workspace_id=workspace_id, prompt="second"))
         self.assertEqual(error.exception.code, "thread_busy")
         self.file.write_bytes(b"final\n")
         self.app.steer_or_stop(aid, first["thread_id"], "stop")
         self.check_after(aid, first["thread_id"], first["turn_id"])
+
+    def test_worktree_runtime_turn_terminal_and_prune_route(self):
+        env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+        env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+        subprocess.run(["git", "-c", "core.hooksPath=" + os.devnull, "-c", "user.name=Test",
+                        "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-m", "base"],
+                       cwd=self.repo, env=env, check=True, capture_output=True, timeout=10)
+        route = "/agents/codex/worktrees"
+        body = {"workspace_id": str(self.repo)}
+        tasks = []
+        for name in ("one", "two"):
+            status, task = self.fx.request("POST", route, dict(body, task_id=name))
+            self.assertEqual(status, 201)
+            tasks.append(task)
+        self.assertEqual([(t["slot_id"], t["port_base"]) for t in tasks], [(1, 19010), (2, 19020)])
+        adapter = self.app._adapter("codex")
+        with patch.object(adapter, "start_turn", return_value={}) as start:
+            for wid, expected in [(str(self.repo), ()), (tasks[0]["workspace_id"], (
+                    ("HYPERADE_WORKTREE_ID", "one"), ("HYPERADE_WORKTREE_SLOT", "1"),
+                    ("HYPERADE_PORT_BASE", "19010")))]:
+                self.app.start_turn("codex", dict(prompt="start", workspace_id=wid))
+                self.assertEqual(start.call_args.args[0].worktree_env, expected)
+                self.assertEqual(self.app.terminals.env_for(Path(wid)), expected)
+
+        for bad in (dict(body, force=True), dict(body, target_ref=1), dict(body, target_ref=None)):
+            self.fx.rejection(400, "invalid_request", "POST", route + "/prune", bad)
+        first, second = (Path(t["path"]) for t in tasks)
+        (second / "draft").touch()
+        with self.app._exclusive_workspace(first):
+            self.fx.rejection(409, "thread_busy", "POST", route + "/prune", body)
+        with patch.object(adapter, "unregister_workspace", wraps=adapter.unregister_workspace) as unregister:
+            status, result = self.fx.request("POST", route + "/prune", dict(body, target_ref="main"))
+            unregister.assert_called_once_with(first)
+        self.assertEqual((status, result["target_ref"]), (200, "main"))
+        self.assertEqual([r["task_id"] for r in result["pruned"]], ["one"])
+        self.assertEqual(result["skipped"][0]["reason"], "dirty_worktree")
+        self.assertFalse(first.exists())
+        self.assertEqual(self.app._workspaces["codex"], [str(second)])
+        self.assertEqual(json.loads(self.app._workspace_path.read_bytes()), self.app._workspaces)
+        status, reused = self.fx.request("POST", route, dict(body, task_id="three"))
+        self.assertEqual((status, reused["slot_id"], reused["port_base"]), (201, 1, 19010))
 
     def test_codex_unknown_default_does_not_claim_first_project(self):
         self.fx.codex_peer.hold = True

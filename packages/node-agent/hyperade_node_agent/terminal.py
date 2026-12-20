@@ -15,6 +15,7 @@ from time import monotonic, sleep
 
 from hyperade_adapter_base import AdapterError, utc_now
 from hyperade_adapter_base.discovery import plain_executable
+from hyperade_adapter_base.protocol import WORKTREE_ENV_KEYS
 from hyperade_adapter_base.workspaces import WorkspaceCatalog, _SENSITIVE, path_workspace
 from hyperade_drop.fs import Directory
 from hyperade_protocol import encode_json
@@ -115,8 +116,9 @@ def _input(value):
 class TerminalManager:
     """At most four live or starting shells, retaining final output until eviction."""
 
-    def __init__(self, resolve, *, idle_timeout=30 * 60, clock=monotonic):
+    def __init__(self, resolve, *, idle_timeout=30 * 60, clock=monotonic, env_for=None):
         self.resolve, self.idle_timeout, self.clock = resolve, idle_timeout, clock
+        self.env_for = env_for
         self._cv, self._sessions = Condition(), {}
         self._starting, self._closed = 0, False
 
@@ -185,7 +187,8 @@ class TerminalManager:
                 if not _safe_workspace(directory.path):
                     raise AdapterError(404, "not_found", "Unknown workspace")
                 result = dict(terminal_id=tid, cwd_name=directory.path.name, cols=cols, rows=rows, created_at=utc_now())
-                session = _Terminal(directory, cols, rows, self.idle_timeout, self.clock)
+                extra_env = self.env_for(directory.path) if self.env_for else ()
+                session = _Terminal(directory, cols, rows, self.idle_timeout, self.clock, extra_env)
             with self._cv:
                 if not self._closed:
                     if len(self._sessions) == MAX_TERMINALS:
@@ -239,7 +242,7 @@ def _frame(kind, **fields):
 
 
 class _Terminal:
-    def __init__(self, directory, cols, rows, idle_timeout, clock):
+    def __init__(self, directory, cols, rows, idle_timeout, clock, extra_env=()):
         self.clock, self.idle_timeout = clock, idle_timeout
         self.ring, self._pending = ByteRing(), deque()
         self._cv, self._control = Condition(), Lock()
@@ -247,7 +250,7 @@ class _Terminal:
         self.close_error = self._close_detail = None
         self._reader = Thread(target=self._read, daemon=True)
         self._writer = Thread(target=self._write, daemon=True)
-        self.backend = _spawn(directory, cols, rows)
+        self.backend = _spawn(directory, cols, rows, extra_env)
         try:
             # A 201 can disappear after serialization. Only client activity
             # proves delivery, never shell output or a manager lookup.
@@ -392,8 +395,9 @@ class _Terminal:
                 yield b": keepalive\n\n"
 
 
-def _spawn(directory, cols, rows):
+def _spawn(directory, cols, rows, extra_env=()):
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith("HYPERADE_")}
+    env.update((k, v) for k, v in extra_env if k in WORKTREE_ENV_KEYS and v.isprintable())
     if os.name == "nt":
         return _ConPTY(directory.path, cols, rows, env)
     return _PosixPTY(directory, cols, rows, env)

@@ -98,6 +98,7 @@ ZI_POLICY_AND_TEST_GLOBS = (
     "packages/artifact-sandbox/*/*/*",
     "packages/adapters/base/hyperade_adapter_base/workspaces.py",
     "packages/git-diff/tests/test_git_diff.py",
+    "packages/git-ops/tests/test_worktree.py",
     "packages/node-agent/tests/test_node_agent.py",
     "packages/ops-dx/tests/test_compliance.py",
     "packages/protocol/fixtures/worktree_runtime.json",
@@ -226,6 +227,8 @@ def check_dependencies(path, text, findings):
         for name in imports:
             top = name.split(".", 1)[0]
             if top == own or top in sys.stdlib_module_names:
+                continue
+            if own == "hyperade_git_ops" and top == "hyperade_git_diff":
                 continue
             if top in optional_allowed and node not in top_level_nodes:
                 continue

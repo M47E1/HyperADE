@@ -24,6 +24,11 @@ class DiagnosticTests(unittest.TestCase):
         self.assertNotIn(self.root.name, json.dumps(row))
         return row
 
+    def test_claude_acp_is_a_builtin_optional_adapter(self):
+        row = self.row("claude-acp")
+        self.assertEqual((row["group"], row["display_name"], row["login_cmd"]), ("optional", "Claude ACP", "claude"))
+        self.assertEqual(row["install_cmd"], "npm install -g @agentclientprotocol/claude-agent-acp")
+
     def test_missing_and_unusable_explicit_paths_are_distinct(self):
         offline = Mock(health=Mock(return_value={"online": False}))
         row = self.row("codex", {"codex": offline})

@@ -508,7 +508,7 @@ def _check_source_worktree(git, source_branch, data_dir=None):
                 raise GitOpError(409, "source_worktree_dirty", unverifiable)
             row = dict(path=str(source_path), branch=source_branch)
             managed = index != 0 and _is_managed(row, primary_path, data_dir)
-            dirty = _dirty(source_git, managed)
+            dirty = _dirty(source_git, Path(primary_path) if managed else None)
             merging = bool(_rev(source_git, "MERGE_HEAD"))
         except (OSError, UnicodeError):
             raise GitOpError(409, "source_worktree_dirty", unverifiable) from None

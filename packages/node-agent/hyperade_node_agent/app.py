@@ -348,7 +348,7 @@ class NodeApp(AgentManagement):
         self._probe_locks = WeakValueDictionary()
         self._probe_generation, self._probe_thread = 0, None
         self._managed_custom, self._retired = {}, set()
-        self.terminals = TerminalManager(self._terminal_workspace)
+        self.terminals = TerminalManager(self._terminal_workspace, env_for=self._terminal_env)
         self._turn_lock, self._turns, self._busy = Lock(), {}, set()
         self._room_threads = set()
         self._receipts, self._pending = {}, {}
@@ -782,6 +782,13 @@ class NodeApp(AgentManagement):
             adapters = [a for aid, a in self._adapters.items() if aid not in self._retired]
         return registered_workspace(adapters, workspace_id)
 
+    def _terminal_env(self, path):
+        try:
+            from hyperade_git_ops import worktree_runtime_env
+        except ImportError:
+            return ()
+        return worktree_runtime_env(path, self.data_dir)
+
     def _git_workspace(self, adapter_id, workspace_id, *, use_default=False, by_path=False):
         if not workspace_id and not use_default:
             raise AdapterError(400, "invalid_request", "Expected workspace_id")
@@ -881,9 +888,9 @@ class NodeApp(AgentManagement):
                          "discard/undo": ops.undo_discard, "commit": ops.commit}[action]
             return operation(root, check=_git_file, **options)
 
-    def _workspace_state(self, adapter_id, path, *, remove=False):
-        if remove:
-            updated = {aid: [p for p in paths if not Path(p).is_relative_to(path)]
+    def _workspace_state(self, adapter_id, path=None, *, removed=()):
+        if removed:
+            updated = {aid: [p for p in paths if not any(Path(p).is_relative_to(root) for root in removed)]
                        for aid, paths in self._workspaces.items()}
         else:
             paths = [*self._workspaces.get(adapter_id, ()), str(path)]
@@ -910,14 +917,24 @@ class NodeApp(AgentManagement):
                 updated, data = self._workspace_state(adapter_id, path)
                 options["task_id"] = path.name
                 result = ops.create_worktree(root, self.data_dir, expected_path=path, **options)
-            elif action == "delete":
-                path = ops.worktree_path(root, self.data_dir, options["task_id"])
-                with self._exclusive_workspace(path):
-                    result = ops.delete_worktree(root, self.data_dir, **options)
-                updated, data = self._workspace_state(adapter_id, path, remove=True)
-                for attached in self._adapters.values():
-                    if unregister := getattr(attached, "unregister_workspace", None):
-                        unregister(path)
+            elif action in ("delete", "prune"):
+                if action == "delete":
+                    path = ops.worktree_path(root, self.data_dir, options["task_id"])
+                    with self._exclusive_workspace(path):
+                        result = ops.delete_worktree(root, self.data_dir, **options)
+                    removed = [path]
+                else:
+                    # Reserve the repository's worktree directory, including nested turn leases.
+                    with self._exclusive_workspace(ops.worktree_path(root, self.data_dir).parent):
+                        result = ops.prune_merged_worktrees(root, self.data_dir, **options)
+                    removed = [Path(r["path"]) for r in result["pruned"] + result["skipped"] if r.get("ok")]
+                    if not removed:
+                        return result
+                updated, data = self._workspace_state(adapter_id, removed=removed)
+                for path in removed:
+                    for attached in self._adapters.values():
+                        if unregister := getattr(attached, "unregister_workspace", None):
+                            unregister(path)
             else:
                 raise ValueError("Unknown worktree action")
             _write_state(self._workspace_path, data)
@@ -1118,6 +1135,8 @@ class NodeApp(AgentManagement):
             self._claim_workspaces((root,), run, prepare=bool(prepare_workspace))
             try:
                 with prepare_workspace(root) if prepare_workspace else nullcontext():
+                    if env := ops.worktree_runtime_env(root, self.data_dir):
+                        req = replace(req, worktree_env=env)
                     if (root / ".git").exists():
                         try:
                             run.base = ops.snapshot_tree(root)

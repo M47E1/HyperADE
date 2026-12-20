@@ -8,8 +8,7 @@ Arbitrary cross-format re-embedding into YAML/JSON strings with unquoted comment
 delimiters (" # " or " ; ") and artificial diff.renameLimit=1 multi-file rename
 tie-break parity between checkpoint stats and diffs are outside this contract.
 
-Both Git packages ship standalone. Keep this small policy identical in each
-package (checked by the git-ops suite); neither imports its sibling at runtime.
+Shared by the read-only Git reader and git-ops checkpoints.
 """
 
 from collections import Counter, defaultdict

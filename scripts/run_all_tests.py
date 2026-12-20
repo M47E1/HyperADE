@@ -30,7 +30,7 @@ SUITES = {
     "notify": (),
     "ephemeral-worker": (),
     "git-diff": (),
-    "git-ops": (),
+    "git-ops": ("git-diff",),
     "state-store": (),
     "qr-svg": (),
     "ops-dx": (*NODE_CORE, *HUB_DX, "node-agent", "hub-gateway", *ADAPTERS),

@@ -16,7 +16,7 @@ _OPTIONS = frozenset("""
     -b -d -m -u -z -- --no-checkout --porcelain --porcelain=v1 --no-renames
     --untracked-files=all --ignored=traditional --ignore-submodules=none
     --cached --name-only --no-ext-diff --no-textconv --verify --quiet --end-of-options --left-right --count
-    --path-format=absolute --git-common-dir --show-toplevel --symbolic-full-name
+    --path-format=absolute --git-common-dir --show-toplevel --symbolic-full-name --is-ancestor
 """.split())
 
 
@@ -68,6 +68,8 @@ class Git:
         if any(PROTECTED_PATH.search(a) or a.startswith("-") and a not in _OPTIONS for a in args):
             raise GitOpError(403, "unsafe_git_command", "Git operation not allowed")
         match args:
+            case ("merge-base", "--is-ancestor", _, _):
+                return self._exec(args, (0, 1), returncode=True) == 0
             case ("worktree", "list", *_) | ("status" | "diff" | "rev-parse" | "rev-list", *_):
                 return self._exec(args, codes)
             case ("worktree", "add", "--no-checkout", "-b", _, dest, _) | ("worktree", "remove", dest):
@@ -96,7 +98,7 @@ class Git:
                     or any(actual.is_relative_to(root) for root in private)):
                 raise GitOpError(403, "unsafe_path", "Protected Git location")
 
-    def _exec(self, args, codes=(0,), *, stdin=subprocess.DEVNULL, limit=None):
+    def _exec(self, args, codes=(0,), *, stdin=subprocess.DEVNULL, limit=None, returncode=False):
         if limit is None:
             limit = _LIMIT
         if monotonic() >= self.deadline:
@@ -132,4 +134,4 @@ class Git:
             raise GitOpError(413, "git_output_limit", "Git output exceeded the safety limit")
         if out is None or process.returncode not in codes:
             raise GitOpError(409, "git_failed", "Git operation failed")
-        return out
+        return process.returncode if returncode else out
