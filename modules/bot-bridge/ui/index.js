@@ -11,8 +11,42 @@ function field(title, input) {
   return label;
 }
 
+function toggle(title, input) {
+  input.type = "checkbox";
+  const label = el("label", undefined, "hm-bridge-toggle");
+  label.append(input, el("span", title));
+  return label;
+}
+
+function credential(title, name, maxLength) {
+  const box = el("div", undefined, "hm-bridge-secret");
+  const input = el("input");
+  input.type = "password";
+  input.autocomplete = "new-password";
+  input.maxLength = maxLength;
+  const clear = el("input");
+  clear.setAttribute("aria-label", "Clear stored " + title);
+  clear.addEventListener("change", () => {
+    input.disabled = clear.checked;
+    input.value = "";
+  });
+  box.append(field(title, input), toggle("Clear stored value", clear));
+  return {
+    box, name,
+    read: () => clear.checked ? null : input.value,
+    reset(data) {
+      const stored = !!data?.["has_" + name];
+      clear.disabled = !stored;
+      clear.checked = input.disabled = false;
+      input.value = "";
+      input.placeholder = stored ? "Stored · blank keeps current" : "Not configured";
+    },
+  };
+}
+
 export function mount(_slot, container, api) {
   let disposed = false;
+  let settings;
   const root = el("section", undefined, "hm-bridge");
   const head = el("header");
   const state = el("strong", "Checking…");
@@ -21,30 +55,37 @@ export function mount(_slot, container, api) {
   const fields = el("fieldset");
   fields.disabled = true;
   const enabled = el("input");
-  enabled.type = "checkbox";
-  const toggle = el("label", undefined, "hm-bridge-toggle");
-  toggle.append(enabled, el("span", "Allow signed inbound commands"));
   const provider = el("select");
   for (const name of ["Telegram", "Feishu"]) {
     const option = el("option", name);
     option.value = name.toLowerCase();
     provider.append(option);
   }
-  const secret = el("input");
-  secret.type = "password";
-  secret.autocomplete = "new-password";
-  secret.maxLength = 256;
+  const secret = credential("Webhook secret", "secret", 256);
   const senders = el("textarea");
   senders.rows = 5;
   senders.spellcheck = false;
+  const outbound = el("input");
+  const telegram = credential("Telegram bot token", "telegram_bot_token", 256);
+  const feishu = credential("Feishu tenant access token", "feishu_tenant_access_token", 2050);
+  const region = el("select");
+  for (const host of ["open.feishu.cn", "open.larksuite.com"]) {
+    const option = el("option", host);
+    option.value = host;
+    region.append(option);
+  }
+  const target = el("div", undefined, "hm-bridge-target");
+  const replies = el("section", undefined, "hm-bridge-replies");
+  replies.append(el("h3", "Private replies"), toggle("Send a reply to the sender", outbound),
+    el("p", "Off by default. Sends counts or a decision receipt only, never the command or reason."), target);
   const save = el("button", "Save settings");
   save.type = "submit";
   const message = el("p", "Loading settings…");
   message.setAttribute("role", "status");
-  fields.append(toggle, field("Provider", provider), field("Webhook secret · blank keeps current", secret),
+  fields.append(toggle("Allow signed inbound commands", enabled), field("Provider", provider), secret.box,
     field("Allowed sender IDs · one per line, up to 64", senders),
     el("p", "Use Telegram user IDs or Feishu open IDs. These senders can approve or decline pending decisions."),
-    save);
+    replies, save);
   form.append(fields, message);
 
   const audit = el("section");
@@ -60,14 +101,41 @@ export function mount(_slot, container, api) {
     el("p", "/status · /inbox · /approve <id> · /decline <id> [reason]"), columns);
   container.replaceChildren(root);
 
+  function showTarget() {
+    if (provider.value === "feishu") {
+      target.replaceChildren(field("API region", region), feishu.box,
+        el("p", "Renew expired tokens manually. Replace or clear the token when changing region."));
+    } else {
+      target.replaceChildren(telegram.box, el("p", "Use a bot token, not the webhook secret."));
+    }
+  }
+
+  function resetCredentials() {
+    for (const item of [secret, telegram, feishu]) item.reset(settings);
+  }
+
+  provider.addEventListener("change", () => {
+    enabled.checked = false;
+    outbound.checked = false;
+    resetCredentials();
+    showTarget();
+    message.textContent = "Replace the webhook secret and sender IDs before enabling a new provider.";
+  });
+
   function showConfig(data) {
+    settings = data;
     enabled.checked = data.enabled;
     provider.value = data.provider;
     senders.value = data.allowed_sender_ids.join("\n");
-    secret.value = "";
-    secret.placeholder = data.has_secret ? "Secret stored" : "Not configured";
+    outbound.checked = data.outbound_enabled === true;
+    region.value = data.feishu_host || "open.feishu.cn";
+    resetCredentials();
+    showTarget();
     const ready = data.enabled && data.has_secret && data.allowed_sender_ids.length > 0;
     state.textContent = ready ? "Enabled" : data.enabled ? "Blocked · missing secret or sender" : "Disabled";
+    if (!ready && data.enabled && data.has_secret && data.provider === "feishu") {
+      state.textContent = "Verification only · no senders";
+    }
     state.dataset.active = ready ? "1" : "0";
     fields.disabled = false;
   }
@@ -82,8 +150,9 @@ export function mount(_slot, container, api) {
         const row = el("li");
         const status = el("b", String(entry.status));
         status.dataset.failed = entry.status >= 400 ? "1" : "0";
+        const reply = entry.outbound ? " · reply: " + entry.outbound : "";
         row.append(el("time", new Date(entry.at).toLocaleString()),
-          el("span", entry.provider + " · " + entry.command), status);
+          el("span", entry.provider + " · " + entry.command + reply), status);
         events.append(row);
       }
       if (!data.events.length) events.append(el("li", "No callbacks recorded."));
@@ -99,22 +168,33 @@ export function mount(_slot, container, api) {
     if (fields.disabled) return;
     fields.disabled = true;
     message.textContent = "Saving…";
-    const body = JSON.stringify({
-      enabled: enabled.checked, provider: provider.value, secret: secret.value,
+    const patch = {
+      enabled: enabled.checked, provider: provider.value, secret: secret.read(),
       allowed_sender_ids: senders.value.split(/\r?\n/).map(s => s.trim()).filter(Boolean),
-    });
-    secret.value = "";
+    };
+    const token = provider.value === "telegram" ? telegram : feishu;
+    const value = token.read();
+    if (value !== "") patch[token.name] = value;
+    if (outbound.checked || "outbound_enabled" in settings || value !== "") {
+      patch.outbound_enabled = outbound.checked;
+    }
+    if (token === feishu && region.value !== (settings.feishu_host || "open.feishu.cn")) {
+      patch.feishu_host = region.value;
+    }
+    const body = JSON.stringify(patch);
+    resetCredentials();
     try {
       const data = await api.fetchExt("config", {
         method: "POST", headers: { "Content-Type": "application/json" }, body,
       });
       if (!disposed) {
         showConfig(data);
-        message.textContent = "Settings saved.";
+        message.textContent = data.outbound_enabled && !data["has_" + token.name]
+          ? "Settings saved. Replies need a token." : "Settings saved.";
       }
     } catch {
       if (!disposed) {
-        message.textContent = "Save failed. Check sender IDs and re-enter any new secret.";
+        message.textContent = "Save failed. Check sender IDs and region, then re-enter any new credentials.";
         fields.disabled = false;
       }
     }
@@ -134,7 +214,7 @@ export function mount(_slot, container, api) {
   void loadAudit();
   return () => {
     disposed = true;
-    secret.value = "";
+    resetCredentials();
     container.replaceChildren();
   };
 }
