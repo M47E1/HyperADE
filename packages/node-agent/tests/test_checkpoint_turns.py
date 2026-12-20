@@ -136,6 +136,9 @@ class CheckpointTurns(unittest.TestCase):
     def test_codex_project_path_and_id_share_one_lease_and_failed_start_has_no_ref(self):
         aid = "codex"
         self.fx.codex_peer.hold = True
+        adapter = self.app._adapter(aid)
+        adapter.roots = ()
+        adapter._connection()  # Make the RPC-only project visible before the first checkpoint lookup.
         with self.assertRaises(AdapterError) as error:
             self.app.start_turn(aid, dict(thread_id="missing", workspace_id=str(self.repo), prompt="no"))
         self.assertEqual(error.exception.status, 404)
