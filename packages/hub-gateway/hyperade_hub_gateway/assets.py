@@ -64,6 +64,7 @@ def _gzip_ok(header):
 class AssetCache:
     def __init__(self, root):
         self.files = {}
+        self.build_id = ""
         root = Path(root).absolute()
         budget = 64 << 20
         # Reject indirect ancestors before os.walk; safe_read still pins every file.
@@ -83,7 +84,10 @@ class AssetCache:
                 zipped = gzip.compress(data, compresslevel=6, mtime=0) if mime else None
                 mime = mime or mimetypes.guess_type(name)[0] or "application/octet-stream"
                 budget -= len(data) + len(zipped or b"")
-                tag = 'W/"' + hashlib.sha256(data).hexdigest()[:32] + '"'
+                digest = hashlib.sha256(data).hexdigest()[:32]
+                if url == "/index.html":
+                    self.build_id = digest
+                tag = 'W/"' + digest + '"'
                 policy = ("public, max-age=31536000, immutable" if url.startswith("/assets/")
                           and HASHED.search(name) else "no-cache")
                 self.files[url] = data, zipped, mime, tag, policy

@@ -79,7 +79,7 @@ test('navigation keeps the legacy fallback and Commander placement with and with
   for (const hash of ['', '#rooms?x', '#unknown']) assert.equal(viewTab(tabFromHash(hash), hash), 'topology');
   assert.equal(viewTab(tabFromHash('#settings'), '#settings'), 'theme');
   const extra = { key: 'ext/demo/0' };
-  assert.deepEqual(navLayout(['rooms', 'automations', extra], false), ['topology', 'commander', 'rooms', 'automations', extra, 'drop']);
+  assert.deepEqual(navLayout(['rooms', 'automations', extra], false), ['topology', 'commander', 'rooms', 'automations', extra, 'drop', null]);
   assert.deepEqual(navLayout(['rooms', 'automations'], true), ['topology', 'rooms', 'commander', 'automations', 'drop']);
   const app = await read('App.tsx');
   assert.match(app, /const tabs = roomNavTabs\(compact, \{ mobileClient: isMobileClient\(\), ready, demo, canCheck, roomsUnavailable \}\);\s*const items = navLayout\(\[\.\.\.tabs, \.\.\.navSlots\], compact\)/);
@@ -97,7 +97,7 @@ test('T4: room navigation respects mobile hints, compact layout, primary desktop
   const remote = { ...primary, canCheck: false };
   const demo = { ...remote, demo: true };
   for (const opts of [primary, demo]) {
-    assert.deepEqual(navLayout(roomNavTabs(false, opts), false), ['topology', 'commander', 'rooms', 'automations', 'drop']);
+    assert.deepEqual(navLayout(roomNavTabs(false, opts), false), ['topology', 'commander', 'rooms', 'automations', 'drop', null]);
   }
   for (const opts of [primary, remote, demo]) {
     assert.deepEqual(navLayout(roomNavTabs(true, opts), true), ['topology', 'commander', 'drop']);

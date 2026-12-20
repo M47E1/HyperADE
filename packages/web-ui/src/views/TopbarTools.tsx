@@ -1,16 +1,16 @@
-import { language, t, withScope } from '../i18n';
-import { lazy } from '../kit';
+import { language, t } from '../i18n';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { apiFetch, errorText } from '../api';
-import { Check } from '../icons';
+import { Check, ic } from '../icons';
 import { useStore } from '../state';
-import { DecisionInbox } from '../uiCore';
 import { commercial, presets, type Preset, type ThemeConfig } from '../types';
 import { autoCheckUpdates } from '../updatePreferences';
 import type { UpdateCheck } from './UpdateModal';
 import './update.css';
 
-const UpdateModal = lazy(() => withScope('modals', import('./UpdateModal')));
+const Inbox = ic('M4 13V6a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2ZM4 13h5l2 3h2l2-3h5');
+const Update = ic('M20 10a8 8 0 1 0 0 5m0-10v5h-5M12 8v7m-3-3 3 3 3-3');
+const Settings = ic('M12 2v3m0 14v3M2 12h3m14 0h3M5 5l2 2m10 10 2 2M5 19l2-2M17 7l2-2M19 12a7 7 0 1 1-14 0 7 7 0 1 1 14 0M14.5 12a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0');
 
 export interface SwitchProps {
   disabled: boolean;
@@ -40,22 +40,19 @@ export function ThemeSwitches({ disabled, chooseTheme }: SwitchProps) {
   </>;
 }
 
-export default function TopbarTools({ preset, mobile, disabled, inSettings, openSettings, chooseTheme }: SwitchProps & {
+export function useTopbarTools({ preset, mobile, disabled, inSettings, openSettings, chooseTheme, setInbox }: SwitchProps & {
   preset: Preset; mobile: boolean; inSettings: boolean;
-  openSettings: () => void;
+  openSettings: () => void; setInbox: (open: boolean) => void;
 }) {
   const canCheck = useStore(state => state.mesh?.can_check_update === true && !state.switching);
-  const localSetup = useStore(state => state.mesh?.local_setup === true);
   const demo = useStore(state => state.demo === true || state.mesh?.demo_mode === true);
-  const inboxReady = useStore(state => Boolean(state.mesh) && state.demo !== true && state.mesh?.demo_mode !== true && !state.switching);
+  const inboxReady = useStore(state => Boolean(state.mesh) && !state.switching) && !demo;
   const [open, setOpen] = useState(false);
   const [badge, setBadge] = useState('');
   const [info, setInfo] = useState<UpdateCheck>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  const [inboxOpen, setInboxOpen] = useState(false);
   const [inboxCount, setInboxCount] = useState(0);
-  const [inboxRev, setInboxRev] = useState(0);
   const request = useRef<AbortController>();
 
   async function check(force = false) {
@@ -92,7 +89,7 @@ export default function TopbarTools({ preset, mobile, disabled, inSettings, open
 
   useEffect(() => {
     if (!inboxReady) {
-      setInboxOpen(false);
+      setInbox(false);
       setInboxCount(0);
       return;
     }
@@ -108,7 +105,6 @@ export default function TopbarTools({ preset, mobile, disabled, inSettings, open
       const count = (event as CustomEvent).detail?.pending_count;
       if (typeof count === 'number' && Number.isSafeInteger(count) && count >= 0) setInboxCount(count);
       else void loadCount();
-      setInboxRev(rev => rev + 1);
     };
     window.addEventListener('inbox.updated', onUpdated);
     void loadCount();
@@ -118,40 +114,31 @@ export default function TopbarTools({ preset, mobile, disabled, inSettings, open
     };
   }, [inboxReady]);
 
-  return <>
+  const inboxTitle = inboxCount > 0 ? t('inboxPending', { count: inboxCount }) : t('inboxTitle');
+  const buttons = <>
     <ThemePresets preset={preset} disabled={disabled} chooseTheme={chooseTheme}/>
     {!mobile && <ThemeSwitches disabled={disabled} chooseTheme={chooseTheme}/>}
     <button type="button" class="shell-settings shell-inbox" aria-haspopup="dialog"
       disabled={demo || disabled}
-      title={inboxCount > 0 ? t('inboxPending', { count: inboxCount }) : t('inboxTitle')}
-      aria-label={inboxCount > 0 ? t('inboxPending', { count: inboxCount }) : t('inboxTitle')}
-      onClick={() => setInboxOpen(true)}>
-      <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
-        <path d="M4 13V6a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v7m-16 0v5a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-5m-16 0h5l2 3h2l2-3h5"/>
-      </svg>
+      title={inboxTitle} aria-label={inboxTitle} onClick={() => setInbox(true)}>
+      <Inbox/>
       {!mobile && <span>{t('inbox')}</span>}
       {!demo && inboxCount > 0 && <span class="inbox-badge">{inboxCount > 99 ? '99+' : inboxCount}</span>}
     </button>
     {canCheck && <button type="button" class="shell-settings shell-update" aria-haspopup="dialog"
       title={badge ? t('newVersion', { version: badge }) : t('checkUpdates')} aria-label={badge ? t('updateAvailable') : t('checkUpdates')}
       onClick={() => { setOpen(true); void check(); }}>
-      <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
-        <path d="M20 10a8 8 0 1 0 0 5m0-10v5h-5M12 8v7m-3-3 3 3 3-3"/>
-      </svg>
+      <Update/>
       {!mobile && <span>{t('update')}</span>}
       {badge && <i class="update-dot" aria-hidden="true"/>}
     </button>}
     <button type="button" class="shell-settings" title={t('settingsShortcut')} aria-label={t('settings')}
       aria-current={inSettings ? 'page' : undefined} onClick={openSettings}>
-      <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
-        <path d="M12 2v3m0 14v3M2 12h3m14 0h3M5 5l2 2m10 10 2 2M5 19l2-2M17 7l2-2"/>
-        <circle cx="12" cy="12" r="7"/><circle cx="12" cy="12" r="2.5"/>
-      </svg>
+      <Settings/>
       {!mobile && <span>{t('settings')}</span>}
     </button>
-    {canCheck && open && <UpdateModal info={info} checking={busy}
-      error={error} recheck={() => void check(true)} close={() => setOpen(false)}/>}
-    {!demo && inboxOpen && <DecisionInbox revision={inboxRev} localSetup={localSetup}
-      onCount={setInboxCount} close={() => setInboxOpen(false)}/>}
   </>;
+  return { buttons, inboxReady, setInboxCount, update: canCheck && open && {
+    info, checking: busy, error, recheck: () => void check(true), close: () => setOpen(false),
+  } };
 }

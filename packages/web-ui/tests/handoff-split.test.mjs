@@ -1325,6 +1325,123 @@ test('T4: Commander management buttons and an open manager disappear without loc
   }
 });
 
+async function projectPane(ctx, workspaces, threads = []) {
+  mockState.resetState();
+  ctx.after(() => mockState.resetState());
+  mockState.getState().nodes[0].adapters[0].capabilities = { workspaces: true };
+  patchGlobal(ctx, 'localStorage', { getItem: () => null });
+  patchGlobal(ctx, 'requestAnimationFrame', () => 0);
+  patchGlobal(ctx, 'FormData', URLSearchParams);
+  ctx.mock.method(cmdControl, 'mediaMatches', () => false);
+  const calls = mockFetch(ctx, (path, method, body) => {
+    if (path.endsWith('/workspaces')) return workspaces(method, body);
+    if (path.endsWith('/threads')) return { threads };
+    return { online: true };
+  });
+  const commander = fixture(ctx, CommanderView);
+  let props;
+  const primary = fixture(ctx, () => AgentPane(props));
+  const view = () => {
+    props = nodes(commander()).find(n => n.type === AgentPane).props;
+    return primary();
+  };
+  view();
+  await setImmediate();
+  find(view(), 'button').find(b => b.children?.[1] === i18n.t('byProject')).onClick();
+  const groups = () => find(view(), 'button').filter(b => b.class === 'cmd-group-toggle')
+    .map(b => [find(b.children, 'strong')[0].children, find(b.children, 'span')[0].children]);
+  const status = () => find(view(), 'p').find(p => p.class === 'cmd-empty-list')?.children;
+  const open = () => find(view(), 'button').find(b => b['aria-label'] === i18n.t('newProject')).onClick();
+  const dialog = () => find(view(), 'dialog').find(d => d.class === 'project-dialog');
+  const create = async name => {
+    find(dialog().children, 'form')[0].onSubmit({ preventDefault() {}, currentTarget: { name, parent: 'base', gitInit: 'on' } });
+    await setImmediate();
+    return find(dialog().children, 'notice')[0]?.children;
+  };
+  return { view, groups, status, open, create, posts: () => calls.filter(([, m]) => m === 'POST').map(([, , body]) => body) };
+}
+
+test('By project shows searchable empty groups and selects a trimmed new project before the refresh returns', async ctx => {
+  const roots = [{ id: 'base', name: 'Base' }, { id: 'docs', name: 'Docs' }];
+  let refresh;
+  const pane = await projectPane(ctx, (method, body) => {
+    if (method === 'GET') return refresh ?? roots;
+    roots.push({ id: 'new', name: body.name });
+    return roots.at(-1);
+  });
+  assert.deepEqual(pane.groups(), [['Base', 0], ['Docs', 0]]);
+  assert.equal(pane.status(), undefined);
+  find(pane.view(), 'button').find(b => b.class === 'cmd-find').onClick();
+  const search = value => find(pane.view(), 'input').find(i => i.type === 'search').onInput({ currentTarget: { value } });
+  search(' DOC ');
+  assert.deepEqual(pane.groups(), [['Docs', 0]]);
+  assert.equal(pane.status(), undefined);
+  search('absent');
+  assert.deepEqual(pane.groups(), []);
+  assert.equal(pane.status(), i18n.t('noMatch'));
+  search('');
+  let release;
+  refresh = new Promise(resolve => { release = resolve; });
+  pane.open();
+  await pane.create('  新项目  ');
+  assert.deepEqual(pane.posts(), [{ name: '新项目', parent_id: 'base', git_init: true }]);
+  assert.deepEqual(mockState.getState().selection, { node: 'desk', adapter: 'codex', workspace: 'new', thread: '' });
+  assert.deepEqual(pane.groups(), [['新项目', 0]]);
+  assert.equal(pane.status(), undefined);
+  release(roots);
+  await setImmediate();
+  assert.deepEqual(pane.groups(), [['新项目', 0]]);
+});
+
+test('By project resolves early Codex cwd rows to a single selectable project when workspaces arrive', async ctx => {
+  let release;
+  const roots = new Promise(resolve => { release = resolve; });
+  const pane = await projectPane(ctx, () => roots, [{ id: 't', title: 'Thread', workspace_id: 'd:/repo/' }]);
+  assert.deepEqual(pane.groups(), [[i18n.t('otherProjects'), 1]]);
+  release([{ id: 'base', name: 'Base', path: 'D:\\Repo' }]);
+  await setImmediate();
+  assert.deepEqual(pane.groups(), [['Base', 1]]);
+  find(pane.view(), 'button').find(b => b.class === 'cmd-group-new').onClick();
+  assert.equal(mockState.getState().selection.workspace, 'base');
+  assert.deepEqual(pane.groups(), [['Base', 1]]);
+});
+
+test('By project matches a POSIX cwd before the workspace arrives and keeps drive roots distinct from drive-relative paths', async ctx => {
+  let release;
+  const roots = new Promise(resolve => { release = resolve; });
+  const pane = await projectPane(ctx, () => roots, ['/repo', '/', 'c:/', 'c:'].map((cwd, i) =>
+    ({ id: 't' + i, title: 'Thread', workspace_id: cwd })));
+  release([
+    { id: 'base', name: 'Base', path: '/repo/' },
+    { id: 'root', name: 'Root', path: '/' },
+    { id: 'drive', name: 'Drive', path: 'C:\\' },
+  ]);
+  await setImmediate();
+  assert.deepEqual(pane.groups(), [['Base', 1], ['Root', 1], ['Drive', 1], [i18n.t('otherProjects'), 1]]);
+});
+
+test('New project rejects unsafe folder names without POST and localizes creation errors', async ctx => {
+  let failureResponse;
+  const pane = await projectPane(ctx, method => method === 'POST' ? failureResponse : [{ id: 'base', name: 'Base' }]);
+  pane.open();
+  assert.equal(await pane.create('   '), i18n.t('projectRequired'));
+  for (const name of ['.', '..', 'x. ', 'a/b', 'a\\b', 'D:repo', ...[...'<>"|?*%\u0001\u007f'].map(ch => 'a' + ch + 'b')]) {
+    assert.equal(await pane.create(name), i18n.t('projectInvalidName'), name);
+  }
+  assert.deepEqual(pane.posts(), []);
+  ctx.after(() => i18n.setLocale('en'));
+  for (const locale of ['en', 'zh-CN']) {
+    await i18n.setLocale(locale);
+    for (const [status, code, key] of [
+      [409, 'already_exists', 'projectAlreadyExists'], [400, 'invalid_request', 'projectInvalidRequest'],
+      [409, 'workspace_registry_full', 'projectRegistryFull'], [400, 'unsupported', 'projectUnsupported'],
+    ]) {
+      failureResponse = failure(status, code, { message: 'raw server detail' });
+      assert.equal(await pane.create('Valid'), i18n.t(key), code);
+    }
+  }
+});
+
 // Render both sides of the imperative bridge, including the actual lazy modal's props.
 async function reviewFixture(ctx, threadId = 'feature', worktreesReady, initialLocal) {
   mockState.resetState();
@@ -1570,7 +1687,7 @@ test('T4: refreshThread returns only its own adopted detail, never a snapshot di
   const store = await import(await moduleUrl('state.ts', {
     './api': apiUrl, './types': typesUrl,
     // This store-only test must not install the shell's global aria attribute conversion.
-    './kit': data('export const useSyncExternalStore = (_, read) => read();'),
+    './kit': data('export const lazyRecovery = {}, useSyncExternalStore = (_, read) => read();'),
   }, src => src + '\nexport { applyMesh, recoverThreads };'));
   const target = { node: 'desk', adapter: 'other' };
   store.applyMesh({ nodes: [{ id: target.node, adapters: [target.adapter] }] });

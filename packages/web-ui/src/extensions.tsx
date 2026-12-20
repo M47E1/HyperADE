@@ -129,17 +129,20 @@ function MountedSlot({ placement, nodeId, adapterId, nodeKind }: {
 }) {
   const ref = useRef<HTMLDivElement>(null);
   const [failure, setFailure] = useState<Error>();
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  const retry = () => { setLoadFailed(false); setAttempt(attempt + 1); };
   const { ext, entry, style, slot } = placement;
   useEffect(() => {
     if (!extensionModeAllowed()) return;
     const container = ref.current!;
-    let disposed = false;
     let cleanup: (() => void) | void;
     let release: (() => void) | undefined;
     const lifetime = new AbortController();
+    const { signal } = lifetime;
     const withinLifetime = (init?: RequestInit) => {
-      if (!extensionModeAllowed() || lifetime.signal.aborted) throw new Error(t('realExt'));
-      return { ...init, signal: init?.signal ? AbortSignal.any([init.signal, lifetime.signal]) : lifetime.signal };
+      if (!extensionModeAllowed() || signal.aborted) throw new Error(t('realExt'));
+      return { ...init, signal: init?.signal ? AbortSignal.any([init.signal, signal]) : signal };
     };
     const linkKey = `${placement.key}:${nodeId ?? ''}:${adapterId ?? ''}`;
     const findNode = () => nodeId ? store.getState().nodes.find(row => row.id === nodeId) : undefined;
@@ -153,28 +156,35 @@ function MountedSlot({ placement, nodeId, adapterId, nodeKind }: {
       get theme() { return store.getState().theme; },
       fetchExt: async (path, init) => requestExtension(ext.id, path, withinLifetime(init)),
       fetchNodeExt: async (id, path, init) => requestExtension(ext.id, path, withinLifetime(init), id),
-      setLinks: links => { if (!disposed && Array.isArray(links)) setExtLinks(linkKey, links); },
+      setLinks: links => { if (!signal.aborted && Array.isArray(links)) setExtLinks(linkKey, links); },
       notifyBadges: () => window.dispatchEvent(new Event('hyperade-badge-refresh')),
       notifyLayout: () => window.dispatchEvent(new Event('hud-layout')),
     };
-    void loadModule(entry).then(mod => {
-      if (disposed || !extensionModeAllowed()) return;
+    const url = attempt ? entry + (entry.includes('?') ? '&' : '?') + 'retry=' + attempt : entry;
+    void loadModule(url).then(mod => {
+      if (signal.aborted || !extensionModeAllowed()) return;
       if (typeof mod.mount !== 'function') throw new Error(t('noMount'));
       if (style) release = retainStyle(style);
       cleanup = mod.mount(slot, container, api);
+    }, () => {
+      if (signal.aborted) return;
+      setLoadFailed(true);
+      window.addEventListener('online', retry, { once: true, signal });
     }).catch(error => {
-      if (!disposed) setFailure(error instanceof Error ? error : new Error(t('mountFailed')));
+      if (!signal.aborted) setFailure(error instanceof Error ? error : new Error(t('mountFailed')));
     });
     return () => {
-      disposed = true;
       lifetime.abort();
       setExtLinks(linkKey, []);
       try { if (typeof cleanup === 'function') cleanup(); }
       catch (error) { console.warn(t('cleanupFailed'), ext.id, error); }
       finally { release?.(); container.replaceChildren(); }
     };
-  }, [entry, style, slot, ext.id, nodeId, adapterId, nodeKind]);
+  }, [attempt]);
   if (failure) throw failure;
+  if (loadFailed) return <div class="notice danger row wrap" role="alert">
+    {t('extError', { name: ext.name })} <button type="button" onClick={retry}>{t('retry')}</button>
+  </div>;
   return <div class="extension-slot" data-extension={ext.id} data-slot={slot.kind} ref={ref}/>;
 }
 
@@ -183,7 +193,9 @@ export function ExtensionHost({ extensions, nodeId, ...outlet }:
   if (!extensions.length || !extensionModeAllowed()) return null;
   const placements = extensionSlots(extensions, outlet);
   if (!placements.length) return null;
-  return <>{placements.map(placement => <SlotBoundary key={`${placement.key}:${placement.entry}:${nodeId ?? ''}:${outlet.adapterId ?? ''}`} name={placement.ext.name}>
+  // A refreshed manifest can recreate identical slot objects. Only a changed identity resets the mount and its retries.
+  return <>{placements.map(placement => <SlotBoundary name={placement.ext.name}
+    key={JSON.stringify([placement.key, placement.entry, placement.style, placement.slot, nodeId, outlet.adapterId, outlet.nodeKind])}>
     <MountedSlot placement={placement} nodeId={nodeId} adapterId={outlet.adapterId} nodeKind={outlet.nodeKind}/>
   </SlotBoundary>)}</>;
 }

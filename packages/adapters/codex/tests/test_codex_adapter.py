@@ -57,6 +57,7 @@ class FakeCodex:
     def __init__(self, workspace):
         self.argv, self.received, self.threads = [], [], {}
         self.workspace = workspace
+        self.projects = {"projects": [{"id": "project", "path": workspace}]}
         self.hold = self.drop = self.reject_flags = False
         self.approvals = ()
         self.notifications, self.history = [], []
@@ -92,7 +93,7 @@ class FakeCodex:
                 if method == "initialize":
                     result = {"userAgent": "fake"}
                 elif method == "project/list":
-                    result = {"projects": [{"id": "project", "path": self.workspace}]}
+                    result = self.projects
                 elif method == "model/list":
                     result = {"data": [{"id": "catalog-model", "model": "wire-model",
                                         "displayName": "Live test model", "isDefault": True,
@@ -826,16 +827,117 @@ class CodexTests(AdapterContractMixin, unittest.TestCase):
                 if streamed:
                     self.assertEqual("".join(e.payload["delta"] for e in events if e.type == "turn.delta"), "answer")
 
-    def make_adapter(self):
+    def write_projects(self, items):
+        (self.home / ".codex-global-state.json").write_text(
+            json.dumps({"local-projects": items}), encoding="utf-8")
+
+    def make_adapter(self, *, workspace_roots=None):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.home = Path(temp.name).resolve()
         self.fake = FakeCodex(str(self.home))
-        (self.home / ".codex-global-state.json").write_text(
-            json.dumps({"local-projects": [str(self.home)]}), encoding="utf-8")
-        adapter = CodexAdapter(exe=str(Path(sys.executable).resolve()), codex_home=self.home, spawn=self.fake.spawn, timeout=2)
+        self.write_projects([str(self.home)])
+        adapter = CodexAdapter(exe=str(Path(sys.executable).resolve()), codex_home=self.home,
+                               workspace_roots=workspace_roots, spawn=self.fake.spawn, timeout=2)
         self.addCleanup(adapter.close)
         return adapter
+
+    def test_workspace_multi_root_reordering_keeps_names_ids_and_turn_cwd(self):
+        adapter = self.make_adapter(workspace_roots=())
+        code, docs = str(self.home / "代码"), str(self.home / "文档")
+        project = "11111111-1111-4111-8111-111111111111"
+        expected = [{"id": code, "name": "中文项目 · 代码", "path": code},
+                    {"id": docs, "name": "中文项目 · 文档", "path": docs}]
+        for roots in ([code, docs], [docs, code]):
+            self.write_projects({project: {"id": project, "name": "中文项目", "rootPaths": roots}})
+            self.fake.projects = {"data": [{"id": project, "name": "中文项目",
+                                            "roots": [{"path": roots[0]}, roots[1]]}]}
+            self.assertCountEqual(adapter.list_workspaces(), expected)
+            adapter.start_turn(TurnRequest("Use code", workspace_id=code))
+            self.assertCountEqual(adapter.list_workspaces(), expected)
+        for method in ("thread/start", "turn/start"):
+            self.assertEqual([m["params"]["cwd"] for m in self.fake.received if m.get("method") == method],
+                             [code, code])
+
+    def test_workspace_legacy_paths_and_non_dict_values(self):
+        adapter = self.make_adapter(workspace_roots=())
+        first, extra, other = (str(self.home / name) for name in ("代码", "文档", "other"))
+        self.write_projects([first, {"cwd": extra, "id": "legacy"}])
+        self.assertEqual(adapter.list_workspaces(), [
+            {"id": first, "name": "代码", "path": first},
+            {"id": extra, "name": "文档", "path": extra},
+        ])
+        self.write_projects({first: None, extra: True, other: {"name": "Legacy"}, "relative": True})
+        self.assertEqual(adapter.list_workspaces(), [
+            {"id": first, "name": "代码", "path": first},
+            {"id": extra, "name": "文档", "path": extra},
+            {"id": other, "name": "Legacy", "path": other},
+        ])
+        self.write_projects({first: {"path": other, "id": "explicit"}})
+        self.assertEqual(adapter.list_workspaces(), [{"id": other, "name": "other", "path": other}])
+
+    def test_workspace_rpc_roots_remap_thread_summaries_and_registered_ids_win(self):
+        adapter = self.make_adapter(workspace_roots=())
+        path = str(self.home)
+        project = "22222222-2222-4222-8222-222222222222"
+        self.write_projects({project: {"id": project, "name": "本地项目", "rootPaths": [path]}})
+        local, = adapter.list_workspaces()
+        self.assertEqual(local, {"id": path, "name": "本地项目", "path": path})
+        self.fake.projects = {"data": [{"id": "rpc", "name": "Project", "roots": [{"path": path}]}]}
+        self.assertEqual(adapter.list_threads()["threads"][0]["workspace_id"], path)
+        self.assertEqual(adapter.list_workspaces(), [{"id": "rpc", "name": "Project", "path": path}])
+        self.assertEqual(adapter.list_threads()["threads"][0]["workspace_id"], "rpc")
+        adapter.start_turn(TurnRequest("Use saved path", workspace_id=local["id"]))
+        self.assertEqual([m["params"]["cwd"] for m in self.fake.received if m.get("method") == "thread/start"], [path])
+        registered = adapter.register_workspace(self.home, lambda p: p == self.home)
+        self.assertEqual(adapter.list_workspaces()[0], registered)
+        self.assertEqual(adapter.list_threads()["threads"][0]["workspace_id"], registered["id"])
+
+    def test_workspace_rpc_deduplicates_paths_before_resolving_id_collisions(self):
+        adapter = self.make_adapter(workspace_roots=())
+        path, extra = str(self.home), str(self.home / "extra")
+        self.fake.projects = {"data": [
+            {"id": "shared", "name": "One", "roots": [{"path": path}, os.path.join(path, ".")]},
+            {"id": "shared", "name": "Two", "roots": [extra]},
+        ]}
+        adapter._connection()
+        self.assertEqual(adapter.list_workspaces(), [
+            {"id": "shared", "name": "One", "path": path},
+            {"id": extra, "name": "Two", "path": extra},
+        ])
+
+    def test_workspace_explicit_root_keeps_path_id_and_discovered_name(self):
+        root = os.path.abspath(tempfile.gettempdir())
+        adapter = self.make_adapter(workspace_roots=[root])
+        project = "33333333-3333-4333-8333-333333333333"
+        self.write_projects({project: {"id": project, "name": "本地项目", "rootPaths": [root]}})
+        self.assertEqual(adapter.list_workspaces(), [{"id": root, "name": "本地项目", "path": root}])
+        self.fake.projects = {"data": [{"id": project, "name": "RPC project", "roots": [{"path": root}]}]}
+        adapter._connection()
+        self.assertEqual(adapter.list_workspaces(), [{"id": root, "name": "RPC project", "path": root}])
+
+    def test_empty_workspace_sources_never_expose_cwd(self):
+        for roots in (None, ()):
+            with self.subTest(roots=roots), patch.dict(os.environ, CODEX_WORKSPACE_ROOTS=""):
+                adapter = self.make_adapter(workspace_roots=roots)
+                self.write_projects({})
+                self.assertEqual(adapter.list_workspaces(), [])
+                self.fake.projects = {"data": []}
+                adapter._connection()
+                self.assertEqual(adapter.list_workspaces(), [])
+
+    def test_workspace_malformed_entries_are_ignored(self):
+        adapter = self.make_adapter(workspace_roots=())
+        path = str(self.home)
+        self.write_projects([None, 42, [], {}, "relative", {"path": 1}, {"cwd": "relative"},
+                             {"rootPaths": path}, {"rootPaths": [None, "relative", {"path": path}]}])
+        self.fake.projects = {"data": [False, {"roots": {"path": path}}, {"roots": path},
+                                       {"roots": [None, {}, {"path": []}, "relative"]}]}
+        adapter._connection()
+        self.assertEqual(adapter.list_workspaces(), [])
+        self.fake.projects = {"data": 1}
+        self.write_projects({"not-a-path": {"name": "Missing root"}})
+        self.assertEqual(adapter.list_workspaces(), [])
 
     def test_lazy_health_workspace_and_fallback(self):
         adapter = self.make_adapter()

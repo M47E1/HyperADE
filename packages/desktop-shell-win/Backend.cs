@@ -9,11 +9,12 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using System.Threading.Channels;
 using Microsoft.Win32.SafeHandles;
 
 namespace HyperADE.DesktopShell;
 
-internal sealed class Backend(int port, bool demo) : IDisposable
+internal sealed class Backend(int port, bool demo, bool externalHubOnly = false, int externalHubWaitSeconds = 15) : IDisposable
 {
     internal const string TokenHeader = "X-HyperADE-Token";
     internal const string SessionCookie = "hyperade_session";
@@ -21,10 +22,15 @@ internal sealed class Backend(int port, bool demo) : IDisposable
     private readonly HttpClient http = LocalClient(new SocketsHttpHandler());
     private Process? child;
     private HubJob? job;
+    private HubDiagnostics? diagnostics;
+    private Task errorDrain = Task.CompletedTask;
     private bool ownsHub;
     internal bool BrowserVerified { get; private set; }
     internal bool OwnsHub => ownsHub;
+    internal bool ExternalHubOnly => externalHubOnly;
     internal bool OwnedHubExited => ownsHub && child?.HasExited != false;
+    internal string? LastHubError => diagnostics?.LastError ??
+        (child is { HasExited: true } exited ? $"Hub 已退出（退出码 {exited.ExitCode}）。" : null);
     internal event Action? HubExited;
 
     private static HttpClient LocalClient(SocketsHttpHandler handler)
@@ -36,18 +42,50 @@ internal sealed class Backend(int port, bool demo) : IDisposable
     internal async Task StartAsync(CancellationToken ct)
     {
         BrowserVerified = false;
+        if (externalHubOnly)
+        {
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            deadline.CancelAfter(TimeSpan.FromSeconds(externalHubWaitSeconds));
+            try
+            {
+                ct.ThrowIfCancellationRequested();
+                while (await Healthy(http, deadline.Token) is null)
+                    await Task.Delay(250, deadline.Token);
+                deadline.Token.ThrowIfCancellationRequested();
+                ownsHub = false;
+                return;
+            }
+            catch (OperationCanceledException) when (deadline.IsCancellationRequested && !ct.IsCancellationRequested)
+            {
+                throw new InvalidOperationException($"等待本机外部 Hub（{Origin.Authority}）超时。请启动或检查外部 Hub 服务后重试。");
+            }
+        }
         // A browser retry must not turn our live child into an external Hub or start a second one.
         if (OwnsHub && !OwnedHubExited) { FindHub(); return; }
         if (child is not null || job is not null) await StopOwnedHubAsync();
+        diagnostics = null;
         ct.ThrowIfCancellationRequested();
         bool ready = await Healthy(http, ct) is not null;
         ct.ThrowIfCancellationRequested();
         if (ready) { ownsHub = false; return; }
+        try { await StartChildAsync(ct); }
+        catch (Exception ex)
+        {
+            if (child is not null || job is not null) await StopOwnedHubAsync();
+            if (ct.IsCancellationRequested || LastHubError is not { } detail) throw;
+            throw new InvalidOperationException($"{ex.Message} {detail}", ex);
+        }
+        if (!ownsHub) diagnostics = null; // A verified external Hub won the port.
+    }
+
+    private async Task StartChildAsync(CancellationToken ct)
+    {
         var (root, imports, webDist) = FindHub();
         var start = new ProcessStartInfo(FindPython(root))
         {
             WorkingDirectory = root, UseShellExecute = false, CreateNoWindow = true,
-            RedirectStandardInput = true, StandardInputEncoding = new UTF8Encoding(false)
+            RedirectStandardInput = true, StandardInputEncoding = new UTF8Encoding(false),
+            RedirectStandardError = true, StandardErrorEncoding = new UTF8Encoding(false)
         };
         start.Environment["PYTHON_MANAGER_AUTOMATIC_INSTALL"] = "false";
         // Stay inert until assigned to the job. If the shell dies before assignment,
@@ -91,14 +129,17 @@ internal sealed class Backend(int port, bool demo) : IDisposable
         if (demo) start.ArgumentList.Add("--demo");
         job = new HubJob();
         child = Process.Start(start) ?? throw new InvalidOperationException("Could not start Python.");
+        diagnostics = new HubDiagnostics();
+        errorDrain = diagnostics.CaptureAsync(child.StandardError, Path.Combine(Program.DataDirectory, "hub-data"));
         job.Add(child);
         ownsHub = true;
-        child.EnableRaisingEvents = true;
         child.Exited += OnChildExited;
+        child.EnableRaisingEvents = true;
         child.StandardInput.Write("go\n");
         child.StandardInput.Flush();
 
         var timer = Stopwatch.StartNew();
+        bool ready;
         while (timer.Elapsed < TimeSpan.FromSeconds(12) && !child.HasExited)
         {
             ready = await Healthy(http, ct) is not null;
@@ -106,18 +147,16 @@ internal sealed class Backend(int port, bool demo) : IDisposable
             if (ready && !child.HasExited) return;
             await Task.Delay(150, ct);
         }
-        if (child.HasExited)
+        string failure = child.HasExited ? $"Hub 已退出（退出码 {child.ExitCode}）。" : "等待 Hub 启动超时。";
+        try
         {
-            ready = await Healthy(http, ct) is not null;
+            // An external Hub may have won the port while our child exited.
+            ready = child.HasExited && await Healthy(http, ct) is not null;
             ct.ThrowIfCancellationRequested();
-            if (ready)
-            {
-                await StopOwnedHubAsync();
-                ownsHub = false; // A healthy external Hub won the port.
-                return;
-            }
         }
-        throw new InvalidOperationException($"No verified HyperADE hub appeared at {Origin.Authority}. Check the hub and port.");
+        finally { await StopOwnedHubAsync(); }
+        if (ready) return;
+        throw new InvalidOperationException($"{failure}无法在 {Origin.Authority} 验证本机 Hub，请检查服务和端口。");
     }
 
     private void OnChildExited(object? sender, EventArgs args)
@@ -205,6 +244,7 @@ internal sealed class Backend(int port, bool demo) : IDisposable
         if (OwnedHubExited)
         {
             await StopOwnedHubAsync();
+            diagnostics = null;
             ownsHub = false;
         }
         BrowserVerified = true;
@@ -451,6 +491,8 @@ internal sealed class Backend(int port, bool demo) : IDisposable
     {
         var owned = child;
         var ownedJob = job;
+        var drain = errorDrain;
+        errorDrain = Task.CompletedTask;
         child = null;
         job = null;
         ownsHub = false;
@@ -468,7 +510,11 @@ internal sealed class Backend(int port, bool demo) : IDisposable
                 await Task.Run(() => owned.WaitForExit(1800)).ConfigureAwait(false);
             }
         }
-        finally { ownedJob?.Dispose(); }
+        finally
+        {
+            ownedJob?.Dispose();
+            await drain.ConfigureAwait(false);
+        }
     }
 
     public void Dispose()
@@ -476,5 +522,91 @@ internal sealed class Backend(int port, bool demo) : IDisposable
         BrowserVerified = false;
         http.Dispose();
         StopOwnedHubAsync().GetAwaiter().GetResult();
+    }
+}
+
+internal sealed class HubDiagnostics
+{
+    // Only emit fixed labels. Tracebacks can contain source, absolute paths, headers
+    // or entire environments, including secrets with no recognizable prefix.
+    private static readonly string[] Labels =
+    [
+        "Hub database is corrupt or invalid; check state.db.", "cannot open Hub database; check state.db.",
+        "database is locked", "database disk image is malformed", "unable to open database file",
+        "Web UI unavailable", "Web UI is not built", "Cannot verify the existing listener",
+        "denied by Hub ingress", "Hub data directory changed", "Cannot verify Hub data directory",
+        "WinError 10048", "WinError 10013", "Address already in use",
+        "Permission denied", "Access is denied", "No space left on device", "No such file or directory",
+        "Fatal Python error", "ModuleNotFoundError", "ImportError", "SyntaxError", "PermissionError",
+        "FileNotFoundError", "MemoryError", "TimeoutError", "OperationalError", "RuntimeError",
+        "ValueError", "TypeError", "OSError"
+    ];
+    private volatile string? lastError;
+    internal string? LastError => lastError;
+
+    internal Task CaptureAsync(StreamReader reader, string directory) => Task.Run(async () =>
+    {
+        // A full disk or slow log writer must not back-pressure the child's pipe.
+        var lines = Channel.CreateBounded<string>(new BoundedChannelOptions(32)
+        {
+            FullMode = BoundedChannelFullMode.DropOldest, SingleReader = true, SingleWriter = true
+        });
+        var log = WriteLogAsync(lines.Reader, directory);
+        var buffer = new char[2048];
+        var line = new StringBuilder();
+        void FinishLine()
+        {
+            if (line.Length == 0) return;
+            string raw = line.ToString();
+            line.Clear();
+            if (string.IsNullOrWhiteSpace(raw)) return;
+            string? label = Labels.FirstOrDefault(value => raw.Contains(value, StringComparison.OrdinalIgnoreCase));
+            if (label is null && lastError is not null) return;
+            lastError = label switch
+            {
+                "WinError 10048" or "Address already in use" => "本机 Hub 端口已被占用，请检查其他服务。",
+                "WinError 10013" => "系统拒绝绑定本机 Hub 端口（WinError 10013）。",
+                "ModuleNotFoundError" => "Python 缺少模块（ModuleNotFoundError），请检查安装包是否完整。",
+                "denied by Hub ingress" => "Hub 拒绝回环地址，请检查 allowed_cidrs 配置。",
+                null => "Hub 输出了未识别的诊断信息，原文已隐藏。",
+                _ => label
+            };
+            lines.Writer.TryWrite(lastError);
+        }
+        try
+        {
+            using (reader)
+            {
+                int count;
+                while ((count = await reader.ReadAsync(buffer)) != 0)
+                    for (int i = 0; i < count; i++)
+                        if (buffer[i] == '\n') FinishLine();
+                        else if (line.Length < 2048) line.Append(buffer[i]);
+                FinishLine(); // A crash need not end in a newline.
+            }
+        }
+        catch (IOException) { }
+        finally { lines.Writer.Complete(); }
+        await log;
+    });
+
+    private static async Task WriteLogAsync(ChannelReader<string> lines, string directory)
+    {
+        const int limit = 256 * 1024;
+        try
+        {
+            string path = Path.Combine(directory, "hub-shell.log");
+            await foreach (string line in lines.ReadAllAsync())
+            {
+                if (Directory.CreateDirectory(directory).Attributes.HasFlag(FileAttributes.ReparsePoint)) return;
+                string entry = $"{DateTime.UtcNow:O} {line}\n";
+                var file = new FileInfo(path);
+                if (file.Exists && file.Attributes.HasFlag(FileAttributes.ReparsePoint)) return;
+                if (file.Exists && file.Length + Encoding.UTF8.GetByteCount(entry) > limit)
+                    File.Move(path, path + ".1", overwrite: true);
+                await File.AppendAllTextAsync(path, entry);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
     }
 }

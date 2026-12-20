@@ -7,6 +7,7 @@ import ipaddress
 import re
 import socket
 import sqlite3
+import sys
 from contextlib import nullcontext, suppress
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -110,6 +111,11 @@ def _request_path(raw):
 
 class GatewayServer(BorrowedListener, ThreadingHTTPServer):
     request_queue_size = 64
+
+    def handle_error(self, request, client_address):
+        if isinstance(sys.exc_info()[1], (ConnectionResetError, ConnectionAbortedError, BrokenPipeError)):
+            return
+        super().handle_error(request, client_address)
 
     def __init__(self, address, gateway, *, token=None, isolated_token=False, primary=None, tunnel=None,
                  ephemeral_only=False):

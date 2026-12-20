@@ -21,22 +21,23 @@ internal static class Program
         try
         {
             int port = DefaultPort;
-            bool demo = false, portSet = false, silent = false;
+            bool demo = false, externalHub = false, portSet = false, silent = false;
             for (int i = 0; i < args.Length; i++)
             {
-                if (args[i] == "--demo" && !demo) demo = true;
+                if (args[i] == "--demo" && !demo && !externalHub) demo = true;
+                else if (args[i] == "--external-hub" && !externalHub && !demo) externalHub = true;
                 else if (args[i] == "--silent" && !silent) silent = true;
                 else if (args[i] == "--port" && !portSet && ++i < args.Length &&
                     int.TryParse(args[i], NumberStyles.None, CultureInfo.InvariantCulture, out port) &&
                     port is >= 1024 and <= 65535) portSet = true;
-                else throw new ArgumentException("Usage: HyperADEShell.exe [--port <1024-65535>] [--demo] [--silent]");
+                else throw new ArgumentException("Usage: HyperADEShell.exe [--port <1024-65535>] [--demo | --external-hub] [--silent]");
             }
             using var mutex = new Mutex(false, MainInstance);
             for (int attempt = 0; attempt < 40; attempt++)
             {
                 if (Take(mutex))
                 {
-                    try { return Run(port, demo, silent); }
+                    try { return Run(port, demo, silent, externalHub); }
                     finally { mutex.ReleaseMutex(); }
                 }
                 if (silent || Forward()) return 0;
@@ -72,16 +73,19 @@ internal static class Program
         catch (Exception ex) when (ex is WaitHandleCannotBeOpenedException or FileNotFoundException) { return false; }
     }
 
-    private static int Run(int port, bool demo, bool silent)
+    private static int Run(int port, bool demo, bool silent, bool externalHub)
     {
         Environment.SetEnvironmentVariable("WEBVIEW2_DEFAULT_BACKGROUND_COLOR", "FF231C33");
         using var signal = new EventWaitHandle(false, EventResetMode.AutoReset, Activation);
         using var map = MemoryMappedFile.CreateOrOpen(Owner, sizeof(int));
         using var view = map.CreateViewAccessor(0, sizeof(int));
         view.Write(0, Environment.ProcessId);
-        using var backend = new Backend(port, demo);
+        var prefs = ShellPrefs.Load(demo: demo);
+        using var backend = new Backend(port, demo,
+            externalHubOnly: externalHub || (!demo && prefs.ExternalHubOnly),
+            externalHubWaitSeconds: prefs.EffectiveExternalHubWaitSeconds());
         var app = new Application { ShutdownMode = ShutdownMode.OnMainWindowClose };
-        var window = new ShellWindow(backend, silent);
+        var window = new ShellWindow(backend, silent, prefs);
         var wait = ThreadPool.RegisterWaitForSingleObject(signal,
             (_, _) => window.Dispatcher.BeginInvoke(window.ActivateShell), null, Timeout.Infinite, false);
         try { return app.Run(window); }

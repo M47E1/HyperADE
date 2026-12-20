@@ -194,7 +194,7 @@ test('Open in posts only registered IDs for Codex paths and stays hidden for oth
     return `
       export function menu(target, workspaces, activeWorkspaceId, post, mobile = false) {
         const draftTree = undefined, node = {id: target.node}, mesh = {can_open_workspace: true, self: {id: 'desktop'}};
-        const busy = '', t = key => key, act = (_, run) => run();
+        const busy = '', t = key => key, act = (_, run) => run(), useMemo = fn => fn();
         ${source.slice(source.indexOf('const pathKey ='), source.indexOf('const activeWorkspaceName ='))}
         return <>${source.slice(select, source.indexOf('</select>}', select) + 10)}</>;
       }`;

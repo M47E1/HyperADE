@@ -199,7 +199,10 @@ export function watchEvents(
         connected(true);
       }, heartbeat => { if (heartbeat) replay = false; delay = 500; watchdog(); });
     } catch (error) {
-      if (active === attempt && error instanceof ApiError && error.status === 409) cursor = undefined;
+      if (!closed && active === attempt && error instanceof ApiError) {
+        if (error.status === 409) cursor = undefined;
+        if (error.status === 401 && await recoverSession() && active === attempt) delay = 500;
+      }
     } finally {
       clearTimeout(idle);
       attempt.abort();

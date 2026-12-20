@@ -404,9 +404,10 @@ test('T4: topology capabilities reach normal and dense desktop cards, mobile car
 });
 
 test('T4: both inbox launchers propagate localSetup; the inbox blocks programmatic remote MCP cancel only', async ctx => {
-  for (const file of ['App.tsx', 'views/TopbarTools.tsx']) {
-    assert.match(await read(file), /<DecisionInbox[^>]+localSetup=\{localSetup\}/);
-  }
+  const app = await read('App.tsx');
+  assert.match(await read('views/TopbarTools.tsx'), /setInbox\(true\)/);
+  assert.match(app, /setInbox\(target === 'inbox'\)/);
+  assert.match(app, /inbox && inboxReady &&\s*<DecisionInbox[^>]+localSetup=\{localSetup\}/);
   const items = ['mcp', 'adapter', 'room'].map(source => ({ id: source, source, kind: 'approval', options: [] }));
   const { mount, load, calls } = await fixture(ctx, (_, method) => method === 'GET' ? { items } : { ok: true });
   const { default: Inbox, DecisionItemCard } = await load('DecisionInbox');

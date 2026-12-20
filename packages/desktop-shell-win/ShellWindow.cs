@@ -27,14 +27,16 @@ internal sealed class ShellWindow : Window
     private nint hwnd;
     private bool allowExit;
     private bool cleanedUp;
-    private readonly ShellPrefs prefs = ShellPrefs.Load();
+    private readonly ShellPrefs prefs;
     private bool hubOperation;
     private bool updateOperation;
+    private readonly HubRestartWindow autoRestarts = new();
     private string hubStatus = "connected";
 
-    internal ShellWindow(Backend backend, bool silent)
+    internal ShellWindow(Backend backend, bool silent, ShellPrefs prefs)
     {
         this.backend = backend;
+        this.prefs = prefs;
         Title = "HyperADE";
         Width = 1420; Height = 900; MinWidth = 700; MinHeight = 480;
         WindowStartupLocation = WindowStartupLocation.CenterScreen;
@@ -235,6 +237,7 @@ internal sealed class ShellWindow : Window
     private void ShowRecovery(CancellationToken ct, string reason)
     {
         if (ct.IsCancellationRequested || IsStopping) return;
+        if (backend.OwnedHubExited && backend.LastHubError is { } detail) reason += " " + detail;
         // Leave the WebView2 callback before disposing its native window.
         _ = Dispatcher.BeginInvoke(new Action(() =>
         {
@@ -270,8 +273,8 @@ internal sealed class ShellWindow : Window
             button.Click += click;
             actions.Children.Add(button);
         }
-        AddButton("重试加载", async (_, _) => await LoadAsync(false), true);
-        if (backend.OwnsHub) AddButton("重启本机 Hub", async (_, _) => await LoadAsync(true));
+        AddButton(backend.ExternalHubOnly ? "重试连接" : "重试加载", async (_, _) => await LoadAsync(false), true);
+        if (!backend.ExternalHubOnly && backend.OwnsHub) AddButton("重启本机 Hub", async (_, _) => await LoadAsync(true));
         AddButton("退出", (_, _) => ExitShell());
         panel.Children.Add(actions);
         // Replace visible content immediately, but keep silent/tray windows hidden.
@@ -423,6 +426,10 @@ internal sealed class ShellWindow : Window
                 case "get_hub_status": await PublishHubStatus(core, hubStatus); break;
                 case "reconnect_hub": case "restart_hub":
                     await RecoverHubAsync(core, message == "restart_hub"); break;
+                case "start_managed_hub":
+                    if (!backend.ExternalHubOnly && !backend.OwnsHub)
+                        await RecoverHubAsync(core, restart: false, startManaged: true);
+                    break;
                 case "pick_executable":
                     if (pickingExecutable) break;
                     pickingExecutable = true;
@@ -489,31 +496,50 @@ internal sealed class ShellWindow : Window
     private Task PublishHubStatus(CoreWebView2 core, string status)
     {
         hubStatus = status;
-        return Publish(core, "hyperade:hub-status", new { status, managed = backend.OwnsHub });
+        return Publish(core, "hyperade:hub-status", new
+        {
+            status, managed = backend.OwnsHub, external_only = backend.ExternalHubOnly,
+            detail = status is "exited" or "error" ? backend.LastHubError : null
+        });
     }
 
     private void OnHubExited()
     {
         _ = Dispatcher.BeginInvoke(new Func<Task>(async () =>
         {
-            if (stopping.IsCancellationRequested || hubOperation || !backend.OwnedHubExited) return;
-            hubStatus = "exited";
-            if (web?.CoreWebView2 is { } core) await PublishHubStatus(core, "exited");
+            // Startup failures belong to LoadPageAsync, not a second concurrent launch.
+            if (IsStopping || hubOperation || backend.ExternalHubOnly || !backend.BrowserVerified ||
+                !backend.OwnedHubExited || web?.CoreWebView2 is not { } core) return;
+            if (!updateOperation)
+            {
+                try { await Task.Delay(800, stopping.Token); }
+                catch (OperationCanceledException) { return; }
+                if (IsStopping || hubOperation || !backend.OwnedHubExited || web?.CoreWebView2 != core) return;
+                if (!updateOperation && autoRestarts.TryTake(Environment.TickCount64))
+                {
+                    // An unfinished first navigation needs a fresh page as well as a session.
+                    if (render is not null) await LoadAsync(true);
+                    else await RecoverHubAsync(core, restart: true);
+                    return;
+                }
+            }
+            await PublishHubStatus(core, "exited");
         }));
     }
 
-    private async Task RecoverHubAsync(CoreWebView2 core, bool restart)
+    private async Task RecoverHubAsync(CoreWebView2 core, bool restart, bool startManaged = false)
     {
         if (hubOperation || updateOperation || stopping.IsCancellationRequested || attempt is null) return;
         if (restart && !backend.OwnsHub) return;
-        if (restart) EndRender();
         var ct = attempt.Token;
         hubOperation = true;
         try
         {
-            await PublishHubStatus(core, restart ? "restarting" : "reconnecting");
+            if (restart || startManaged) EndRender();
+            await PublishHubStatus(core, restart || startManaged ? "restarting" : "reconnecting");
             ct.ThrowIfCancellationRequested();
-            if (restart) await backend.RestartAsync(ct);
+            if (startManaged) await backend.StartAsync(ct);
+            else if (restart) await backend.RestartAsync(ct);
             var session = await backend.BrowserSessionAsync(ct);
             if (!ct.IsCancellationRequested && Trusted(core.Source))
             {
@@ -524,10 +550,20 @@ internal sealed class ShellWindow : Window
         catch (Exception ex)
         {
             if (ct.IsCancellationRequested) return;
-            if (restart) ShowRecovery(ct, "本机 Hub 重启或登录失败：" + ex.Message);
+            if (startManaged) ShowRecovery(ct, "启动本机托管 Hub 失败：" + ex.Message);
+            else if (restart)
+            {
+                await PublishHubStatus(core, "exited");
+                ShowRecovery(ct, "本机 Hub 重启或登录失败：" + ex.Message);
+            }
             else await PublishHubStatus(core, backend.OwnedHubExited ? "exited" : "error");
         }
-        finally { hubOperation = false; }
+        finally
+        {
+            hubOperation = false;
+            // The new child may have exited while the connected event was in flight.
+            if (!ct.IsCancellationRequested && hubStatus == "connected" && backend.OwnedHubExited) OnHubExited();
+        }
     }
 
     private static bool PrefError(Exception ex) =>
@@ -657,4 +693,17 @@ internal sealed class ShellWindow : Window
     [DllImport("user32.dll")] private static extern bool ReleaseCapture();
     [DllImport("user32.dll", EntryPoint = "PostMessageW")] private static extern bool PostMessage(nint hwnd, int msg, nint wp, nint lp);
     [DllImport("user32.dll")] private static extern bool SetForegroundWindow(nint hwnd);
+}
+
+internal sealed class HubRestartWindow
+{
+    private readonly Queue<long> attempts = new();
+
+    internal bool TryTake(long now)
+    {
+        while (attempts.TryPeek(out long oldest) && now - oldest >= 60_000) attempts.Dequeue();
+        if (attempts.Count >= 2) return false;
+        attempts.Enqueue(now);
+        return true;
+    }
 }

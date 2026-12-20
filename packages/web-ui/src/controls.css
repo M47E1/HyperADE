@@ -39,6 +39,10 @@
 .row.wrap{flex-wrap:wrap}
 :where(button) svg{max-width:1.35em}
 .nav-ico{display:inline-grid;place-items:center;justify-content:center}
+.nav-empty-slot{align-self:center;flex:none;color:var(--muted)}
+.top .nav-empty-slot svg{width:32px}
+.nav-empty-slot:hover{color:var(--accent-ink)}
+.nav-empty-slot:hover path:first-child{fill:currentColor;fill-opacity:.12}
 .device-icon img{width:100%;height:100%;object-fit:cover}
 .device-name{min-width:0}
 .device-name h2{overflow-wrap:anywhere}

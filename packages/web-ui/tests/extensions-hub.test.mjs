@@ -207,6 +207,153 @@ function textOf(node) {
 const buttonText = (tree, label) => find(tree, 'button').find(b => textOf(b.children).trim() === label);
 const deferred = () => { let resolve, reject; const promise = new Promise((r, j) => { resolve = r; reject = j; }); return { promise, resolve, reject }; };
 
+test('failed slots retry versioned imports manually and online, without remounting healthy slots', async ctx => {
+  mockState.resetState();
+  const urls = [];
+  let mounts = 0, cleanups = 0;
+  patchGlobal(ctx, 'window', Object.assign(new EventTarget(), {
+    async load(url) {
+      urls.push(url);
+      if (urls.length < 3) throw new TypeError('offline');
+      return { mount() { mounts++; return () => { cleanups++; }; } };
+    },
+  }));
+  const { ExtensionHost } = await import(await moduleUrl('extensions.tsx', {
+    './state': stateUrl, './api': apiUrl, preact: import.meta.resolve('preact'),
+    'preact/hooks': hooksUrl, 'preact/jsx-runtime': jsx,
+  }, src => src.replace('import(/* @vite-ignore */ url)', 'window.load(url)')
+    .replace('useRef<HTMLDivElement>(null)', 'useRef({ replaceChildren() {} })')));
+  const ext = { id: 'sample', name: 'Sample', version: '1',
+    ui: { entry: '/api/ext-assets/sample/ui/app.js', slots: [{ kind: 'nav_tab' }] } };
+  const entry = ext.ui.entry + '?rev=1';
+  const host = () => ExtensionHost({ kind: 'nav_tab', extensions: [structuredClone(ext)] }).props.children[0];
+  const key = host().key;
+  const render = fixture(ctx, () => {
+    const boundary = host();
+    assert.equal(boundary.key, key);
+    const slot = boundary.props.children;
+    return slot.type(slot.props);
+  });
+  render();
+  await setImmediate();
+  const alert = render();
+  assert.equal(alert.props.role, 'alert');
+  buttonText(alert, i18n.t('retry')).onClick();
+  render();
+  await setImmediate();
+  assert.equal(render().props.role, 'alert');
+  window.dispatchEvent(new Event('online'));
+  render();
+  await setImmediate();
+  assert.equal(render().props.class, 'extension-slot');
+  window.dispatchEvent(new Event('online'));
+  render();
+  await setImmediate();
+  assert.deepEqual(urls, [entry, entry + '&retry=1', entry + '&retry=2']);
+  assert.equal(mounts, 1);
+  assert.equal(cleanups, 0);
+  render.unmount();
+  assert.equal(cleanups, 1);
+  window.load = async () => ({ mount() { throw new Error('mount error'); } });
+  const failed = fixture(ctx, () => {
+    const slot = host().props.children;
+    return slot.type(slot.props);
+  });
+  failed();
+  await setImmediate();
+  assert.throws(failed, /mount error/);
+  failed.unmount();
+});
+
+test('manual Hub retry bypasses cooldown and shares session recovery, timeout and extension refresh', async ctx => {
+  mockState.resetState();
+  ctx.mock.timers.enable({ apis: ['setTimeout'] });
+  patchGlobal(ctx, 'window', Object.assign(new EventTarget(), { setTimeout, clearTimeout }));
+  const native = data('export const sent = [], post = action => sent.push(action);');
+  const { sent } = await import(native);
+  const { recoverSession } = await import(apiUrl);
+  const { default: HubConnection } = await import(await moduleUrl('views/HubConnection.tsx', {
+    'preact/hooks': hooksUrl, 'preact/jsx-runtime': jsx, '../api': apiUrl, '../native': native,
+    '../icons': await moduleUrl('icons.tsx', { 'preact/jsx-runtime': jsx }),
+    '../hud': await moduleUrl('hud.tsx', { 'preact/jsx-runtime': jsx }),
+    '../state': data(`export * from '${stateUrl}'; import { patchState } from '${stateUrl}';
+      export const setHubStatus = hubStatus => patchState({ hubStatus }), refreshMesh = () => {}, refreshTheme = () => {};
+      export const monitorHub = () => {};
+      setHubStatus('connected');`),
+  }, src => src.replace("import './hubConnection.css';", '')));
+  const render = fixture(ctx, HubConnection);
+  const report = status => window.dispatchEvent(new CustomEvent('hyperade:hub-status', { detail: { status, managed: true } }));
+  const retry = () => buttonText(render(), i18n.t('retryLink')).onClick();
+  assert.equal(render(), null);
+  const first = recoverSession();
+  assert.equal(first, recoverSession());
+  report('error');
+  assert.equal(await first, false);
+  assert.equal(await recoverSession(), false);
+  retry();
+  assert.equal(textOf(render()), i18n.t('hubConnecting'));
+  const pending = recoverSession();
+  assert.deepEqual(sent, ['get_hub_status', 'reconnect_hub', 'reconnect_hub']);
+  ctx.mock.timers.tick(7000);
+  assert.equal(await pending, false);
+  assert.ok(buttonText(render(), i18n.t('retryLink')));
+  report('exited');
+  assert.equal(await recoverSession(), false);
+  retry();
+  report('connected');
+  assert.equal(mockState.log.refreshes, 1);
+  for (const [demo, extensionsError, expected] of [[false, '', 1], [false, 'offline', 2], [true, 'offline', 2]]) {
+    mockState.patchState({ demo, extensions: [{}], extensionsError });
+    report('restarting');
+    assert.equal(await recoverSession(), false);
+    report('connected');
+    assert.equal(mockState.log.refreshes, expected);
+  }
+  assert.equal(sent.length, 4);
+  render.unmount();
+  assert.equal(recoverSession(), undefined);
+});
+
+test('online polls tab badges, retries failed snapshots and stops at unmount', async ctx => {
+  patchGlobal(ctx, 'window', new EventTarget());
+  patchGlobal(ctx, 'document', new EventTarget());
+  const hub = await read('views/HubConnection.tsx');
+  const app = await import(await moduleUrl('App.tsx', {
+    'preact/hooks': hooksUrl, 'preact/jsx-runtime': jsx,
+  }, src => {
+    const start = src.lastIndexOf('useEffect(', src.indexOf('const refresh = () =>'));
+    return `
+      import { useState, useEffect } from 'preact/hooks';
+      export const state = { mesh: {} }, calls = [];
+      const getState = () => state, requestExtension = async () => calls.push('badge');
+      const refreshMesh = () => calls.push('mesh'), refreshTheme = () => calls.push('theme');
+      const refreshExtensions = signal => calls.push(signal.aborted ? 'aborted' : 'extensions');
+      ${hub.slice(hub.indexOf('export function ExtensionTabBadge'), hub.indexOf('type HubInfo'))}
+      export function subscribe() {
+        const opening = true, syncRoute = () => {};
+        const addEventListener = () => {}, removeEventListener = () => {};
+        ${src.slice(start, src.indexOf('useEffect(', start + 1))}
+      }`;
+  }));
+  const render = fixture(ctx, () => {
+    app.subscribe();
+    app.ExtensionTabBadge({ extId: 'sample', endpoint: 'count' });
+  });
+  render();
+  const wake = () => window.dispatchEvent(new Event('online'));
+  assert.deepEqual(app.calls.splice(0), ['mesh', 'badge']);
+  Object.assign(app.state, { meshError: 'offline', extensionsError: 'offline' });
+  wake();
+  assert.deepEqual(app.calls.splice(0), ['mesh', 'extensions', 'badge']);
+  Object.assign(app.state, { meshError: '', themeError: 'offline', demo: true });
+  wake();
+  assert.deepEqual(app.calls.splice(0), ['mesh', 'theme']);
+  render.unmount();
+  app.state.demo = false;
+  wake();
+  assert.deepEqual(app.calls, []);
+});
+
 test('ExtensionsHub never fetches catalog on installed tab; fetches on demand and aborts/ignores stale responses', async ctx => {
   mockState.resetState({ extensions: [] });
   let pending;

@@ -1,6 +1,6 @@
 import { t } from './i18n';
-import { useSyncExternalStore } from './kit';
-import { apiFetch, controlTurn, errorText, frameEvents, readExtensions, readMesh, readTheme, readThread, recoverSession, toggleDemo, watchEvents } from './api';
+import { lazyRecovery, useSyncExternalStore } from './kit';
+import { apiFetch, controlTurn, errorText, frameEvents, readExtensions, readMesh, readTheme, readThread, toggleDemo, watchEvents } from './api';
 import { loadFleetSeats, pickFleetSeat, reconcileFleetSeats, saveFleetSeats, swapFleetSeatsState, togglePinSeatState } from './fleetSeats';
 import { hasAvailableAgents, isAvailableAgent } from './onboarding';
 import type { FleetSeatsState } from './fleetSeats';
@@ -57,7 +57,9 @@ const blankSelection: Selection = { node: '', adapter: '', workspace: '', thread
 export type KnownNode = Omit<MeshNode, 'adapters'> & { adapters: MeshAdapter[] };
 type RunningObservation = { running: boolean; readAt: number };
 
+export type HubStatus = 'connected' | 'reconnecting' | 'restarting' | 'exited' | 'error';
 interface State {
+  hubStatus: HubStatus;
   tab: Tab;
   mesh?: MeshState;
   nodes: KnownNode[];
@@ -102,11 +104,12 @@ function modeState(epoch: number) {
 let current: State = {
   ...modeState(0), tab: locationTab(), nodes: [], connection: 'connecting', demo: false, switching: false,
   writes: 0, meshError: '', meshLoading: false, modeError: '', selection: blankSelection, dropNode: '', fleetSeats: loadFleetSeats(),
-  pendingApprovals: 0, recovery: 0,
+  pendingApprovals: 0, recovery: 0, hubStatus: 'connected',
 };
 const listeners = new Set<() => void>();
 export const subscribeState = (listener: () => void) => { listeners.add(listener); return () => { listeners.delete(listener); }; };
 export const getState = () => current;
+export const setHubStatus = (hubStatus: HubStatus) => update({ hubStatus });
 export const nodeIsOnline = (node: Pick<MeshNode, 'online'>) => node.online === true;
 export const nodeAvailability = (node: Pick<MeshNode, 'online'>) =>
   node.online === true ? t('online') : node.online === false ? t('offline') : t('unknown');
@@ -241,7 +244,42 @@ function meshNodes(mesh: MeshState): KnownNode[] {
   return [...nodes.values()];
 }
 
+let initialWebBuildId: string | undefined;
+let legacyPage = false;
+const connected = () => current.hubStatus === 'connected';
+lazyRecovery.useConnected = () => useStore(connected);
+lazyRecovery.check = maybeReloadForBuildUpdate;
+
+export async function maybeReloadForBuildUpdate(active = () => true) {
+  if (!connected()) return false;
+  try {
+    const signal = AbortSignal.timeout(3000);
+    const initial = initialWebBuildId;
+    let webBuildId = current.mesh?.web_build_id;
+    if (!webBuildId || webBuildId === initial) webBuildId = (await refreshMesh(signal))?.web_build_id;
+    // After a legacy Hub upgrade the first ID can belong to the *new* page.
+    if (!initial || legacyPage && webBuildId === initial) {
+      const entry = (doc: Document) => doc.querySelector('script[type="module"][src^="/assets/"]')?.getAttribute('src');
+      const src = entry(document);
+      if (!src) return false;
+      const response = await fetch('/', { cache: 'no-store', redirect: 'error', signal });
+      if (!response.ok) return false;
+      const next = entry(new DOMParser().parseFromString(await response.text(), 'text/html'));
+      if (!next || src === next) return false;
+      webBuildId ||= next;
+    } else if (webBuildId === initial) return false;
+    const key = 'hyperade.reloaded_build';
+    if (!active() || !connected() || !isText(webBuildId) || !webBuildId ||
+        sessionStorage.getItem(key) === webBuildId) return false;
+    sessionStorage.setItem(key, webBuildId);
+    location.reload();
+    return true;
+  } catch { return false; } // No persistent guard, no automatic reload.
+}
+
 function applyMesh(mesh: MeshState, requestedMode?: boolean, hubRtt?: number) {
+  initialWebBuildId ||= mesh.web_build_id;
+  legacyPage ||= !initialWebBuildId;
   const demo = mesh.demo ?? mesh.demo_mode ?? requestedMode ?? current.demo;
   const nodes = meshNodes(mesh);
   const changed = demo !== current.demo;
@@ -706,33 +744,24 @@ export function subscribePeerPaired(listener: (peer: PairedPeer, seq: number) =>
 
 export const deferredListeners = new Set<(event: AgentEvent) => void>();
 
+// The desktop bridge and the stream can mount in either order.
+type Monitor = (active: () => boolean) => { report(live: boolean): void; close(): void };
+let monitor: Monitor | undefined, attach: (() => void) | undefined;
+export function monitorHub(next?: Monitor) {
+  monitor = next;
+  attach?.();
+}
+
 export function connectEvents(epoch: number) {
   const abort = new AbortController();
   const active = () => !abort.signal.aborted && current.epoch === epoch && !current.switching;
   const replayReads = new Map<string, Promise<ThreadDetail | void>>();
-  let disconnects = 0, renewing = false;
-  const renew = async () => {
-    if (renewing || !active() || !localSession(current)) return;
-    renewing = true;
-    try { await recoverSession(); }
-    catch { /* Leave retries to the stream's backoff. */ }
-    finally { renewing = false; }
+  let observer: ReturnType<Monitor> | undefined;
+  const bind = attach = () => {
+    observer?.close();
+    observer = monitor?.(() => active() && localSession(current));
   };
-  // The stream callback reports liveness only. Match the existing same-origin
-  // request in WebView2; never open a second stream or intercept global fetch.
-  let auth: PerformanceObserver | undefined;
-  if (typeof window !== 'undefined' && typeof window.PerformanceObserver === 'function' && localSession(current)) {
-    auth = new window.PerformanceObserver(batch => {
-      if (!active() || current.connection === 'live') return;
-      for (const entry of batch.getEntries() as PerformanceResourceTiming[]) {
-        if (entry.initiatorType === 'fetch' && entry.responseStatus >= 400 && entry.name.split('?')[0] === location.origin + '/api/events') {
-          disconnects = 0;
-          if (entry.responseStatus === 401) void renew();
-        }
-      }
-    });
-    auth.observe({ entryTypes: ['resource'] });
-  }
+  bind();
   const close = watchEvents((event, replay) => {
     if (!active()) return;
     if (current.mesh && event.seq > (current.mesh.event_cursor ?? -1)) current.mesh.event_cursor = event.seq;
@@ -777,11 +806,8 @@ export function connectEvents(epoch: number) {
     }
   }, live => {
     if (!active()) return;
-    if (live) disconnects = 0;
-    else {
-      flushDeltas();
-      if (++disconnects % 3 === 0) void renew();
-    }
+    if (!live) flushDeltas();
+    observer?.report(live);
     update({ connection: live ? 'live' : 'offline' });
   }, async (signal, continuous) => {
     if (!active()) return;
@@ -791,7 +817,10 @@ export function connectEvents(epoch: number) {
     await recoverThreads(signal, continuous);
     return mesh.event_cursor;
   }, current.mesh?.event_cursor);
-  return () => { abort.abort(); auth?.disconnect(); close(); clearDeltas(); };
+  return () => {
+    if (attach === bind) attach = undefined;
+    abort.abort(); observer?.close(); close(); clearDeltas();
+  };
 }
 
 export async function refreshThread(target: AgentTarget, id: string, epoch: number, signal: AbortSignal, retry = 0) {

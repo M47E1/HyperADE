@@ -2,12 +2,12 @@ import { t, setLocale, language, withScope, type Key } from './i18n';
 import { Component } from 'preact';
 import type { ComponentChildren, ComponentType } from 'preact';
 import { useEffect, useRef, useState } from 'preact/hooks';
-import { errorText, requestExtension, writeTheme } from './api';
+import { errorText, writeTheme } from './api';
 import { ExtensionHost, extensionSlots } from './extensions';
 import { Emblem } from './hud';
-import { lazy, useMedia } from './kit';
+import { lazy, lazyView, useMedia } from './kit';
 import { native, titleMouse, WindowControls, post } from './native';
-import { Activity, ChatIcon, CmdIcon, FeedIcon, Send, TopoIcon } from './icons';
+import { Activity, ChatIcon, CmdIcon, Send, TopoIcon } from './icons';
 import { connectEvents, getState, jumpToApproval, mutateTheme, refreshExtensions, refreshMesh, refreshTheme,
   selectCommander, syncTab, useStore, waitingElsewhere } from './state';
 import { presets, tabFromHash, wallpaperFor } from './types';
@@ -18,7 +18,7 @@ import { clearOnboardingCompleted, hasCompletedOnboarding, loadOnboardingProgres
 import './style.css';
 import './controls.css';
 import './shellActions.css';
-import TopbarTools from './views/TopbarTools';
+import { useTopbarTools } from './views/TopbarTools';
 
 type NavSlot = ReturnType<typeof extensionSlots>[number];
 type RoomTab = 'rooms' | 'automations';
@@ -39,12 +39,12 @@ const routes = {
 const OnboardingModal = lazy(() => withScope('modals', import('./views/OnboardingModal')));
 const AddComputeModal = lazy(() => withScope('modals', import('./views/AddComputeModal')));
 const SshModal = lazy(() => withScope('modals', import('./views/SshModal')));
-const HubConnection = lazy(() => import('./views/HubConnection'));
+const hubTools = () => import('./views/HubConnection');
+const HubConnection = lazy(hubTools);
+const ExtensionTab = lazyView(() => hubTools().then(m => m.ExtensionTab));
 const CommandPalette = lazy(() => withScope('commander', import('./views/CommandPalette')));
 
-function notifyCount(pending_count: number) {
-  window.dispatchEvent(new CustomEvent('inbox.updated', { detail: { pending_count } }));
-}
+const UpdateModal = lazy(() => withScope('modals', import('./views/UpdateModal')));
 
 export function pushTarget(hash: unknown) {
   if (hash === '#inbox') return 'inbox';
@@ -84,36 +84,6 @@ export function shellMode(tab: Tab | RoomTab) {
   return tab === 'drop' ? ' is-ops' : '';
 }
 
-function navSlotIcon(icon?: string) {
-  if (icon === 'chat' || icon === 'desk' || icon === 'bot') return <ChatIcon/>;
-  if (icon === 'feed' || icon === 'news' || icon === 'brief') return <FeedIcon/>;
-  if (icon === 'ops' || icon === 'telemetry') return <Activity/>;
-  return <Emblem/>;
-}
-
-function ExtensionTabBadge({ extId, endpoint }: { extId: string; endpoint: string }) {
-  const [count, setCount] = useState(0);
-  useEffect(() => {
-    let alive = true;
-    const poll = () => {
-      if (getState().demo) return;
-      void requestExtension<{ count?: number; unread?: number } | number>(extId, endpoint)
-        .then(res => {
-          if (!alive) return;
-          const n = typeof res === 'number' ? res
-            : res && typeof res === 'object' && !(res instanceof ArrayBuffer) ? (res.unread ?? res.count ?? 0) : 0;
-          setCount(Number.isFinite(n) && n > 0 ? Math.floor(n) : 0);
-        }).catch(() => {});
-    };
-    poll();
-    const id = setInterval(poll, 25_000);
-    window.addEventListener('focus', poll);
-    window.addEventListener('hyperade-badge-refresh', poll);
-    return () => { alive = false; clearInterval(id); window.removeEventListener('focus', poll); window.removeEventListener('hyperade-badge-refresh', poll); };
-  }, [extId, endpoint]);
-  return count > 0 ? <b class="nav-count" aria-label={t('unread', { count })}>{count}</b> : null;
-}
-
 export function isMobileClient(client: { userAgentData?: { mobile?: boolean }; userAgent?: string } = navigator) {
   return client.userAgentData?.mobile === true || /Mobile|Android|iPhone|iPad/i.test(client.userAgent ?? '');
 }
@@ -126,10 +96,14 @@ export function roomNavTabs(compact: boolean, opts: {
   return opts.ready && !opts.roomsUnavailable ? ['rooms'] : [];
 }
 
-export function navLayout(slots: readonly (NavSlot | RoomTab)[], compact: boolean) {
+type NavPage = 'topology' | 'commander' | 'drop' | NavSlot | RoomTab;
+export function navLayout(slots: readonly (NavSlot | RoomTab)[], compact: boolean): readonly (NavPage | null)[];
+// Keep this overload last: CommandPalette uses ReturnType<typeof navLayout> for pages only.
+export function navLayout(slots: readonly (NavSlot | RoomTab)[], compact: true): readonly NavPage[];
+export function navLayout(slots: readonly (NavSlot | RoomTab)[], compact: boolean): readonly (NavPage | null)[] {
   return compact
-    ? ['topology', ...slots.slice(0, 1), 'commander', ...slots.slice(1, 2), 'drop', ...slots.slice(2)] as const
-    : ['topology', 'commander', ...slots, 'drop'] as const;
+    ? ['topology', ...slots.slice(0, 1), 'commander', ...slots.slice(1, 2), 'drop', ...slots.slice(2)]
+    : ['topology', 'commander', ...slots, 'drop', null];
 }
 
 export function homeHash(hash: string, start: ThemeConfig['start_tab'], nodeCount: number) {
@@ -158,7 +132,7 @@ export default function App() {
   const connection = useStore(state => state.connection);
   const switching = useStore(state => state.switching);
   const epoch = useStore(state => state.epoch);
-  const meshError = useStore(state => state.meshError);
+  const meshError = useStore(state => (!native || state.hubStatus === 'connected') && state.meshError);
   const modeError = useStore(state => state.modeError);
   const pending = useStore(state => state.pendingApprovals);
   const extensions = useStore(state => state.extensions);
@@ -223,11 +197,17 @@ export default function App() {
       if (event.target instanceof Node && !addMenuRef.current?.contains(event.target)) setAddMenu(false);
     };
     const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented) return;
       const modifier = (event.ctrlKey || event.metaKey) && !event.altKey;
+      const key = modifier && !event.shiftKey && event.key.toLowerCase();
+      if ((event.key === 'F5' || key === 'r') && native) {
+        event.preventDefault();
+        return location.reload();
+      }
       const settingsShortcut = modifier && event.key === ',';
       const modal = document.querySelector('dialog[open]');
-      if (event.defaultPrevented || (modal && !(settingsShortcut && modal.querySelector('.onboarding')))) return;
-      if (modifier && !event.shiftKey && event.key.toLowerCase() === 'k') {
+      if (modal && !(settingsShortcut && modal.querySelector('.onboarding'))) return;
+      if (key === 'k') {
         event.preventDefault();
         setAddMenu(false);
         setPalette(true);
@@ -292,7 +272,11 @@ export default function App() {
     if (!opening) syncRoute();
     refresh();
     const timer = setInterval(refresh, 20_000);
-    const wake = () => { if (!getState().mesh || getState().themeError) refresh(); };
+    const wake = () => {
+      const state = getState();
+      if (!state.mesh || state.meshError || state.themeError) refresh();
+      if (state.mesh && !state.demo && state.extensionsError) void refreshExtensions(abort.signal);
+    };
     const visible = () => { if (document.visibilityState === 'visible') wake(); };
     addEventListener('hashchange', syncRoute);
     window.addEventListener('online', wake);
@@ -317,7 +301,7 @@ export default function App() {
   }, [opening]);
   useEffect(() => {
     if (demo && location.hash.startsWith('#ext/')) syncRoute();
-    if (demo) { setInbox(false); setNotice(''); }
+    if (demo) setNotice('');
   }, [demo]);
   useEffect(() => {
     if (connection !== 'live' || !getState().extensionsError) return;
@@ -356,6 +340,9 @@ export default function App() {
       root.classList.remove('is-vv-kbd'); root.style.removeProperty('--vv-h'); root.style.removeProperty('--vv-top'); };
   }, [mobile]);
 
+  const { buttons, update, inboxReady, setInboxCount } = useTopbarTools({
+    preset, mobile, disabled: !ready || switching || themeBusy, inSettings: tab === 'theme', openSettings, chooseTheme, setInbox,
+  });
   const compact = mobile;
   const tabs = roomNavTabs(compact, { mobileClient: isMobileClient(), ready, demo, canCheck, roomsUnavailable });
   const items = navLayout([...tabs, ...navSlots], compact);
@@ -363,14 +350,14 @@ export default function App() {
     <nav class={compact ? 'mobile-tabs' : undefined}
       style={compact ? { '--tab-count': items.length } : undefined} aria-label={t('mainNav')}>
       {items.map(item => {
-        if (typeof item !== 'string') {
-          const { key, ext, slot } = item;
-          return <button type="button" key={key} aria-current={key === tab ? 'page' : undefined}
-            onClick={() => { location.hash = '#' + key; }}>
-            <span class="nav-ico">{navSlotIcon(slot.icon)}</span><span>{compact ? (slot.short_label || slot.label || ext.name) : (slot.label || ext.name)}</span>
-            {slot.badge_endpoint && <ExtensionTabBadge extId={ext.id} endpoint={slot.badge_endpoint}/>}
-          </button>;
-        }
+        if (item === null) return <a class="nav-empty-slot" href={demo ? '#settings' : '#settings/extensions'}
+          title={t('extensionSlot')} aria-label={t('extensionSlot')}>
+          <svg viewBox="0 0 32 28" stroke="currentColor" fill="none" aria-hidden="true">
+            <path stroke-dasharray="3 2" d="M1 1H25L31 7V27H7L1 21Z"/>
+            <path stroke-width="2" d="M11 14h10m-5-5v10"/>
+          </svg>
+        </a>;
+        if (typeof item !== 'string') return <ExtensionTab key={item.key} item={item} compact={compact} active={item.key === tab}/>;
         const id = item;
         const { label, short, icon: Icon } = routes[id];
         return <button type="button" key={id} class={compact && id === 'commander' ? 'is-center-cmd' : undefined}
@@ -409,8 +396,7 @@ export default function App() {
             }}>{label}</button>)}
           </div>}
         </div>}
-        <TopbarTools preset={preset} mobile={mobile} disabled={!ready || switching || themeBusy}
-          inSettings={tab === 'theme'} openSettings={openSettings} chooseTheme={chooseTheme}/>
+        {buttons}
       </div>
       <WindowControls/>
     </header>
@@ -434,11 +420,12 @@ export default function App() {
         </ViewBoundary>}
     </main>
     {mobile && nav}
-    {inbox && ready && !demo && !switching &&
-      <DecisionInbox revision={pending} localSetup={localSetup} onCount={notifyCount} close={() => setInbox(false)}/>}
+    {update && <UpdateModal {...update}/>}
+    {inbox && inboxReady &&
+      <DecisionInbox revision={pending} localSetup={localSetup} onCount={setInboxCount} close={() => setInbox(false)}/>}
     {palette && !switching &&
       <CommandPalette close={() => setPalette(false)} chooseTheme={chooseTheme} disabled={!ready || themeBusy}
-        setup={canAdd ? setupActions : undefined} slots={items}/>}
+        setup={canAdd ? setupActions : undefined} slots={items.filter(item => item !== null)}/>}
     {canAdd && <>
       {!onboarded && <OnboardingModal open={!onboardingPaused && !dialog && !inbox} onComplete={finishOnboarding} onPause={pauseOnboarding}
         step={onboardingStep} onStepChange={step => setProgress({ step, paused: false })} disabled={themeBusy} chooseTheme={chooseTheme}

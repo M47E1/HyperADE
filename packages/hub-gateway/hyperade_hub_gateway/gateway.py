@@ -1519,7 +1519,7 @@ class Gateway(SetupOnboarding):
         ephemeral, archived = self.ephemeral.snapshot() if not demo else ([], [])
         return {"self": self._self(self.local_ip), "peers": [] if demo else [{k: n[k] for k in keys} for n in peers],
                      "nodes": nodes + ephemeral, "demo_mode": demo, "event_cursor": event_cursor,
-                     "archived_ephemeral": archived, "crypto_available": available}
+                     "archived_ephemeral": archived, "crypto_available": available, "web_build_id": self.assets.build_id}
 
     def discover_nodes(self):
         if self.demo_mode:

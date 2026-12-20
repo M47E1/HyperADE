@@ -68,6 +68,38 @@ def _summary_fields(payload):
     return {key: payload[key] for key in _SUMMARY_FIELDS if _wire_text(payload.get(key))}
 
 
+def _workspace_rows(items, *, use_row_id=True):
+    entries = items.items() if isinstance(items, dict) else (("", item) for item in items)
+    for key, row in entries:
+        key_is_abs = isinstance(key, str) and os.path.isabs(key)
+        if isinstance(row, str):
+            row = {"path": row}
+        elif not isinstance(row, dict):
+            if not key_is_abs:
+                continue
+            row = {"path": key}
+        paths = [row.get("path") or row.get("cwd")]
+        if isinstance(row.get("rootPaths"), list):
+            paths.extend(row["rootPaths"])
+        if isinstance(row.get("roots"), list):
+            paths.extend(root.get("path") if isinstance(root, dict) else root for root in row["roots"])
+        unique_paths = {}
+        for path in paths:
+            if isinstance(path, str) and os.path.isabs(path):
+                unique_paths.setdefault(os.path.normcase(os.path.normpath(path)), path)
+        paths = [key] if key_is_abs and not unique_paths else unique_paths.values()
+        for path in paths:
+            leaf, name = Path(path).name, row.get("name")
+            workspace_id = path
+            # A shared project ID must never follow whichever root happens to be first.
+            if len(paths) > 1:
+                if name and name != leaf:
+                    name = f"{name} · {leaf}"
+            elif use_row_id:
+                workspace_id = str(row.get("id") or ("" if key_is_abs else key) or path)
+            yield {"id": workspace_id, "name": str(name or leaf or path), "path": path}
+
+
 def _bounded_payload(payload, *, terminal=False):
     if _json_size(payload) <= MAX_STRUCTURED_EVENT - _SSE_OVERHEAD:
         return payload
@@ -244,7 +276,8 @@ class CodexAdapter:
 
     def list_workspaces(self):
         with self.state_lock:
-            rows = [*self.roots, *self.thread_roots]
+            sources = [_workspace_rows([*self.roots, *self.thread_roots])]
+        explicit = {os.path.normcase(os.path.normpath(p)): p for p in self.roots}
         try:
             path = self.home / ".codex-global-state.json"
             info = path.lstat()
@@ -254,35 +287,32 @@ class CodexAdapter:
                     current = os.fstat(source.fileno())
                     if os.path.samestat(info, current) and current.st_nlink == 1:
                         local = strict_json_loads(source.read(MAX_LINE + 1), max_bytes=MAX_LINE)
-                        if isinstance(local, dict):
-                            items = local.get("local-projects", [])
-                            if isinstance(items, dict):
-                                rows.extend(dict(value, path=path) if isinstance(value, dict)
-                                            else path for path, value in items.items())
-                            elif isinstance(items, list):
-                                rows.extend(items)
+                        items = local.get("local-projects") if isinstance(local, dict) else None
+                        if isinstance(items, (dict, list)):
+                            # Electron IDs are not app-server IDs. Paths remain valid after connection.
+                            sources.append(_workspace_rows(items, use_row_id=False))
         except (OSError, ValueError):
             pass
         conn = self.conn
         if not self.closed and conn and conn.ready and conn.alive:
             try:
                 result = conn.call("project/list", {}, best_effort=True)
+                if isinstance(result, dict):
+                    result = result.get("projects") or result.get("data")
                 if isinstance(result, list):
-                    rows.extend(result)
-                elif isinstance(result, dict):
-                    rows.extend(result.get("projects") or result.get("data") or [])
+                    sources.append(_workspace_rows(result))
             except AdapterError:
                 pass
-        projects = {}
-        rows.extend(self.workspaces.list())
-        for row in rows:
-            row = {"path": row} if isinstance(row, str) else row
-            path = (row.get("path") or row.get("cwd")) if isinstance(row, dict) else None
-            if isinstance(path, str) and os.path.isabs(path):
-                projects[os.path.normcase(os.path.normpath(path))] = {
-                    "id": str(row.get("id") or path),
-                    "name": str(row.get("name") or Path(path).name or path), "path": path,
-                }
+        sources.append(_workspace_rows(self.workspaces.list()))
+        projects, owners = {}, {}
+        for rows in sources:
+            for row in rows:
+                key = os.path.normcase(os.path.normpath(row["path"]))
+                if key in explicit:
+                    row["id"] = explicit[key]
+                if owners.setdefault(row["id"], key) != key:
+                    row["id"] = row["path"]
+                projects[key] = row
         ids = {key: row["id"] for key, row in projects.items()}
         with self.state_lock:
             if self.workspace_ids != ids:

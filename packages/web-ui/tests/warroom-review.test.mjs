@@ -85,6 +85,146 @@ test('a lazy view keeps the current fallback until it can render the latest prop
   assert.deepEqual(seen, ['loading one', 'loading two', 'two']);
 });
 
+test('a failed lazy view retries automatically when the connection comes back online', async t => {
+  const prevWindow = globalThis.window;
+  globalThis.window = new EventTarget();
+  t.after(() => {
+    if (prevWindow === undefined) delete globalThis.window;
+    else globalThis.window = prevWindow;
+  });
+  const mount = probeRoot(t), seen = [];
+  retryButton(t);
+  let calls = 0;
+  const Lazy = lazyView(() => {
+    calls += 1;
+    return calls === 1 ? Promise.reject(new TypeError('Failed to fetch')) : Promise.resolve(({ label }) => { seen.push(label); return null; });
+  });
+  mount(h(Lazy, { label: 'recovered' }));
+  await act(runEffect);
+  assert.equal(calls, 1);
+  assert.deepEqual(seen, []);
+  await act(async () => {
+    window.dispatchEvent(new Event('online'));
+    await runEffect();
+  });
+  await act(runEffect);
+  assert.equal(calls, 2);
+  assert.deepEqual(seen, ['recovered']);
+});
+
+async function chunkFailure(t, initial) {
+  setLocation(t, '#drop');
+  const mount = probeRoot(t), root = new EventTarget(), stored = new Map(), messages = [];
+  const previous = options.vnode;
+  const storage = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage');
+  globalThis.window = root;
+  Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, value: {
+    getItem: key => stored.get(key), setItem: (key, value) => stored.set(key, value),
+  } });
+  location.reload = t.mock.fn();
+  options.vnode = node => {
+    previous?.(node);
+    if (node.type === 'div' && node.props.role) {
+      messages.push(node.props);
+      node.type = () => null;
+    }
+  };
+  t.after(() => {
+    options.vnode = previous;
+    delete globalThis.window;
+    if (storage) Object.defineProperty(globalThis, 'sessionStorage', storage);
+    else delete globalThis.sessionStorage;
+  });
+  const state = await loadState(t.name);
+  const fetch = t.mock.method(globalThis, 'fetch', async () => Response.json({ web_build_id: initial }));
+  await state.refreshMesh();
+  fetch.mock.resetCalls();
+  const loader = t.mock.fn(async () => { throw new TypeError('Failed to fetch dynamically imported module'); });
+  const Lazy = lazyView(loader);
+  const fail = async () => {
+    mount(null);
+    mount(h(Lazy));
+    await act(runEffect);
+  };
+  return { state, fail, fetch, loader, stored, messages, mount };
+}
+
+test('a stale lazy chunk probes mesh once, keeps #drop and reloads only once per new build', async t => {
+  const { fail, fetch, stored, messages } = await chunkFailure(t, 'old');
+  fetch.mock.mockImplementation(async () => Response.json({ web_build_id: 'new' }));
+  await fail();
+  assert.equal(fetch.mock.calls[0].arguments[0], '/api/mesh/state');
+  assert.equal(location.reload.mock.callCount(), 1);
+  assert.equal(location.hash, '#drop');
+  assert.equal(stored.get('hyperade.reloaded_build'), 'new');
+  assert.deepEqual(messages, []);
+  await fail();
+  assert.equal(fetch.mock.callCount(), 1);
+  assert.equal(location.reload.mock.callCount(), 1);
+  const { role, children } = messages.at(-1);
+  assert.equal(role, 'alert');
+  assert.equal(children[0], i18n.t('moduleError'));
+  assert.equal(children.at(-1).props.children, i18n.t('retry'));
+});
+
+test('leaving a failed tab cancels the reload even when its shared mesh read finishes later', async t => {
+  const { fail, fetch, mount, stored } = await chunkFailure(t, 'old');
+  const pending = deferred();
+  fetch.mock.mockImplementation(() => pending.promise);
+  await fail();
+  assert.equal(fetch.mock.callCount(), 1);
+  mount(null);
+  pending.resolve(Response.json({ web_build_id: 'new' }));
+  await act(runEffect);
+  assert.equal(stored.size, 0);
+  assert.equal(location.reload.mock.callCount(), 0);
+});
+
+test('a disconnected Hub waits without probing or showing a chunk error, then retries online', async t => {
+  const { state, fail, fetch, loader, messages } = await chunkFailure(t, 'same');
+  state.setHubStatus('restarting');
+  await fail();
+  assert.equal(fetch.mock.callCount(), 0);
+  assert.ok(messages.length && messages.every(m => m.role === 'status' && m.children === i18n.t('waitingHub')));
+  await act(async () => {
+    state.setHubStatus('connected');
+    window.dispatchEvent(new Event('online'));
+    await runEffect();
+  });
+  await act(runEffect);
+  assert.equal(loader.mock.callCount(), 2);
+  assert.equal(messages.filter(m => m.role === 'alert').length, 1);
+  assert.equal(fetch.mock.callCount(), 1);
+  assert.equal(location.reload.mock.callCount(), 0);
+  assert.equal(messages.at(-1).children[0], i18n.t('moduleError'));
+});
+
+test('legacy Hub compares module entries and refuses an unguarded reload', async t => {
+  const { state, fetch, stored } = await chunkFailure(t);
+  const script = src => selector => selector === 'script[type="module"][src^="/assets/"]'
+    ? { getAttribute: key => key === 'src' && src } : null;
+  document.querySelector = script('/assets/a.js');
+  globalThis.DOMParser = class {
+    parseFromString(html) { return { querySelector: script(html.match(/src="([^"]+)"/)?.[1]) }; }
+  };
+  t.after(() => { delete globalThis.DOMParser; });
+  let src = '/assets/a.js';
+  fetch.mock.mockImplementation(async path => path === '/'
+    ? new Response(`<script type="module" crossorigin src="${src}"></script>`)
+    : Response.json({ web_build_id: 'upgraded' }));
+  await state.refreshMesh(); // A reconnect may already have fetched the upgraded Hub.
+  assert.equal(await state.maybeReloadForBuildUpdate(), false);
+  src = '/assets/b.js';
+  const save = sessionStorage.setItem;
+  sessionStorage.setItem = () => { throw Error('blocked'); };
+  assert.equal(await state.maybeReloadForBuildUpdate(), false);
+  sessionStorage.setItem = save;
+  assert.equal(await state.maybeReloadForBuildUpdate(), true);
+  assert.equal(stored.get('hyperade.reloaded_build'), 'upgraded');
+  assert.equal(await state.maybeReloadForBuildUpdate(), false);
+  assert.equal(location.reload.mock.callCount(), 1);
+});
+
 // Capture the real alert and button without requiring a DOM or a ViewBoundary.
 function retryButton(t) {
   const previous = options.vnode;
@@ -539,25 +679,26 @@ test('ported CSS keeps sprite breakouts, bounded editor, center navigation and n
 
 const dataModule = source => 'data:text/javascript;base64,' + Buffer.from(source).toString('base64');
 
-test('desktop and mobile keep all core and installed tabs without reserving empty slots', async () => {
+test('desktop keeps exactly one empty slot after Drop; mobile reserves none', async () => {
   const { navLayout } = await viewFunctions('App.tsx', ['navLayout']);
   const a = { key: 'ext/a/0' }, b = { key: 'ext/b/0' }, c = { key: 'ext/c/0' };
-  for (const [slots, desktopExpected, mobileExpected] of [
-    [[], ['topology', 'commander', 'drop'], ['topology', 'commander', 'drop']],
-    [[a], ['topology', 'commander', a, 'drop'], ['topology', a, 'commander', 'drop']],
-    [[a, b], ['topology', 'commander', a, b, 'drop'], ['topology', a, 'commander', b, 'drop']],
-    [[a, b, c], ['topology', 'commander', a, b, c, 'drop'], ['topology', a, 'commander', b, 'drop', c]],
+  for (const [slots, mobileExpected] of [
+    [[], ['topology', 'commander', 'drop']],
+    [[a], ['topology', a, 'commander', 'drop']],
+    [[a, b], ['topology', a, 'commander', b, 'drop']],
+    [[a, b, c], ['topology', a, 'commander', b, 'drop', c]],
   ]) {
-    assert.deepEqual(navLayout(slots, false), desktopExpected);
+    assert.deepEqual(navLayout(slots, false), ['topology', 'commander', ...slots, 'drop', null]);
     const mobile = navLayout(slots, true);
     assert.deepEqual(mobile, mobileExpected);
     assert.equal(mobile.length, 3 + slots.length);
   }
 });
 
-test('the shell and every topology view omit default empty cartridges', async () => {
+test('only the topbar has an empty slot; topology cards omit default cartridges', async () => {
   for (const file of ['App.tsx', 'DesktopBoard.tsx', 'DesktopCloud.tsx', 'MobileHome.tsx', 'MobileMesh.tsx', 'meshGraph.ts']) {
     const src = await readFile(new URL('../src/' + file, import.meta.url), 'utf8');
+    assert.equal(src.match(/nav-empty-slot/g)?.length ?? 0, file === 'App.tsx' ? 1 : 0, file);
     assert.doesNotMatch(src, /ExtensionPlaceholder|\baddSlot\(|算力槽位 0\d|扩展频道 0\d/, file);
   }
   for (const file of ['style.css', 'controls.css', 'cloud.css']) {

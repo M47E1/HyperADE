@@ -3,11 +3,15 @@ import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import postcss from 'postcss';
+import ts from 'typescript';
+import { h, options, render } from 'preact';
+import { act } from 'preact/test-utils';
 import { apiUrl, i18n, moduleUrl, typesUrl } from './load.mjs';
 
 const read = file => readFile(new URL('../src/' + file, import.meta.url), 'utf8');
 const data = code => 'data:text/javascript;base64,' + Buffer.from(code).toString('base64');
 const jsx = { 'preact/jsx-runtime': import.meta.resolve('preact/jsx-runtime') };
+const hubImports = { ...jsx, '../icons': await moduleUrl('icons.tsx', jsx), '../hud': await moduleUrl('hud.tsx', jsx) };
 const primary = { local_setup: true, can_check_update: true, demo_mode: false };
 const remote = { local_setup: false, can_check_update: false, demo_mode: false };
 
@@ -19,7 +23,7 @@ function locationFor(ctx) {
 async function loadState(ctx, api = apiUrl) {
   locationFor(ctx);
   const url = await moduleUrl('state.ts', { './api': api, './types': typesUrl },
-    src => src + '\nexport { applyMesh, update };');
+    src => src + '\nexport { applyMesh, update }; export const url = import.meta.url;');
   return import(url + '#' + encodeURIComponent(ctx.name));
 }
 
@@ -35,6 +39,11 @@ test('recovery repeats after a failed attempt, coalesces bursts, resets on live 
     attempts++;
     return new Promise(resolve => { finish = resolve; });
   }));
+  const { observeHubStream } = await import(await moduleUrl('views/HubConnection.tsx', {
+    ...hubImports, 'preact/hooks': import.meta.resolve('preact/hooks'), '../api': api, '../state': state.url,
+    '../native': data('export const post = () => {};'),
+  }, src => src.replace("import './hubConnection.css';", '')));
+  state.monitorHub(observeHubStream);
   state.applyMesh(primary);
   const close = state.connectEvents(0);
   const fail = n => { while (n--) bridge.report(false); };
@@ -93,10 +102,11 @@ test('only the same-origin SSE 401 renews once and a connected Hub wakes the ori
     delete globalThis.document;
   });
   const native = data('export const sent = [], post = message => sent.push(message);');
-  const hooks = data('export let cleanup; export const useEffect = fn => { cleanup = fn(); }, useState = x => [x, () => {}];');
+  const hooks = data('export let cleanup; export const useEffect = fn => { cleanup = fn(); }, useState = x => [x, () => {}], useRef = () => ({});');
   const { default: HubConnection } = await import(await moduleUrl('views/HubConnection.tsx', {
-    ...jsx, 'preact/hooks': hooks, '../api': apiUrl, '../native': native,
-    '../state': data('export const refreshMesh = () => {}, refreshTheme = () => {};'),
+    ...hubImports, 'preact/hooks': hooks, '../api': apiUrl, '../native': native,
+    '../state': data(`export * from '${state.url}'; import { getState } from '${state.url}';
+      export const refreshMesh = () => {}, refreshTheme = () => {}, refreshExtensions = () => {}, useStore = select => select(getState());`),
   }, src => src.replace("import './hubConnection.css';", '')));
   const { sent } = await import(native);
   HubConnection();
@@ -123,6 +133,7 @@ test('only the same-origin SSE 401 renews once and a connected Hub wakes the ori
   ctx.mock.timers.tick(5000);
   await setImmediate();
   assert.equal(requests.length, 2);
+  assert.deepEqual(sent, ['get_hub_status', 'reconnect_hub']);
   notify(entry, entry);
   notify(entry);
   await setImmediate();
@@ -138,6 +149,69 @@ test('only the same-origin SSE 401 renews once and a connected Hub wakes the ori
   assert.equal(sent.length, 2);
 });
 
+test('native Hub status owns the banner, details and permitted recovery actions', async ctx => {
+  const state = await loadState(ctx);
+  state.update({ meshError: 'offline' });
+  const { banner } = await import(await moduleUrl('App.tsx', {}, src => `
+    export function banner(native, state) {
+      const useStore = select => select(state);
+      ${src.match(/const meshError = useStore\(.*?;/)[0]}
+      return meshError;
+    }`));
+  const native = data('export const sent = [], post = action => sent.push(action);');
+  const { sent } = await import(native);
+  const { default: HubConnection } = await import(await moduleUrl('views/HubConnection.tsx', {
+    ...hubImports, 'preact/hooks': import.meta.resolve('preact/hooks'), '../api': apiUrl, '../native': native, '../state': state.url,
+  }, src => src.replace("import './hubConnection.css';", '')));
+  const root = {}, previous = options.vnode;
+  globalThis.window = Object.assign(new EventTarget(), { setTimeout, clearTimeout });
+  globalThis.document = {};
+  let row;
+  options.vnode = node => {
+    previous?.(node);
+    if (node.props.role === 'status') { row = node.props.children; node.type = () => null; }
+  };
+  ctx.after(() => {
+    render(null, root);
+    options.vnode = previous;
+    delete globalThis.window;
+    delete globalThis.document;
+  });
+  assert.equal(banner(true, state.getState()), 'offline');
+  act(() => render(h(HubConnection), root));
+  assert.deepEqual(sent, ['get_hub_status']);
+  for (const status of ['error', 'exited', 'reconnecting', 'restarting']) {
+    for (const managed of [true, false]) for (const external_only of [true, false, undefined]) {
+      const detail = { status, managed, detail: '  Hub unavailable  ' };
+      if (external_only !== undefined) detail.external_only = external_only;
+      act(() => window.dispatchEvent(new CustomEvent('hyperade:hub-status', { detail })));
+      assert.equal(state.getState().hubStatus, status);
+      assert.ok(!banner(true, state.getState()));
+      assert.equal(banner(false, state.getState()), 'offline');
+      const [label, actions] = row;
+      const stopped = status === 'error' || status === 'exited';
+      assert.equal(Boolean(actions), stopped);
+      const reason = label.props.children[1];
+      if (!stopped) { assert.ok(!reason); continue; }
+      assert.equal(reason.props.children.at(-1), 'Hub unavailable');
+      const buttons = actions.props.children.filter(Boolean);
+      assert.equal(buttons.at(-1).props.children, i18n.t('retryLink'));
+      const start = status === 'error' && !managed && !external_only;
+      const restart = status === 'exited' && managed && !external_only;
+      assert.equal(buttons.length, start || restart ? 2 : 1);
+      if (start || restart) {
+        assert.equal(buttons[0].props.class, 'primary');
+        assert.equal(buttons[0].props.children, i18n.t(start ? 'startManagedHub' : 'restartHub'));
+        buttons[0].props.onClick();
+        assert.equal(sent.at(-1), start ? 'start_managed_hub' : 'restart_hub');
+      }
+    }
+  }
+  act(() => render(null, root));
+  assert.equal(state.getState().hubStatus, 'connected');
+  assert.equal(banner(true, state.getState()), 'offline');
+});
+
 test('mesh errors translate browser network failures only; a good snapshot clears the banner', async ctx => {
   const state = await loadState(ctx);
   let message;
@@ -147,6 +221,7 @@ test('mesh errors translate browser network failures only; a good snapshot clear
   });
   for (const [locale, pattern] of [['en', /Reconnecting/], ['zh-CN', /正在重连/]]) {
     await i18n.setLocale(locale);
+    assert.match(i18n.t('meshFailed'), locale === 'en' ? /local Hub.*network/ : /本机 Hub.*网络/);
     for (message of ['Failed to fetch', 'TypeError: Failed to fetch', 'Load failed', 'NetworkError when attempting to fetch resource.']) {
       await state.refreshMesh();
       assert.match(state.getState().meshError, pattern);
@@ -181,6 +256,79 @@ test('the shared shell notice dismisses immediately and does not reappear in Dem
   assert.match(await read('views/TopologyView.tsx'), /<PairModal[^]*?onNotice=\{onNotice\}/);
 });
 
+test('the desktop slot is a named extension link, including with installed tabs; mobile adds no target', async () => {
+  const { renderNav } = await import(await moduleUrl('App.tsx', jsx, src => `
+    import { t } from './i18n';
+    ${src.slice(src.indexOf('export function navLayout'), src.indexOf('export function homeHash'))}
+    export function renderNav(navSlots, compact, demo) {
+      const routes = Object.fromEntries(['topology', 'commander', 'drop'].map(label => [label, { label, short: label, icon: 'svg' }]));
+      const tabs = [], tab = 'topology', pending = 0, ExtensionTab = 'extension';
+      ${src.slice(src.indexOf('const items = navLayout'), src.indexOf("return <div class={'app'"))}
+      return nav.props.children;
+    }`));
+  for (const locale of ['en', 'zh-CN']) {
+    await i18n.setLocale(locale);
+    for (const count of [0, 1, 2, 3, 8]) {
+      const slots = Array.from({ length: count }, (_, i) => ({ key: 'ext/tools/' + i }));
+      const desktop = renderNav(slots, false, false);
+      assert.equal(desktop.at(-2).key, 'drop');
+      const link = desktop.at(-1);
+      assert.equal(link.type, 'a');
+      assert.equal(link.props.class, 'nav-empty-slot');
+      assert.equal(link.props.href, '#settings/extensions');
+      assert.equal(link.props.title, i18n.t('extensionSlot'));
+      assert.equal(link.props['aria-label'], link.props.title);
+      assert.equal(renderNav(slots, true, false).length, 3 + count);
+    }
+    assert.equal(renderNav([], false, true).at(-1).props.href, '#settings');
+  }
+});
+
+test('lazy update and inbox fallbacks are app children, never header tools', async () => {
+  const modals = ['DecisionInbox', 'UpdateModal'];
+  for (const file of ['App.tsx', 'views/TopbarTools.tsx']) {
+    const tree = ts.createSourceFile(file, await read(file), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+    const found = [];
+    function visit(node) {
+      if (ts.isJsxSelfClosingElement(node) || ts.isJsxOpeningElement(node)) {
+        const name = node.tagName.getText(tree);
+        if (modals.includes(name)) {
+          found.push(name);
+          // Skip the conditional expression but not JSX containers or fragments.
+          let parent = ts.isJsxOpeningElement(node) ? node.parent.parent : node.parent;
+          while (parent && !ts.isJsxElement(parent) && !ts.isJsxFragment(parent)) parent = parent.parent;
+          assert.ok(parent?.children.some(child => ts.isJsxElement(child) &&
+            child.openingElement.tagName.getText(tree) === 'main'), name + ' must be a sibling of main');
+        }
+      }
+      ts.forEachChild(node, visit);
+    }
+    visit(tree);
+    assert.deepEqual(found.sort(), file === 'App.tsx' ? modals : []);
+  }
+});
+
+test('only native unhandled F5 or Ctrl/Meta+R reload, even with a dialog, preserving the hash', async () => {
+  const { press } = await import(await moduleUrl('App.tsx', {}, src => `
+    export function press(native, event, location) {
+      const document = { querySelector: () => ({}) };
+      ${src.slice(src.indexOf('const onKeyDown ='), src.indexOf('if (addMenu) document.addEventListener'))}
+      onKeyDown(event);
+    }`));
+  for (const native of [true, false]) {
+    for (const [key, flags, match] of [
+      ['F5', {}, true], ['r', { ctrlKey: true }, true], ['R', { metaKey: true }, true],
+      ['F5', { defaultPrevented: true }], ['r', { ctrlKey: true, defaultPrevented: true }],
+      ['r', {}], ['r', { ctrlKey: true, shiftKey: true }], ['r', { metaKey: true, altKey: true }],
+    ]) {
+      const calls = [];
+      const location = { hash: '#settings/extensions', reload() { calls.push(this.hash); } };
+      press(native, { key, ...flags, preventDefault() { calls.push('prevent'); } }, location);
+      assert.deepEqual(calls, native && match ? ['prevent', '#settings/extensions'] : []);
+    }
+  }
+});
+
 test('Ctrl+K uses exactly the shell pages in both locales, including read-only and denied rooms', async ctx => {
   locationFor(ctx);
   const { isMobileClient, roomNavTabs, navLayout } = await import(await moduleUrl('App.tsx', {},
@@ -190,8 +338,10 @@ test('Ctrl+K uses exactly the shell pages in both locales, including read-only a
     '../kit': data('export const lazy = load => load;'), '../ui': data('export const Modal = "dialog";'),
     '../state': data('export const getCommanderBusy = () => {}, getState = () => ({}), useStore = () => {}, selectCommander = () => {};'),
   }, src => src.replace("import './commandPalette.css';", '')));
-  const app = await read('App.tsx');
-  assert.match(app, /<CommandPalette[^]*?setup=\{canAdd \? setupActions : undefined\} slots=\{items\}/);
+  const { paletteSlots } = await import(await moduleUrl('App.tsx', {}, src => {
+    const expression = src.match(/<CommandPalette[^]*?setup=\{canAdd \? setupActions : undefined\} slots=\{([^}]+)\}/)[1];
+    return 'export const paletteSlots = items => ' + expression;
+  }));
   const main = ['topology', 'commander', 'rooms', 'automations', 'drop'];
   const base = ['topology', 'commander', 'drop'];
   const ext = { key: 'ext/tools/0', slot: { label: 'My tools' }, ext: {} };
@@ -207,7 +357,8 @@ test('Ctrl+K uses exactly the shell pages in both locales, including read-only a
     ]) {
       const tabs = roomNavTabs(options.compact, { ready: !!mesh, canCheck: mesh?.can_check_update === true,
         mobileClient: isMobileClient(options), ...options });
-      const slots = navLayout(options.demo ? tabs : [...tabs, ext], options.compact);
+      const slots = paletteSlots(navLayout(options.demo ? tabs : [...tabs, ext], options.compact));
+      assert.ok(!slots.includes(null));
       const commands = commandsFor([], {}, [], {}, { slots, disabled: true });
       assert.deepEqual(commands.filter(c => main.includes(c.keywords)).map(c => c.keywords), expected);
       for (const id of expected) {

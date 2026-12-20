@@ -88,7 +88,7 @@ test('isolation needs a resolved workspace and a first commit; explicitly opting
   const { plan } = await import(await moduleUrl('views/CommanderView.tsx', {}, source => `
     export function plan(workspaces, isolated, probe, isolationHint, created, workspace = '') {
       const selection = { workspace }, treeTask = {}, thread = '', blocked = false, draft = 'hello', demo = false;
-      const running = false, uploading = false, recovery = 0, target = {}, useRepository = () => [probe];
+      const running = false, uploading = false, recovery = 0, target = {}, useRepository = () => [probe], useMemo = fn => fn();
       ${source.slice(source.indexOf('  const draftTree ='), source.indexOf('  const rowProps ='))}
       return { canSend, isolate, showIsolation, hint, activeWorkspaceId };
     }

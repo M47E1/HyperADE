@@ -11,17 +11,52 @@ internal sealed class ShellPrefs
     private const string RunName = "HyperADE.DesktopShell";
     private static string Executable => Environment.ProcessPath ?? throw new InvalidOperationException();
     private static string Store => Path.Combine(Program.DataDirectory, "shell-prefs.json");
+    private bool temporary;
     public bool CloseToTray { get; set; } = true;
     public bool TrayTipShown { get; set; }
+    public bool ExternalHubOnly { get; set; }
+    public int ExternalHubWaitSeconds { get; set; } = 15;
+    internal int EffectiveExternalHubWaitSeconds() => Math.Clamp(ExternalHubWaitSeconds, 3, 60);
 
-    internal static ShellPrefs Load()
+    internal static ShellPrefs Load(bool demo = false) => LoadFromPath(Store, demo);
+
+    internal static ShellPrefs LoadFromPath(string path, bool demo = false)
     {
-        try { return JsonSerializer.Deserialize<ShellPrefs>(File.ReadAllText(Store)) ?? new(); }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException) { return new(); }
+        try
+        {
+            using var document = JsonDocument.Parse(File.ReadAllText(path));
+            var root = document.RootElement;
+            if (root.ValueKind != JsonValueKind.Object) throw new JsonException();
+
+            var prefs = new ShellPrefs();
+            if (root.TryGetProperty(nameof(CloseToTray), out var close))
+                prefs.CloseToTray = close.ValueKind != JsonValueKind.False;
+            if (root.TryGetProperty(nameof(TrayTipShown), out var tip))
+                prefs.TrayTipShown = tip.ValueKind == JsonValueKind.True;
+            if (root.TryGetProperty(nameof(ExternalHubOnly), out var external))
+            {
+                if (external.ValueKind is not (JsonValueKind.True or JsonValueKind.False)) throw new JsonException();
+                prefs.ExternalHubOnly = external.GetBoolean();
+            }
+            if (root.TryGetProperty(nameof(ExternalHubWaitSeconds), out var wait) &&
+                wait.ValueKind == JsonValueKind.Number && wait.TryGetInt32(out int seconds))
+                prefs.ExternalHubWaitSeconds = seconds;
+            return prefs;
+        }
+        catch (FileNotFoundException) { return new(); }
+        catch (DirectoryNotFoundException) { return new(); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+        {
+            if (demo) return new() { temporary = true };
+            throw new InvalidOperationException(
+                "无法读取或解析 shell-prefs.json，为避免误启动托管 Hub 已中止。请检查文件权限或修复配置后重试。", ex);
+        }
     }
 
     internal void Save()
     {
+        // A tray notification in Demo must not overwrite unreadable preferences with defaults.
+        if (temporary) throw new IOException("无法保存临时演示设置。");
         Directory.CreateDirectory(Program.DataDirectory);
         string temp = Store + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try

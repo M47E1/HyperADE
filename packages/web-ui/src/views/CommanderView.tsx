@@ -738,6 +738,14 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
     try { end = beginWrite(epoch); await operation(); }
     catch (error) {
       if (isCurrent()) {
+        if (kind === 'project' && error instanceof ApiError) {
+          switch (error.code) {
+            case 'already_exists': return reportError(t('projectAlreadyExists'));
+            case 'workspace_registry_full': return reportError(t('projectRegistryFull'));
+            case 'unsupported': return reportError(t('projectUnsupported'));
+            case 'invalid_request': return reportError(t('projectInvalidRequest'));
+          }
+        }
         const conflict = (kind === 'send' || kind === 'steer' || kind === 'stop') && turnConflict(error);
         const localOnly = error instanceof ApiError && (error.code === 'checkpoint_restore_local_only' || error.code === 'worktree_force_local_only');
         reportError(localOnly ? t('desktopGitOnly') : conflict || errorText(error));
@@ -750,20 +758,6 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
     finally { end?.(); setCommanderBusy(epoch, target); }
   }
 
-  const wsName = (id?: string | null) => workspaces.find(w => w.id === id)?.name || '';
-  const listed = useMemo(() => page?.threads.filter(row => (!selection.workspace || row.workspace_id === selection.workspace) &&
-    `${row.title} ${row.preview ?? ''} ${wsName(row.workspace_id)}`.toLocaleLowerCase().includes(search.trim().toLocaleLowerCase())),
-    [page, selection.workspace, search, workspaces]);
-  const groups = useMemo(() => {
-    const map = new Map<string, NonNullable<typeof listed>>();
-    for (const row of listed ?? []) {
-      const id = byProject ? row.workspace_id ?? '' : '';
-      let group = map.get(id);
-      if (!group) map.set(id, group = []);
-      group.push(row);
-    }
-    return [...map];
-  }, [listed, byProject]);
   const listedThread = useMemo(() => page?.threads.find(row => row.id === thread), [page, thread]);
   const running = Boolean(thread && knownRunning);
   const checkpoint = seq ?? (final && !running ? projected : undefined);
@@ -774,9 +768,6 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
   const wait = busy ? t('cmdBusy') : undefined;
   const offlineHint = t('agentOffline', { node: node.name, label });
   const blockHint = unavailable ? offlineHint : wait;
-  const listOffline = unavailable || isOfflineError(listError) || isOfflineError(workspaceError);
-  const listStatus = threadListStatus(search, listed?.length, listOffline, listError);
-  const listErrors = [...new Set([workspaceError, listError].filter(message => message && !isOfflineError(message)))];
   const canControl = running && !blocked && Boolean(live.detail);
   const choose = (next: string, ws = selection.workspace) => {
     setShowChat(true);
@@ -802,10 +793,28 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
     ? (live.detail?.workspace_id || listedThread?.workspace_id || sessionTree?.workspace_id || '')
     : draftTree?.workspace_id ?? source;
   // Codex can return a cwd before the workspace list supplies its registered ID.
-  const pathKey = (path: string) => /^[a-z]:[\\/]/i.test(path)
-    ? path.replaceAll('\\', '/').toLowerCase().replace(/\/$/, '') : path;
-  const activeWorkspace = draftTree?.workspace ?? workspaces.find(w => w.id === activeWorkspaceId)
-    ?? (target.adapter === 'codex' ? workspaces.find(w => w.path && pathKey(w.path) === pathKey(activeWorkspaceId)) : undefined);
+  const pathKey = (path: string) => {
+    const drive = /^[a-z]:[\\/]/i.test(path);
+    if (drive) path = path.replaceAll('\\', '/').toLowerCase();
+    else if (!path.startsWith('/')) return path;
+    let end = path.length;
+    while (end > (drive ? 3 : 1) && path[end - 1] === '/') end--;
+    return path.slice(0, end);
+  };
+  const { byId, byPath } = useMemo(() => {
+    const byId = new Map<string, Workspace>();
+    const byPath = new Map<string, Workspace>();
+    for (const w of workspaces) {
+      if (!byId.has(w.id)) byId.set(w.id, w);
+      if (target.adapter === 'codex' && w.path) {
+        const key = pathKey(w.path);
+        if (!byPath.has(key)) byPath.set(key, w);
+      }
+    }
+    return { byId, byPath };
+  }, [workspaces, target.adapter]);
+  const matchWorkspace = (id?: string | null) => id ? byId.get(id) ?? byPath.get(pathKey(id)) : undefined;
+  const activeWorkspace = draftTree?.workspace ?? matchWorkspace(activeWorkspaceId);
   const activeWorkspaceName = activeWorkspace?.name;
   const [repo, retryRepo] = useRepository(target, demo ? '' : activeWorkspaceId, recovery, activeWorkspace?.path);
   const showIsolation = !demo && !thread && (!!draftTree || !repo || repo.git || !!repo.error);
@@ -908,6 +917,33 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
       } finally { end?.(); setCommanderBusy(epoch, splitTarget); }
     })();
   };
+
+  const wsName = (id?: string | null) => matchWorkspace(id)?.name || '';
+  const selectedWorkspace = matchWorkspace(selection.workspace)?.id ?? selection.workspace;
+  const query = search.trim().toLocaleLowerCase();
+  const listed = useMemo(() => page?.threads.filter(row => {
+    const workspace = matchWorkspace(row.workspace_id);
+    return (!selectedWorkspace || (workspace?.id ?? row.workspace_id) === selectedWorkspace) &&
+      `${row.title} ${row.preview ?? ''} ${workspace?.name ?? ''}`.toLocaleLowerCase().includes(query);
+  }), [page, selectedWorkspace, query, workspaces, target.adapter]);
+  const groups = useMemo(() => {
+    if (!byProject) return [];
+    const map = new Map<string, NonNullable<typeof listed>>();
+    for (const row of listed ?? []) {
+      const id = matchWorkspace(row.workspace_id)?.id ?? row.workspace_id ?? '';
+      let group = map.get(id);
+      if (!group) map.set(id, group = []);
+      group.push(row);
+    }
+    for (const w of workspaces) {
+      if (!map.has(w.id) && (!selectedWorkspace || w.id === selectedWorkspace) &&
+          (!query || w.name.toLocaleLowerCase().includes(query))) map.set(w.id, []);
+    }
+    return [...map];
+  }, [byProject, listed, workspaces, selectedWorkspace, query, target.adapter]);
+  const listOffline = unavailable || isOfflineError(listError) || isOfflineError(workspaceError);
+  const listStatus = threadListStatus(search, listed?.length, listOffline, listError);
+  const listErrors = [...new Set([workspaceError, listError].filter(message => message && !isOfflineError(message)))];
 
   useEffect(() => {
     // The first workspace read can precede Codex's project/list connection.
@@ -1103,8 +1139,12 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
     if (projectDialogTargetRef.current !== primaryTargetKey || projectDialogTargetRef.current !== reqKey) return;
     if (blocked || busyForTarget() || !isCurrent()) return;
     const values = new FormData(form);
-    const name = String(values.get('name') ?? '');
-    if (!name.trim()) { setProjectError(t('projectRequired')); return; }
+    const name = String(values.get('name') ?? '').trim();
+    if (!name) { setProjectError(t('projectRequired')); return; }
+    if (name.endsWith('.') || /[<>:"/\\|?*%\p{Cc}]/u.test(name)) {
+      setProjectError(t('projectInvalidName'));
+      return;
+    }
     const parent_id = String(values.get('parent') ?? '') || undefined;
     const git_init = values.has('gitInit');
     setProjectError('');
@@ -1462,7 +1502,8 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
         {!!listed?.length && (isOfflineError(listError) || isOfflineError(workspaceError)) &&
           <p class="cmd-live-err" role="status">{offlineHint}</p>}
         <div class="cmd-threads">
-          {listStatus && <p class="cmd-empty-list" role="status">{listStatus === 'agentOffline' ? offlineHint : t(listStatus)}</p>}
+          {listStatus && !(byProject && groups.length > 0 && (listStatus === 'emptyThreads' || listStatus === 'noMatch')) &&
+            <p class="cmd-empty-list" role="status">{listStatus === 'agentOffline' ? offlineHint : t(listStatus)}</p>}
           {!byProject ? (listed ?? []).map(renderThreadRow) : groups.map(([gid, group]) => {
             const title = wsName(gid) || (gid ? t('otherProjects') : t('defaultWorkspace'));
             const isClosed = Boolean(collapsed[gid]);

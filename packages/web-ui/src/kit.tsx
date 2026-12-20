@@ -58,6 +58,8 @@ export function useSyncExternalStore<T>(subscribe:(notify:()=>void)=>()=>void,ge
 }
 
 type Fallback<P>=(props:P)=>ComponentChildren
+// The store installs these hooks, keeping this primitive independent of the app.
+export const lazyRecovery={useConnected:()=>true,check:async(_active:()=>boolean)=>false}
 
 export function lazy<P extends object>(loader:()=>Promise<{default:ComponentType<P>}>,fallback?:Fallback<P>){
  return lazyView(()=>loader().then(m=>m.default),fallback)
@@ -68,18 +70,25 @@ export function lazyView<P extends object>(loader:()=>Promise<ComponentType<P>>,
  let pending:Promise<ComponentType<P>>|null=null
  return function Lazy(props:P){
   const [Comp,setComp]=useState<ComponentType<P>|null>(()=>loaded)
-  const [failed,setFailed]=useState(false)
+  const [failure,setFailure]=useState<''|'checking'|'error'>('')
+  const connected=lazyRecovery.useConnected()
   const [attempt,retry]=useState(0)
+  const recover=()=>{setFailure('');retry(n=>n+1)}
   useEffect(()=>{
    if(loaded){if(Comp!==loaded)setComp(()=>loaded);return}
    let alive=true
-   setFailed(false)
-   if(!pending)pending=loader().then(c=>{loaded=c;return c},err=>{pending=null;throw err})
-   void pending.then(c=>{if(alive){setFailed(false);setComp(()=>c)}},()=>{if(alive)setFailed(true)})
-   return()=>{alive=false}
+   pending??=loader().then(c=>loaded=c,err=>{pending=null;throw err})
+   void pending.then(c=>{if(alive)setComp(()=>c)},async()=>{
+    if(!alive)return
+    globalThis.window?.addEventListener('online',recover)
+    setFailure('checking')
+    if(!await lazyRecovery.check(()=>alive)&&alive)setFailure('error')
+   })
+   return()=>{alive=false;globalThis.window?.removeEventListener('online',recover)}
   },[attempt])
   if(Comp)return <Comp {...props}/>
-  if(failed)return <div className="empty-note" role="alert">{t('moduleError')} <button type="button" onClick={()=>retry(n=>n+1)}>{t('retry')}</button></div>
+  if(failure&&!connected)return <div className="empty-note" role="status">{t('waitingHub')}</div>
+  if(failure==='error')return <div className="empty-note" role="alert">{t('moduleError')} <button type="button" onClick={recover}>{t('retry')}</button></div>
   return fallback?.(props)??null
  }
 }

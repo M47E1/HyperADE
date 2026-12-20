@@ -352,7 +352,7 @@ test('Commander blocks cross-worktree handoff and sends only comments, preservin
         const epoch = 1, getState = () => ({ epoch }), newId = () => 'id', expectedSeq = () => 2, eventVersion = noop;
         const model = '', effort = '', supportsModels = false, saveReceipt = (_, receipt) => receipt.thread_id;
         let pending;
-        const act = (_, job) => { pending = job(); };
+        const act = (_, job) => { pending = job(); }, useMemo = fn => fn();
         ${source.slice(source.indexOf('  const draftTree ='), source.indexOf('  const rowProps ='))}
         ${source.slice(source.indexOf('  function send()'), source.indexOf('  const renderThreadRow'))}
         const panel = (${source.slice(start, source.indexOf('/>', start) + 2)});

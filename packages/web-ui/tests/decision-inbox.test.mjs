@@ -46,7 +46,8 @@ test('DecisionInbox stays lazy, inert, free of left accent borders, and has no b
   assert.doesNotMatch(inboxCss, /border-(?:left|inline-start)|border-l\b/i);
   assert.doesNotMatch(updateCss, /border-(?:left|inline-start)|border-l\b/i);
   assert.match(await read('../uiCore.tsx'), /DecisionInbox = lazy\(\(\) => withScope\('modals', import\('\.\/views\/DecisionInbox'\)\)\)/);
-  assert.match(topbarSrc, /import \{ DecisionInbox \} from '\.\.\/uiCore'/);
+  assert.doesNotMatch(topbarSrc, /DecisionInbox/);
+  assert.match(await read('../App.tsx'), /import \{[^}]*DecisionInbox[^}]*\} from '\.\/uiCore'/);
   assert.match(topbarSrc, /disabled=\{demo \|\| disabled\}/);
 });
 

@@ -26,4 +26,4 @@
 
 ## 触发器
 - `adapters/`->`docs/adapter-guide.md`;协议/网关->`docs/architecture.md`
-- `release.yml`/`package-win.ps1`/`installer.iss`->先确认;`git push`/发版/删数据/改密钥->先批准
+- 修改/执行 `release.yml`/`package-win.ps1`/`installer.iss`->先确认(只读核验/测试免确认);`git push`/发版/删数据/改密钥->先批准

@@ -31,6 +31,8 @@ web-dist/
 
 支持 `--port <1024-65535>`（默认 `18089`）、`--demo` 和 `--silent`。`--demo` 只传给新建的 Hub；`--silent` 在托盘可用时不弹出窗口，也不会激活已有窗口。
 
+若本机 Hub 由外部服务启动，使用 `--external-hub` 只等待并验证该服务。桌面壳只读已有的 `loopback.token`，不访问 `hub-data`，超时可重试连接，不会改为启动托管 Hub。也可在 `shell-prefs.json` 中设置 `"ExternalHubOnly": true`（默认 `false`）和 `"ExternalHubWaitSeconds": 15`（默认 15 秒，限制为 3–60 秒）。显式 `--demo` 忽略此偏好，不能与 `--external-hub` 同用。
+
 生成标准安装器时，先按上文构建对应的便携目录，再用 Inno Setup 6.3+ 运行 `iscc --define=Variant=Full scripts/installer.iss` 或 `iscc --define=Variant=Lite scripts/installer.iss`。产物在 `dist/installer`。同类型升级沿用原卸载记录；Full 与 Lite 不允许直接覆盖彼此，换类型请先卸载旧版。
 
 安装器仅在当前用户没有现成启动项时创建默认入口。桌面壳中打开自启会记录当前端口；同机器上先前保留的其他安装或其他端口入口，不会被关闭当前端口的自启操作误删。
@@ -40,7 +42,8 @@ web-dist/
 - 自启 Hub 进入桌面壳专属的 Job Object 后才真正开始运行。正常退出时先关 stdin，让 Hub 有约 1.8 秒主动关闭；随后关闭 Job 句柄，系统回收剩余子孙进程。崩溃时也会关闭句柄，复用的外部 Hub 不受影响。
 - Hub 发布 `%LOCALAPPDATA%\HyperADE\loopback.token`，文件仅含 64 个 ASCII 十六进制字符，无 BOM、无换行。健康接口返回 HTTP 200、`{"ok":true,"service":"hyperade-hub","shell_protocol":1}` 和单个 `X-HyperADE-Proof`。Proof 用 **ASCII token 原文**作为 HMAC-SHA256 的密钥，消息为 `hyperade-health:` 加请求的 `X-HyperADE-Nonce`，结果用 64 个十六进制字符表示。
 - 桌面壳在同一条已验证的 HTTP 连接上领取并兑换一次性票据，把 `HttpOnly; SameSite=Strict` 会话 Cookie 写入 WebView2，不向页面脚本暴露 token。外部资源和导航仍被拒绝；用户直接点击的 HTTPS 外链由默认浏览器打开。持久数据位于 `%LOCALAPPDATA%\HyperADE\WebView2`。
-- 连接中断时，桌面壳会重新读取本地凭据并重新验证。只允许从顶部横幅重启本桌面壳拉起的 Hub；复用的外部 Hub 只能重试连接。这不是对每条 Chromium 连接做加密绑定，不要把同一端口交给其他服务。
+- 连接中断时，桌面壳会重新读取本地凭据并重新验证。普通模式下，复用的外部 Hub 离线后可选择启动本机托管 Hub；仅外部模式只能重试连接。桌面壳不会重启外部服务。验证不绑定每条 Chromium 连接，不要把同一端口交给其他服务。
+- 托管 Hub 意外退出后，桌面壳在滚动的 60 秒内最多自动重启 2 次，之后可手动重启。标准错误只保留预定义的诊断摘要，不记录原文；日志位于数据目录的 `hub-data/hub-shell.log`，每份上限 256 KiB，保留一份 `.1` 备份。
 
 桌面壳的「设置 → 常规与系统」可切换桌面快捷方式、静默自启和关闭行为。默认关闭按钮与 Alt+F4 隐藏到托盘，首次隐藏会提示；可改为直接退出。托盘的「彻底退出」不受此偏好影响。
 

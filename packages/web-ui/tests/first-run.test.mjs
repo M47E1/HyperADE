@@ -17,7 +17,7 @@ function locationFor(ctx) {
 async function stateUrl(ctx) {
   locationFor(ctx);
   const url = await moduleUrl('state.ts', {
-    './api': apiUrl, './types': typesUrl, './kit': data('export const useSyncExternalStore = (_, read) => read();'),
+    './api': apiUrl, './types': typesUrl, './kit': data('export const lazyRecovery = {}, useSyncExternalStore = (_, read) => read();'),
   });
   return url + '#' + encodeURIComponent(ctx.name);
 }

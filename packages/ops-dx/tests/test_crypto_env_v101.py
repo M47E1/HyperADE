@@ -292,3 +292,13 @@ class CryptoEnvTests(unittest.TestCase):
             with patch.object(sys, "executable", str(self.exe)):
                 self.assertIsNone(crypto.relaunch_hub(self.data, script, args))
             call.assert_called_once()
+
+    def test_default_policy_keeps_site_enabled_same_interpreter_in_process(self):
+        script = self.root / "hyperade.py"
+        args = ["hub", "--data-dir", str(self.data)]
+        flags = SimpleNamespace(isolated=0, dont_write_bytecode=1, no_site=0)
+        with (patch.object(crypto, "resolve_hub_python", return_value=(sys.executable, DEFAULT)),
+              patch.object(sys, "flags", flags), patch.object(os, "execv") as execute):
+            self.assertIsNone(crypto.relaunch_hub(self.data, script, args))
+            execute.assert_not_called()
+            self.run.assert_not_called()

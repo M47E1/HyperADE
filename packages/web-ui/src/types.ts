@@ -138,6 +138,7 @@ export interface ComputeBindResponse {
 }
 
 export interface MeshState {
+  web_build_id?: string;
   crypto_available?: boolean;
   can_check_update?: boolean;
   can_open_workspace?: boolean;

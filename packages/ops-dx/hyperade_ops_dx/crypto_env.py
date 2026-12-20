@@ -157,8 +157,10 @@ def enable_crypto_env(data_dir, *, python_path=None):
 def relaunch_hub(data, launcher, args):
     """Re-evaluate the policy at launch, not when a shortcut is installed."""
     python, flags = resolve_hub_python(data, default_python=sys.executable)
-    if (sys.flags.isolated and sys.flags.dont_write_bytecode and sys.flags.no_site == ("-S" in flags)
-            and os.path.normcase(python) == os.path.normcase(sys.executable)):
+    same_python = os.path.normcase(python) == os.path.normcase(sys.executable)
+    if same_python and (
+            flags == DEFAULT_FLAGS
+            or (sys.flags.isolated and sys.flags.dont_write_bytecode and sys.flags.no_site == ("-S" in flags))):
         return None
     command = [python, *flags, "-X", "utf8", str(launcher), *args]
     if os.name == "nt":

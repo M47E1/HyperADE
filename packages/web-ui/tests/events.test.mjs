@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { apiUrl, moduleUrl, typesUrl } from './load.mjs';
-const { watchEvents } = await import(apiUrl);
+const { watchEvents, installSessionRecovery } = await import(apiUrl);
 const settle = async () => { await setImmediate(); await setImmediate(); };
 const event = (seq, type, payload = {}) => ({ seq, type, payload, node_id: 'local', adapter_id: 'codex', thread_id: 'thread' });
 const frame = (seq, type, payload) => `data: ${JSON.stringify(event(seq, type, payload))}\n\n`;
@@ -20,6 +20,28 @@ function stream(signal) {
     end: () => writer.close(),
   };
 }
+
+test('SSE 401 renews without a resource observer and resets backoff while retaining the cursor', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const calls = [];
+  t.after(installSessionRecovery(async () => { calls.push('renew'); return true; }));
+  t.mock.method(globalThis, 'fetch', async (url, { signal }) => {
+    calls.push(url);
+    if (calls.length === 1) return new Response(null, { status: 503 });
+    if (calls.length === 2) return new Response(null, { status: 401 });
+    return stream(signal).response;
+  });
+  t.after(watchEvents(() => {}, () => {}, async () => {}, 17));
+  await settle();
+  const url = '/api/events?since=17';
+  assert.deepEqual(calls, [url]);
+  t.mock.timers.tick(500);
+  await settle();
+  assert.deepEqual(calls, [url, url, 'renew']);
+  t.mock.timers.tick(500);
+  await settle();
+  assert.deepEqual(calls, [url, url, 'renew', url]);
+});
 
 test('SSE heartbeat formats extend idle time without moving the replay cursor', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
