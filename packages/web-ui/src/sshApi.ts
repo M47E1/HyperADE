@@ -12,7 +12,7 @@ export interface SshHostInput {
 
 export interface SshHostPayload {
   host: string;
-  port: number;
+  port?: number;
   user?: string;
   name?: string;
   accept_new_host_key?: boolean;
@@ -23,7 +23,7 @@ export interface SshNodeEntry {
   name: string;
   host: string;
   user?: string;
-  port: number;
+  port?: number;
   transport: 'ssh';
   online: boolean;
   error: string | null;
@@ -83,12 +83,16 @@ export function normalizeSshPayload(
   if (!host || host.length > 253 || host.startsWith('-') || /\s/.test(host)) {
     invalid('ssh_invalid_host');
   }
-  const rawPort = input.port === undefined ? '' : String(input.port).trim();
-  const port = rawPort === '' ? 22 : Number(rawPort);
-  if ((rawPort !== '' && !/^[0-9]{1,5}$/.test(rawPort)) || !Number.isInteger(port) || port < 1 || port > 65535) {
-    invalid('ssh_invalid_port');
+  const payload: SshHostPayload = { host };
+  const rawPort = typeof input.port === 'string' ? input.port.trim() : input.port;
+  if (rawPort !== undefined && rawPort !== '') {
+    if (typeof rawPort !== 'number' && (typeof rawPort !== 'string' || !/^[0-9]{1,5}$/.test(rawPort))) {
+      invalid('ssh_invalid_port');
+    }
+    const port = Number(rawPort);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) invalid('ssh_invalid_port');
+    payload.port = port;
   }
-  const payload: SshHostPayload = { host, port };
   const user = (input.user ?? '').trim();
   if (user) {
     if (host.includes('@')) invalid('ssh_user_conflict');

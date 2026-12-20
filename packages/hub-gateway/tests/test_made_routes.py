@@ -28,6 +28,14 @@ LIMIT = 2 * 1024 * 1024
 
 
 class MadePathTests(unittest.TestCase):
+    def test_backslash_is_only_a_separator_for_local_windows_workspaces(self):
+        with patch.object(os, "name", "nt"):
+            self.assertEqual(made_service._relative(r"reports\result.txt"), "reports/result.txt")
+        with patch.object(os, "name", "posix"):
+            with self.assertRaises(ValueError):
+                made_service._relative(r"reports\result.txt")
+            self.assertEqual(made_service._relative("reports/result.txt"), "reports/result.txt")
+
     def test_private_paths_rejected_before_fingerprinting(self):
         with (TemporaryDirectory() as folder, patch.object(made_service, "checked_read") as read,
               patch.object(made_service, "is_plain_local", return_value=True) as plain):
@@ -97,7 +105,12 @@ class MadeRoutesTests(TaskRoutes):
         (self.project / "reports").mkdir()
         (self.project / name).write_bytes(b"content not metadata")
         encoded = "/api/tasks/" + "".join(f"%{ord(ch):02X}" for ch in str(self.task_id)) + "/made"
-        registered = self.api("POST", encoded, {"paths": [name.replace("/", "\\"), name]})
+        alternate = name.replace("/", "\\")
+        if os.name != "nt":
+            (self.project / alternate).write_bytes(b"different file")
+            self.register(alternate, status=400)
+            self.assertEqual(self.api("GET", self.route), {"items": []})
+        registered = self.api("POST", encoded, {"paths": [alternate if os.name == "nt" else name, name]})
         item, = registered["items"]
         self.assertRegex(item["artifact_id"], r"^art-[0-9a-f]{32}$")
         self.assertEqual(item, dict(artifact_id=item["artifact_id"], scope="task", task_id=str(self.task_id),

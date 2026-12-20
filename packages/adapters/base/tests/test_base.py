@@ -1,9 +1,12 @@
 import json
+from pathlib import PurePosixPath, PureWindowsPath
+import stat
 import threading
 import unittest
 from concurrent.futures import Future
 from queue import Queue
 from time import sleep
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from hyperade_adapter_base import (
@@ -11,6 +14,129 @@ from hyperade_adapter_base import (
     IdempotencyLedger, TurnRequest, normalize_turn_request, strict_json_loads,
 )
 from hyperade_adapter_base.blocks import TurnBlocks, redact
+from hyperade_adapter_base import workspaces
+
+
+class WorkspaceCatalogTests(unittest.TestCase):
+    def setUp(self):
+        # Model both kinds of POSIX volume even on a Windows runner.
+        self.ids = ids = {"/": (1, 1), "/Repo": (1, 2), "/repo": (1, 2), "/Repo/sub": (1, 3)}
+
+        class Directory(PurePosixPath):
+            def lstat(self):
+                if str(self) not in ids:
+                    raise FileNotFoundError
+                dev, ino = ids[str(self)]
+                return SimpleNamespace(st_mode=stat.S_IFDIR, st_dev=dev, st_ino=ino)
+
+        paths = patch.object(workspaces, "Path", Directory)
+        paths.start()
+        self.addCleanup(paths.stop)
+        self.catalog = workspaces.WorkspaceCatalog()
+
+    def test_alias_keeps_first_id_and_unregister_removes_descendants(self):
+        first = self.catalog.register("/Repo", lambda p: True)
+        self.assertEqual(self.catalog.register("/repo", lambda p: True), first)
+        self.assertEqual(self.catalog.list(), [first])
+        self.catalog.register("/Repo/sub", lambda p: True)
+        self.catalog.unregister("/repo")
+        self.assertEqual(self.catalog.list(), [])
+
+    def test_register_rechecks_replaced_and_initially_unknown_identity(self):
+        for initial in ((1, 2), (1, 0)):
+            with self.subTest(initial=initial):
+                catalog = workspaces.WorkspaceCatalog()
+                self.ids["/Repo"] = initial
+                first = catalog.register("/Repo", lambda p: True)
+                self.ids["/Repo"] = self.ids["/repo"] = (1, 4)
+                self.assertEqual(catalog.register("/repo", lambda p: True), first)
+                self.assertEqual(catalog.list(), [first])
+
+    def test_deleted_alias_removes_registered_and_nested_paths_before_reuse(self):
+        self.catalog.register("/Repo", lambda p: True)
+        self.catalog.register("/repo", lambda p: True)
+        self.catalog.register("/Repo/sub", lambda p: True)
+        self.ids["/REPO"] = (1, 7)  # Distinct, then also removed.
+        other = self.catalog.register("/REPO", lambda p: True)
+        before = self.ids.copy()
+        self.ids.clear()
+        self.catalog.unregister("/repo")
+        self.ids.update(before)
+        self.assertEqual(self.catalog.list(), [other])
+
+    def test_deleted_parent_alias_observed_only_through_children(self):
+        self.ids["/repo/other"] = (1, 5)
+        self.catalog.register("/Repo/sub", lambda p: True)
+        self.catalog.register("/repo/other", lambda p: True)
+        del self.ids["/Repo"], self.ids["/repo"]
+        self.catalog.unregister("/repo")
+        self.assertEqual(self.catalog.list(), [])
+
+    def test_unicode_alias_cleanup_requires_the_same_known_identity(self):
+        for root, alias in (("/Café", "/cafe\u0301"), ("/ガ", "/カ\u3099")):
+            for left, right in ((2, 2), (2, 3), (0, 0)):
+                with self.subTest(root=root, left=left, right=right):
+                    child = root + "/sub"
+                    self.ids.update({root: (1, left), alias: (1, right), child: (1, 4)})
+                    catalog = workspaces.WorkspaceCatalog()
+                    first = catalog.register(root, lambda p: True)
+                    second = catalog.register(alias, lambda p: True)
+                    nested = catalog.register(child, lambda p: True)
+                    same = left == right != 0
+                    self.assertEqual(catalog.list(), [first, nested] if same else [first, second, nested])
+                    del self.ids[root], self.ids[alias], self.ids[child]
+                    catalog.unregister(alias)
+                    self.assertEqual(catalog.list(), [] if same else [first, nested])
+
+    def test_deleted_alias_never_removes_a_live_replacement_or_an_unknown_inode(self):
+        for initial in ((1, 0), (1, 2)):
+            with self.subTest(initial=initial):
+                self.ids["/Repo"] = self.ids["/repo"] = initial
+                catalog = workspaces.WorkspaceCatalog()
+                first = catalog.register("/Repo", lambda p: True)
+                catalog.register("/repo", lambda p: True)
+                del self.ids["/repo"]
+                if initial[1]:
+                    self.ids["/Repo"] = (1, 9)
+                else:
+                    del self.ids["/Repo"]
+                catalog.unregister("/repo")
+                self.assertEqual(catalog.list(), [first])
+
+    def test_windows_path_equality_does_not_override_distinct_file_ids(self):
+        class Directory(PureWindowsPath):
+            def lstat(self):
+                inode = {"Repo": 2, "repo": 3}.get(self.name, 1)
+                return SimpleNamespace(st_mode=stat.S_IFDIR, st_dev=1, st_ino=inode)
+
+        with patch.object(workspaces, "Path", Directory):
+            first = self.catalog.register("C:/Repo", lambda p: True)
+            second = self.catalog.register("C:/repo", lambda p: True)
+            self.assertEqual(self.catalog.list(), [first, second])
+            self.catalog.unregister("C:/repo")
+            self.assertEqual(self.catalog.list(), [first])
+
+    def test_distinct_inodes_devices_and_unknown_ids_stay_distinct(self):
+        for left, right in (((1, 2), (1, 3)), ((1, 2), (2, 2)), ((1, 0), (1, 0))):
+            with self.subTest(left=left, right=right):
+                self.ids.update({"/Repo": left, "/repo": right})
+                catalog = workspaces.WorkspaceCatalog()
+                first = catalog.register("/Repo", lambda p: True)
+                second = catalog.register("/repo", lambda p: True)
+                self.assertNotEqual(first, second)
+                self.assertEqual(catalog.list(), [first, second])
+                catalog.unregister("/repo")
+                self.assertEqual(catalog.list(), [first])
+
+    def test_list_rechecks_identity_and_verifier_after_registration(self):
+        self.ids["/repo"] = (1, 0)
+        first = self.catalog.register("/Repo", lambda p: True)
+        self.catalog.register("/repo", lambda p: True)
+        self.catalog.register("/Repo/sub", lambda p: False)
+        self.ids["/repo"] = (1, 2)
+        self.assertEqual(self.catalog.list(), [first])
+        self.ids["/repo"] = (1, 4)
+        self.assertEqual(len(self.catalog.list()), 2)
 
 
 class BlockTests(unittest.TestCase):

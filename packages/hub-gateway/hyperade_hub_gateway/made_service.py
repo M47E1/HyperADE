@@ -2,6 +2,7 @@
 
 import errno
 from hashlib import sha256
+import os
 from pathlib import Path
 import re
 
@@ -29,7 +30,9 @@ def _safe(part):
 def _relative(raw):
     if not isinstance(raw, str):
         raise ValueError("Expected a relative path")
-    parts = raw.replace("\\", "/").split("/")
+    if os.name == "nt":
+        raw = raw.replace("\\", "/")
+    parts = raw.split("/")
     if not all(map(_safe, parts)):
         raise ValueError("Invalid artifact path")
     return "/".join(parts)

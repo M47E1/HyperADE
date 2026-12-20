@@ -27,7 +27,7 @@ from hyperade_adapter_base.workspaces import path_workspace
 from hyperade_artifact_sandbox import ArtifactMissing, HTML_CSP, SVG_CSP, response_headers
 from hyperade_drop import HEADER_OFFSET, HEADER_SESSION
 from hyperade_hub_gateway.access import AccessVerifier
-from hyperade_hub_gateway.assets import CSP, THEME_LIMIT
+from hyperade_hub_gateway.assets import AssetCache, CSP, THEME_LIMIT
 from hyperade_hub_gateway.gateway import EventLog, Gateway, _lan_source_ip, classify_transport
 from hyperade_hub_gateway.local import EmbeddedNode, UnavailableNode, create_local_node
 from hyperade_hub_gateway.remote import PREFIX, CursorReset, RemoteNode, pair_remote_node, reply
@@ -122,6 +122,40 @@ def read_events(port, path, count, headers=None):
             return events
     finally:
         conn.close()
+
+
+class AssetCacheTests(unittest.TestCase):
+    def test_no_walk_through_root_alias_or_indirect_parent(self):
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder).resolve()
+            web = base / "real" / "web"
+            web.mkdir(parents=True)
+            (web / "index.html").write_bytes(b"safe")
+            self.assertIsNone(AssetCache(web).validation_error)
+            with directory_link(base / "alias", web.parent), patch("os.walk") as walk:
+                for root in (base / "alias", base / "alias/web", web / "../web", base / "missing"):
+                    with self.subTest(root=root):
+                        cache = AssetCache(root)
+                        self.assertEqual(cache.files, {})
+                        self.assertIn("realpath", cache.validation_error)
+                        self.assertEqual(cache.get("/", {})[0], 404)
+                walk.assert_not_called()
+
+    def test_validation_checks_loaded_index_without_disabling_other_assets(self):
+        with tempfile.TemporaryDirectory() as folder:
+            web = Path(folder).resolve()
+            (web / "app.js").write_bytes(b"js")
+            (web / ".env").write_bytes(b"hidden")
+            (web / ".ssh").mkdir()
+            (web / ".ssh/config").write_bytes(b"hidden")
+            for linked in (False, True):
+                if linked:
+                    os.link(web / ".env", web / "index.html")
+                cache = AssetCache(web)
+                self.assertIn("/index.html", cache.validation_error)
+                self.assertEqual(set(cache.files), {"/app.js"})
+                self.assertEqual(cache.get("/app.js", {})[2], b"js")
+                self.assertEqual(cache.get("/route", {})[0], 404)
 
 
 class GatewayTests(unittest.TestCase):

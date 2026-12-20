@@ -1,5 +1,6 @@
 """Offline OpenSSH stand-in: execute the bootstrap and pyz, relay real loopback sockets."""
 
+import errno
 import hashlib
 import io
 import json
@@ -53,7 +54,7 @@ def isolated_env(root):
 
 
 FAKE_SSH = r'''
-import io, json, os, select, shlex, socket, socketserver, sys
+import errno, io, json, os, select, shlex, socket, socketserver, sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -119,6 +120,33 @@ if not fallback:
     assert python == ("python3" if not argv else sys.executable)
 if host == "corrupt" and "sys.stdin" in program:
     sys.stdin = SimpleNamespace(buffer=io.BytesIO(sys.stdin.buffer.read() + b"!"))
+if host in ("readonly", "write", "flush", "fsync", "replace") and argv:
+    def deny(*args, **kw):
+        raise PermissionError("Permission denied: /srv/hidden/.cache")
+    if host in ("write", "flush"):
+        original = os.fdopen
+        def fdopen(fd, mode):
+            stream = original(fd, mode)
+            if mode == "w+b":
+                setattr(stream, host, deny)
+            return stream
+        os.fdopen = fdopen
+    else:
+        setattr(os, "mkdir" if host == "readonly" else host, deny)
+if host.startswith("marker-") and argv:
+    original = os.fdopen
+    def fdopen(fd, mode):
+        stream = original(fd, mode)
+        if mode == "wb":  # Fail only the lease, after uploading and verifying the archive.
+            operation = host.removeprefix("marker-")
+            close = stream.close
+            def full(*args):
+                if operation == "close":
+                    close()
+                raise OSError(errno.ENOSPC, "No space: /srv/hidden/.cache")
+            setattr(os if operation == "fsync" else stream, operation, full)
+        return stream
+    os.fdopen = fdopen
 if "--ephemeral-peer" in argv:
     if host == "stall":
         (root / "starting").touch()
@@ -294,8 +322,15 @@ class NodeArchiveTests(unittest.TestCase):
             fs.rmdir.assert_called_once()
             fs.open.side_effect = [10, 11]
             fs.fstat.side_effect = [Mock(st_uid=18)]
-            with self.assertRaises(SystemExit):
+            with redirect_stdout(io.StringIO()) as out, self.assertRaises(SystemExit):
                 exec(ssh._CHECK, {})
+            self.assertIn("Unsafe remote cache", ssh._BOOTSTRAP_HINTS[out.getvalue().strip().encode()])
+            fs.open.side_effect = [10, 11, 12, 15, 13]
+            fs.fstat.side_effect = [directory, directory, regular, Mock(st_uid=17, st_mode=stat.S_IFDIR | 0o750)]
+            locks.flock.side_effect = None
+            with redirect_stdout(io.StringIO()) as out, self.assertRaises(SystemExit):
+                exec(ssh._CHECK, {})
+            self.assertIn("0700", ssh._BOOTSTRAP_HINTS[out.getvalue().strip().encode()])
 
             # Disconnect during either wait, or just after both locks were acquired.
             tag = "a" * 32
@@ -339,7 +374,7 @@ class NodeArchiveTests(unittest.TestCase):
             with patch.dict(sys.modules, os=fs, fcntl=Mock(LOCK_EX=1, LOCK_NB=2)), \
                     patch.object(sys, "argv", ["-c", digest, tag, "box"]), patch.object(sys, "path", sys.path[:]), \
                     patch("zipimport.zipimporter", side_effect=SystemExit(0)) as importer, \
-                    self.assertRaises(SystemExit) as result:
+                    redirect_stdout(io.StringIO()) as out, self.assertRaises(SystemExit) as result:
                 exec(ssh._LAUNCH, {})
             self.assertEqual([c.args[0] for c in fs.stat.call_args_list], ["/proc/self/fd/17", "/dev/fd/17"])
             fs.lstat.assert_called_once_with(name, dir_fd=14)
@@ -348,6 +383,43 @@ class NodeArchiveTests(unittest.TestCase):
                 importer.assert_called_once_with(str(Path.home() / ".cache" / "hyperade" / "agent" / name))
             else:
                 importer.assert_not_called()
+                self.assertEqual(out.getvalue().strip(), "hyperade:fd_mismatch")
+
+    def test_verified_archive_requires_matching_dev_fd_before_import(self):
+        digest = hashlib.sha256(b"archive").hexdigest()
+        tag = "a" * 32
+        directory = Mock(st_uid=17, st_mode=stat.S_IFDIR | 0o700)
+        regular = Mock(st_uid=17, st_mode=stat.S_IFREG | 0o600, st_nlink=1, st_dev=1, st_ino=42)
+        for result, reason in ((FileNotFoundError(), "unavailable"), (Mock(st_dev=1, st_ino=43), "does not identify")):
+            fs = Mock(O_RDONLY=0, O_NOFOLLOW=1, O_DIRECTORY=2, O_RDWR=4, O_CREAT=8, O_EXCL=16,
+                      O_NONBLOCK=32, O_BINARY=0, path=os.path)
+            fs.name = "posix"
+            fs.geteuid.return_value = 17
+            fs.open.side_effect = [10, 11, 12, 15, 13, 16, 17, 18, 19]
+            fs.fstat.side_effect = [directory, directory, regular, directory, regular, regular,
+                                    Mock(st_mtime=time.time()), regular, regular, regular]
+            marker = io.BytesIO(digest.encode())
+            marker.fileno = lambda: 17
+            fs.fdopen.side_effect = [marker, io.BytesIO(), io.BytesIO(b"archive")]
+            fs.stat.side_effect = [FileNotFoundError(), result]
+            fs.lstat.side_effect = [result]  # The private copy cannot establish identity either.
+            with (self.subTest(reason=reason), patch.dict(sys.modules, os=fs, fcntl=Mock(LOCK_EX=1, LOCK_NB=2)),
+                  patch.object(sys, "argv", ["-c", digest, tag, "--parent-stdin", "--node-id", "box"]),
+                  patch("select.select", return_value=([], [], [])), redirect_stdout(io.StringIO()) as out,
+                  patch("zipimport.zipimporter") as importer, self.assertRaises(SystemExit)):
+                exec(ssh._LAUNCH, {})
+            self.assertEqual([c.args[0] for c in fs.stat.call_args_list], ["/proc/self/fd/18", "/dev/fd/18"])
+            fs.lstat.assert_called_once_with("run-" + tag + ".pyz", dir_fd=13)
+            importer.assert_not_called()
+            fs.close.assert_any_call(18)
+            agent = Mock(stdout=io.BytesIO(out.getvalue().encode()))
+            with self.assertRaises(AdapterError) as error:
+                ssh.SshNodeManager._bound(agent)
+            self.assertEqual(error.exception.code, "ssh_agent_failed")
+            self.assertNotIsInstance(error.exception, ssh._LaunchFailure)
+            self.assertIn("/dev/fd", error.exception.diagnostic)
+            self.assertIn(reason, error.exception.diagnostic)
+            self.assertNotIn(digest, error.exception.diagnostic)
 
     def test_builder_excludes_private_and_indirect_sources(self):
         builder = runpy.run_path(str(BUILDER))
@@ -588,6 +660,37 @@ class SshNodeTests(unittest.TestCase):
                 self.assertEqual(selected.path, "/opt/homebrew/bin/python3")
                 self.assertEqual([c.args[2] for c in run.call_args_list], ["python3", selected.path])
 
+    def test_unsupported_interpreter_and_home_paths_only_report_fixed_reasons(self):
+        for path in (b"/srv/hidden name", "/srv/hidden雪".encode()):
+            raw = b"(3, 10)\n" + path + b"\n" + hashlib.sha256(path).hexdigest().encode()
+            for candidate, response, reason in (("python3", raw, "interpreter"), (None, path, "HOME")):
+                with (self.subTest(candidate=candidate, path=path), patch.object(ssh, "_PYTHONS", (candidate,)),
+                      patch.object(self.manager, "_run", return_value=response) as run,
+                      self.assertRaises(AdapterError) as error):
+                    self.manager.probe(HOST)
+                self.assertEqual(run.call_count, 1)
+                self.assertEqual(error.exception.code, "ssh_probe_failed")
+                self.assertEqual(str(error.exception), "SSH host operation failed")
+                self.assertIn(reason, error.exception.diagnostic)
+                self.assertIn("ASCII", error.exception.diagnostic)
+                self.assertNotIn("hidden", error.exception.diagnostic)
+
+    def test_cache_write_denied_is_not_an_auth_failure_and_survives_supervision(self):
+        self.manager.pyz_builder = lambda: (b"x", hashlib.sha256(b"x").hexdigest())
+        with self.assertRaises(AdapterError) as error:
+            self.manager.connect(dict(HOST, host="readonly"))
+        self.assertEqual((error.exception.status, error.exception.code), (502, "ssh_bootstrap_failed"))
+        self.assertIn("not writable", error.exception.diagnostic)
+        self.assertNotIn("hidden", error.exception.diagnostic)
+        self.assertEqual(str(error.exception), "SSH host operation failed")
+        self.assertFalse(any("--ephemeral-peer" in call for call in self.calls()))
+        # The cache can also turn read-only between the check and a large upload.
+        spec = dict(HOST, host="readonly")
+        data = b"x" * (1 << 20)
+        with self.assertRaises(AdapterError) as upload:
+            self.manager._run(spec, ssh._UPLOAD, hashlib.sha256(data).hexdigest(), data=data)
+        self.assertEqual(upload.exception.diagnostic, error.exception.diagnostic)
+
     def test_fallback_probe_order_and_no_home_injection(self):
         for host, expected in (("brew", "/opt/homebrew/bin/python3"), ("usr", "/usr/local/bin/python3"),
                                ("unsafe", "/usr/bin/python3")):
@@ -637,6 +740,23 @@ class SshNodeTests(unittest.TestCase):
             self.manager.connect(dict(HOST, id=self.hub.local_id))
         self.assertFalse((self.root / "argv").exists())
 
+    def test_omitted_port_respects_host_config_and_preserves_explicit_legacy_port(self):
+        stored = dict(HOST, registration_id="a" * 32, port=22)
+        explicit = ssh._spec(stored, stored=True)
+        del stored["port"]
+        omitted = ssh._spec(stored, stored=True)
+        self.assertNotIn("port", omitted)
+        self.assertEqual(explicit["port"], 22)
+        for options in ((), ("-G",), ssh._TUNNEL):
+            self.assertNotIn("-p", self.manager._argv(omitted, options, False))
+            self.assertEqual(self.manager._argv(explicit, options, False)[-6:],
+                             ["-p", "22", "-l", "dev", "--", "build-host"])
+        with patch.object(self.manager, "_start"):
+            write_private(self.manager.path, json.dumps({"schema": 1, "nodes": [stored]}).encode())
+            self.manager.restore()
+        self.assertNotIn("port", self.manager._describe(self.manager._links["box"]))
+        self.assertNotEqual(self.manager._search_stamp(omitted), self.manager._search_stamp(explicit))
+
     def test_probe_policy_and_errors(self):
         for host, code in (("old", "remote_python_too_old"), ("locked", "ssh_auth_required"),
                            ("unknown", "unknown_host_key"), ("bad", "ssh_probe_failed")):
@@ -650,11 +770,61 @@ class SshNodeTests(unittest.TestCase):
             self.assertIn(option, first)
         self.assertEqual(first[first.index("-p"):first.index("--") + 2], ["-p", "2222", "-l", "dev", "--", "old"])
         self.assertIn("StrictHostKeyChecking=accept-new", last)
-        self.assertEqual(last[last.index("-p"):last.index("--") + 2], ["-p", "22", "--", "unknown"])
+        self.assertNotIn("-p", last)
+        self.assertEqual(last[last.index("--") + 1], "unknown")
         self.manager.ssh_bin = str(self.root / "missing.exe")
         with self.assertRaises(AdapterError) as error:
             self.manager.probe(HOST)
         self.assertEqual(error.exception.code, "ssh_unavailable")
+
+    def test_upload_cache_failure_is_not_a_checksum_mismatch(self):
+        data = b"archive"
+        digest = hashlib.sha256(data).hexdigest()
+        for operation in ("write", "flush", "fsync", "replace"):
+            with self.subTest(operation=operation), self.assertRaises(AdapterError) as error:
+                self.manager.ensure_remote_pyz(dict(HOST, host=operation), data, digest)
+            self.assertEqual(error.exception.code, "ssh_bootstrap_failed")
+            self.assertEqual(error.exception.diagnostic, ssh._BOOTSTRAP_HINTS[b"hyperade:cache_access"])
+            self.assertEqual(list((self.root / ".cache" / "hyperade" / "agent").iterdir()), [])
+
+    def test_tagged_upload_marker_failure_reports_cache_access(self):
+        cache = self.root / ".cache" / "hyperade" / "agent"
+        for operation in ("write", "flush", "fsync", "close"):
+            with self.subTest(operation=operation):
+                spec = dict(HOST, host="marker-" + operation)
+                data = operation.encode()
+                digest = hashlib.sha256(data).hexdigest()
+                tag = digest[:32]
+                with self.assertRaises(AdapterError) as error:
+                    self.manager.ensure_remote_pyz(spec, data, digest, _tag=tag)
+                self.assertEqual(error.exception.code, "ssh_bootstrap_failed")
+                self.assertEqual(error.exception.diagnostic, ssh._BOOTSTRAP_HINTS[b"hyperade:cache_access"])
+                self.assertEqual((cache / (digest + ".pyz")).read_bytes(), data)
+                self.assertFalse((cache / ("run-" + tag + ".stage")).exists())
+
+    def test_cleanup_cache_diagnostic_preserves_cleanup_error(self):
+        with self.assertRaises(AdapterError) as error:
+            self.manager._run(dict(HOST, host="readonly"), ssh._CLEANUP, error="ssh_cleanup_failed")
+        self.assertEqual(error.exception.code, "ssh_cleanup_failed")
+        self.assertEqual(error.exception.diagnostic, ssh._BOOTSTRAP_HINTS[b"hyperade:cache_access"])
+
+    def test_windows_upload_einval_still_collects_cache_diagnostic(self):
+        python = ssh._Interpreter("/usr/bin/python3", "f" * 64)
+        for operation in ("write", "close"):
+            pipe = io.BytesIO()
+            self.addCleanup(io.BytesIO.close, pipe)
+            setattr(pipe, operation, Mock(side_effect=OSError(errno.EINVAL, "closed pipe")))
+            child = SimpleNamespace(stdin=pipe, stdout=io.BytesIO(b"hyperade:cache_access\r\n"),
+                                    stderr=io.BytesIO(), wait=Mock(return_value=1))
+            with self.subTest(operation=operation), patch.object(ssh, "os", SimpleNamespace(name="nt")), \
+                    patch.object(self.manager, "_child", return_value=nullcontext(child)), \
+                    self.assertRaises(AdapterError) as error:
+                self.manager._run(HOST, ssh._UPLOAD, "a" * 64, interpreter=python, data=b"x",
+                                  error="ssh_checksum_mismatch", cache_error="ssh_bootstrap_failed")
+            getattr(pipe, operation).assert_called_once()
+            child.wait.assert_called_once()
+            self.assertEqual(error.exception.code, "ssh_bootstrap_failed")
+            self.assertEqual(error.exception.diagnostic, ssh._BOOTSTRAP_HINTS[b"hyperade:cache_access"])
 
     def test_upload_cache_hit_replace_and_remote_corruption(self):
         data = bytes(range(256)) * 1024
@@ -665,9 +835,11 @@ class SshNodeTests(unittest.TestCase):
         self.manager.ensure_remote_pyz(HOST, data, digest)
         self.assertEqual(sum(digest in argv for argv in self.calls()), 3)
         target.write_bytes(b"old")
-        with self.assertRaises(AdapterError) as error:
-            self.manager.ensure_remote_pyz(dict(HOST, host="corrupt"), data, digest)
-        self.assertEqual(error.exception.code, "ssh_checksum_mismatch")
+        for tag in (None, "e" * 32):
+            with self.assertRaises(AdapterError) as error:
+                self.manager.ensure_remote_pyz(dict(HOST, host="corrupt"), data, digest, _tag=tag)
+            self.assertEqual(error.exception.code, "ssh_checksum_mismatch")
+            self.assertNotIn(error.exception.diagnostic, ssh._BOOTSTRAP_HINTS.values())
         self.assertEqual(target.read_bytes(), b"old")
         self.assertEqual(list(target.parent.iterdir()), [target])
         self.manager.ensure_remote_pyz(HOST, data, digest)

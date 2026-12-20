@@ -408,6 +408,79 @@ test('Commander verifies the primary session before switching and only populates
   assert.deepEqual(await transfer('', 'primary', 'primary'), { chosen, draft: '', patch: { scope: 'primary-diff' } });
 });
 
+test('file chips use the workspace path style, never the browser platform', async ctx => {
+  browser(ctx);
+  const calls = hub(ctx);
+  for (const [root, path, expected] of [
+    ['D:/repo/', 'D:\\repo\\src\\a.ts', 'src/a.ts'],
+    ['\\\\server\\share\\repo', '//server/share/repo/src\\a.ts', 'src/a.ts'],
+    ['C:\\repo', 'src\\a.ts', 'src/a.ts'],
+    ['/repo', '/repo/src\\a.ts', 'src\\a.ts'],
+    ['/repo\\name', '/repo\\name/src\\a.ts', 'src\\a.ts'],
+    [undefined, 'src\\a.ts', 'src\\a.ts'],
+  ]) {
+    const start = calls.length;
+    const review = await panel({ root, request: { path } }).settle();
+    const [url] = calls.slice(start).find(([url]) => url.startsWith(base + 'diff?'));
+    assert.equal(new URL(url, location.origin).searchParams.get('path'), expected);
+    assert.deepEqual(find(review, DiffPane).map(v => v.file), root?.startsWith('/') ? [] : [first]);
+    if (root === undefined) {
+      const item = find(review, 'button').find(b => b.children?.[1] === first.path);
+      assert.equal(item['aria-pressed'], true);
+    }
+  }
+});
+
+test('opaque live selections honor renamed files and never retry a rejected POSIX literal as a different path', async ctx => {
+  browser(ctx);
+  const renamed = { ...second, orig_path: first.path };
+  let reject = false;
+  const calls = hub(ctx, action => action !== 'diff' ? undefined
+    : reject ? Response.json({ error: 'invalid_request' }, { status: 400 }) : { files: [renamed] });
+  const request = { path: 'src\\a.ts' };
+  assert.deepEqual(find(await panel({ request }).settle(), DiffPane).map(v => v.file), [renamed]);
+  reject = true;
+  const rejected = await panel({ request }).settle();
+  assert.equal(find(rejected, DiffPane).length, 0);
+  assert.ok(find(rejected, 'notice').some(n => n.error));
+  assert.deepEqual(calls.filter(([url]) => url.startsWith(base + 'diff?'))
+    .map(([url]) => new URL(url, location.origin).searchParams.get('path')), [request.path, request.path]);
+});
+
+test('explicit live path separator takes priority over an accepted opaque path filter', async ctx => {
+  browser(ctx);
+  const request = { path: 'src\\a.ts' };
+  let path_separator;
+  const calls = hub(ctx, action => action === 'diff' ? { path_separator, files: [first] }
+    : { git_available: true, is_git_repo: true, truncated: true, files: [] });
+  for (const separator of ['/', '\\']) {
+    path_separator = separator;
+    const review = await panel({ request }).settle();
+    assert.deepEqual(find(review, DiffPane).map(v => v.file), separator === '/' ? [] : [first]);
+  }
+  assert.deepEqual(calls.filter(([url]) => url.startsWith(base + 'diff?'))
+    .map(([url]) => new URL(url, location.origin).searchParams.get('path')), [request.path, request.path]);
+});
+
+test('opaque checkpoint selection needs Windows evidence and preserves exact literal matches', async ctx => {
+  browser(ctx);
+  const request = { path: 'src\\a.ts', seq: 5 };
+  const literal = { ...second, path: request.path };
+  let response;
+  const calls = hub(ctx, () => response);
+  for (const [path_separator, files, expected] of [
+    ['\\', [first, second], [first]],
+    ['/', [first, second], []],
+    [undefined, [first, second], []],
+    [undefined, [first, literal], [literal]],
+  ]) {
+    response = { path_separator, files };
+    const review = await panel({ request }).settle();
+    assert.deepEqual(find(review, DiffPane).map(v => v.file), expected);
+  }
+  assert.deepEqual(calls.map(([url]) => url), Array(4).fill(agent + '/threads/t%2F1/checkpoints/5/diff'));
+});
+
 test('file chips normalize workspace paths; checkpoint links use only the thread route and cannot write', async ctx => {
   browser(ctx);
   const calls = hub(ctx);

@@ -1,5 +1,6 @@
 """Owner-managed SSH hosts. OpenSSH owns credentials; the Hub owns both SSH processes."""
 
+import errno
 import hashlib
 import hmac
 import http.client
@@ -55,11 +56,21 @@ _HOME = ("printf", "'%s'", '"$HOME"')
 # None denotes the validated remote HOME, not the Hub user's home.
 _PYTHONS = ("python3", "/opt/homebrew/bin/python3", "/usr/local/bin/python3", None, "/usr/bin/python3")
 _HOME_PYTHON = "/.local/bin/python3"
+_PATH_HINT = "Use an absolute ASCII path without spaces, shell characters or dot segments."
+_PYTHON_PATH = "Unsupported remote interpreter path. " + _PATH_HINT
+_HOME_PATH = "Unsupported remote HOME for the user-local interpreter. " + _PATH_HINT
+# Only fixed reasons cross the bootstrap boundary, never remote filenames or tracebacks.
+_BOOTSTRAP_HINTS = {
+    b"hyperade:cache_access": "Remote cache directory inaccessible or not writable; check permissions and disk space.",
+    b"hyperade:cache_unsafe": "Unsafe remote cache; check links, ownership and permissions (agent directory: 0700).",
+    b"hyperade:fd_missing": "Remote /dev/fd and private copy unavailable; check procfs and cache access.",
+    b"hyperade:fd_mismatch": "Remote /dev/fd fallback does not identify the verified archive; launch refused.",
+}
 
 # OpenSSH joins the remote argv into a shell command. Quote only fixed Python
 # programs; no host, user, display name or local path ever enters those programs.
 _CACHE = """\
-import hashlib, os, secrets, stat, sys, time
+import errno, hashlib, os, secrets, stat, sys, time
 from pathlib import Path
 if sys.version_info < (3, 10):
     raise SystemExit(1)
@@ -67,24 +78,39 @@ directory = Path.home()
 posix = os.name == "posix"
 nofollow = os.O_NOFOLLOW if posix else 0
 flags = os.O_RDONLY | nofollow | (os.O_DIRECTORY if posix else 0)
-fd = os.open(directory, flags) if posix else None
+
+def fail(reason):
+    print("hyperade:" + reason, flush=True)
+    raise SystemExit(1)
+
+def cache_io(operation, *args, **kwargs):
+    try:
+        return operation(*args, **kwargs)
+    except (FileNotFoundError, FileExistsError):
+        raise  # Normal cache misses and concurrent creates have their own handling.
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            fail("cache_unsafe")
+        fail("cache_access")
+
+fd = cache_io(os.open, directory, flags) if posix else None
 
 def local(path):
     try:
-        info = path.lstat()
+        info = cache_io(path.lstat)
     except FileNotFoundError:
         return path
     if path.is_symlink() or getattr(info, "st_file_attributes", 0) & 0x400:
-        raise SystemExit(1)
+        fail("cache_unsafe")
     return path
 
 def opened(name, mode=os.O_RDONLY, *, base=None):
-    file = os.open(name, mode | nofollow | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0),
-                   0o600, dir_fd=fd if base is None else base)
+    file = cache_io(os.open, name, mode | nofollow | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0),
+                    0o600, dir_fd=fd if base is None else base)
     info = os.fstat(file)
     if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
             or posix and (info.st_uid != os.geteuid() or info.st_mode & 0o077)):
-        raise SystemExit(1)
+        fail("cache_unsafe")
     return file
 
 launching = "--parent-stdin" in sys.argv
@@ -138,18 +164,18 @@ for part in (".cache", "hyperade", "agent"):
     parent = fd
     try:
         if not cancelled:
-            os.mkdir(part if posix else local(directory), 0o700, dir_fd=parent)
+            cache_io(os.mkdir, part if posix else local(directory), 0o700, dir_fd=parent)
     except FileExistsError:
         pass
     if posix:
-        fd = os.open(part, flags, dir_fd=parent)
+        fd = cache_io(os.open, part, flags, dir_fd=parent)
         info = os.fstat(fd)
         if info.st_uid != os.geteuid() or info.st_mode & (0o077 if part == "agent" else 0o022):
-            raise SystemExit(1)
+            fail("cache_unsafe")
         if part != "agent":
             os.close(parent)
     elif not local(directory).is_dir():
-        raise SystemExit(1)
+        fail("cache_unsafe")
 
 def path(name):
     return name if posix else local(directory / name)
@@ -177,10 +203,20 @@ expected = sys.argv[1]
 target = path(expected + ".pyz")
 stage = stage_path(sys.argv[2]) if len(sys.argv) > 2 else None
 
+def write_marker():
+    file = opened(stage, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+    try:
+        with os.fdopen(file, "wb") as marker:
+            marker.write(expected.encode("ascii"))
+            marker.flush()
+            os.fsync(marker.fileno())
+    except OSError:
+        discard(stage)  # Only our exclusively created, incomplete lease.
+        raise
+
 def reserve():
     if stage is not None:  # Standalone cache fills have no pending launch.
-        with os.fdopen(opened(stage, os.O_WRONLY | os.O_CREAT | os.O_EXCL), "wb") as marker:
-            marker.write(expected.encode("ascii"))
+        cache_io(write_marker)  # Includes errors reported on close.
 
 def digest(stream):
     sha = hashlib.sha256()
@@ -228,27 +264,26 @@ reserve()
 print(expected)
 """
 _UPLOAD = _DIGEST + """\
-import shutil
 tmp = path(secrets.token_hex(16) + ".tmp")
 file = opened(tmp, os.O_RDWR | os.O_CREAT | os.O_EXCL)
 try:
     with os.fdopen(file, "w+b") as dest:
-        shutil.copyfileobj(sys.stdin.buffer, dest)
-        dest.flush()
-        os.fsync(dest.fileno())
+        while block := sys.stdin.buffer.read(65536):
+            cache_io(dest.write, block)
+        cache_io(dest.flush)
+        cache_io(os.fsync, dest.fileno())
         dest.seek(0)
         if digest(dest) != expected:
             raise SystemExit(1)
     # A sibling may have won between check and upload. Always drain stdin.
     if cached() != expected:
-        os.replace(tmp, target, src_dir_fd=fd, dst_dir_fd=fd)
+        cache_io(os.replace, tmp, target, src_dir_fd=fd, dst_dir_fd=fd)
     reserve()
     print(expected)
 finally:
     discard(tmp)
 """
 _CLEANUP = _CACHE + """\
-import errno
 names = os.listdir(fd if posix else directory)
 kept = set()
 for entry in names:
@@ -317,7 +352,7 @@ try:
         if not fresh(marker) or marker.read(65) != expected.encode("ascii"):
             raise SystemExit(1)
     check_parent()
-    os.replace(stage, live, src_dir_fd=fd, dst_dir_fd=fd)
+    cache_io(os.replace, stage, live, src_dir_fd=fd, dst_dir_fd=fd)
 finally:
     discard(stage)
 file = None
@@ -336,18 +371,23 @@ try:
             return True
     verified = str(tmp)
     if posix:
-        for candidate in ("/proc/self/fd/" + str(file), "/dev/fd/" + str(file)):
-            try:
-                if os.path.samestat(os.fstat(file), os.stat(candidate)):
+        try:
+            archive = os.fstat(file)
+            for candidate in ("/proc/self/fd/" + str(file), "/dev/fd/" + str(file)):
+                try:
+                    info = os.stat(candidate)
+                except OSError:
+                    continue
+                if os.path.samestat(archive, info):
                     verified = candidate
                     break
-            except OSError:
-                continue
-        else:
-            # BSD fdescfs can report a device rather than the verified archive.
-            if not os.path.samestat(os.fstat(file), os.lstat(tmp, dir_fd=fd)):
-                raise SystemExit(1)
-            verified = str(directory / tmp)
+            else:
+                # BSD fdescfs can report a device rather than the verified archive.
+                if not os.path.samestat(archive, os.lstat(tmp, dir_fd=fd)):
+                    fail("fd_mismatch")
+                verified = str(directory / tmp)
+        except OSError:
+            fail("fd_missing")
     # Only the per-node guard and the digest pin live for the whole session.
     os.close(cache_lock)
     sys.argv = [verified, *sys.argv[3:]]
@@ -463,7 +503,9 @@ def _spec(value, *, require_name=False, stored=False):
     host = value.get("host")
     if not _valid_host(host):
         raise ValueError("Invalid SSH host")
-    result = {"host": host, "port": _port(value.get("port", 22))}
+    result = {"host": host}
+    if "port" in value:
+        result["port"] = _port(value["port"])
     if "user" in value:
         user = value["user"]
         if not _valid_user(user) or "@" in host:
@@ -493,8 +535,10 @@ def _spec(value, *, require_name=False, stored=False):
     return result
 
 
-def _error(code, status=502):
-    return AdapterError(status, code, "SSH host operation failed")
+def _error(code, status=502, *, diagnostic=None):
+    error = AdapterError(status, code, "SSH host operation failed")
+    error.diagnostic = diagnostic
+    return error
 
 
 def _ssh_error(stderr, fallback, exit_code=None):
@@ -528,7 +572,7 @@ def _python_command(path, program, *args):
     else:
         allowed = _safe_path(path)
     if not allowed:
-        raise _error("ssh_probe_failed")
+        raise _error("ssh_probe_failed", diagnostic=_PYTHON_PATH)
     return [shlex.quote(path), "-c", shlex.quote(program), *map(shlex.quote, args)]
 
 
@@ -578,6 +622,7 @@ class _Link:
     stop: Event = field(default_factory=Event)
     ready: Event = field(default_factory=Event)
     error: tuple[str, int] | None = None
+    diagnostic: str | None = None
     worker: Thread | None = None
     online_since: float | None = None
     agent: _Agent | None = None
@@ -640,7 +685,7 @@ class SshNodeManager:
         if not info.st_ino:
             return None
         identity = [info.st_dev, info.st_ino, spec["id"], spec["registration_id"],
-                    spec["host"], spec["port"], spec.get("user")]
+                    spec["host"], spec.get("port"), spec.get("user")]
         return hashlib.sha256(encode_json(identity)).hexdigest()
 
     def _claim_search(self, db, spec, owners):
@@ -928,7 +973,9 @@ class SshNodeManager:
         argv.extend(("-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
                      "-o", "StrictHostKeyChecking=" + ("accept-new" if accept else "yes"),
                      "-T", "-o", "ControlPath=none", "-o", "ForwardAgent=no", "-o", "PermitLocalCommand=no",
-                     *options, "-p", str(spec["port"])))
+                     *options))
+        if "port" in spec:
+            argv.extend(("-p", str(spec["port"])))
         if "user" in spec:
             argv.extend(("-l", spec["user"]))
         return [*argv, "--", spec["host"]]
@@ -972,7 +1019,7 @@ class SshNodeManager:
                     pipe.close()
 
     def _run(self, spec, program, *args, link=None, accept=False, data=None, error="ssh_bootstrap_failed",
-             interpreter=None):
+             cache_error=None, interpreter=None):
         if program is _VERSION:
             command = _python_command(args[0], _VERSION)
         elif program is _HOME:
@@ -998,14 +1045,31 @@ class SshNodeManager:
                 with _deadline(child, 60 if data else 15), ThreadPoolExecutor(max_workers=2) as readers:
                     stdout = readers.submit(read, child.stdout)
                     stderr = readers.submit(read, child.stderr)
+                    broken_pipe = False
                     if program is not _CLEANUP:
-                        with child.stdin:
-                            if data:
-                                child.stdin.write(data)
+                        try:
+                            with child.stdin:
+                                if data:
+                                    child.stdin.write(data)
+                        except OSError as exc:
+                            # Early exit can report EINVAL on Windows, including on close.
+                            if not (isinstance(exc, BrokenPipeError) or os.name == "nt" and exc.errno == errno.EINVAL):
+                                raise
+                            broken_pipe = True
                     code = child.wait()
                     diagnostic = stderr.result()
                     if code:
-                        raise _ssh_error(diagnostic, error, code)
+                        failure = _ssh_error(diagnostic, error, code)
+                        if code == 1 and isinstance(program, str) and program.startswith(_CACHE):
+                            reason = stdout.result().rstrip(b"\r\n")
+                            hint = _BOOTSTRAP_HINTS.get(reason)
+                            if hint:
+                                failure.diagnostic = hint
+                                if reason in (b"hyperade:cache_access", b"hyperade:cache_unsafe"):
+                                    failure.code = cache_error or error
+                        raise failure
+                    if broken_pipe:
+                        raise _error(error)
                     output = stdout.result()
                     return output if program is _HOME else output.strip()
             except OSError:
@@ -1013,10 +1077,12 @@ class SshNodeManager:
 
     def _find_python(self, spec, *, link=None, accept=False):
         old = False
+        diagnostic = None
         for path in _PYTHONS:
             if path is None:
                 raw = self._run(spec, _HOME, link=link, error="ssh_probe_failed")
                 if not raw.isascii() or not _safe_path(home := raw.decode("ascii")):
+                    diagnostic = diagnostic or _HOME_PATH
                     continue
                 path = home + _HOME_PYTHON
             try:
@@ -1034,13 +1100,14 @@ class SshNodeManager:
                 old = True
                 continue
             if not match[3].isascii() or not _safe_path(executable := match[3].decode("ascii")):
+                diagnostic = _PYTHON_PATH
                 continue
             fingerprint = hashlib.sha256(match[3]).hexdigest()
             if fingerprint == match[4].decode("ascii"):
                 return _Interpreter(executable, fingerprint), version
         if old:
-            raise _error("remote_python_too_old", 400)
-        raise _error("ssh_probe_failed")
+            raise _error("remote_python_too_old", 400, diagnostic=diagnostic)
+        raise _error("ssh_probe_failed", diagnostic=diagnostic)
 
     def probe(self, spec, accept_new_host_key=False, *, _link=None):
         python, version = self._find_python(_spec(spec, stored=_link is not None),
@@ -1066,7 +1133,7 @@ class SshNodeManager:
         args = (sha256_hex,) if _tag is None else (sha256_hex, _tag)
         if self._run(spec, _CHECK, *args, link=_link, interpreter=python) != expected:
             if self._run(spec, _UPLOAD, *args, link=_link, interpreter=python, data=pyz_bytes,
-                         error="ssh_checksum_mismatch") != expected:
+                         error="ssh_checksum_mismatch", cache_error="ssh_bootstrap_failed") != expected:
                 raise _error("ssh_checksum_mismatch")
         return f"~/.cache/hyperade/agent/{sha256_hex}.pyz"
 
@@ -1074,6 +1141,8 @@ class SshNodeManager:
     def _bound(agent):
         with _deadline(agent, 20):
             line = agent.stdout.readline(4097)
+            if hint := _BOOTSTRAP_HINTS.get(line.rstrip(b"\r\n")):
+                raise _error("ssh_agent_failed", diagnostic=hint)
             failure = re.fullmatch(rb"pyz_launch_failed:([0-9a-f]{64})\r?\n", line)
             if failure:
                 try:
@@ -1287,6 +1356,7 @@ class SshNodeManager:
             client.pump = Thread(target=self.hub._pump, args=(node_id, source, client), daemon=True)
             client.pump.start()
             link.error = None
+            link.diagnostic = None
             link.online_since = monotonic()
             link.ready.set()
             self.hub._mesh_changed()
@@ -1323,8 +1393,10 @@ class SshNodeManager:
                     return
                 except AdapterError as exc:
                     error = (exc.code, exc.status)
+                    diagnostic = getattr(exc, "diagnostic", None)
                 except (OSError, ValueError, TypeError, KeyError, sqlite3.Error, http.client.HTTPException):
                     error = ("ssh_connect_failed", 502)
+                    diagnostic = None
                 # A failed -L alone should not close a healthy agent's stdin.
                 if link.agent and link.agent.expires is None and link.agent.process.poll() is not None:
                     link.agent.expires = monotonic() + _GRACE
@@ -1334,6 +1406,7 @@ class SshNodeManager:
                     if link.stop.is_set():
                         return
                     link.error = error
+                    link.diagnostic = diagnostic
                     if not link.saved:
                         failed_initial = True
                     else:
@@ -1370,7 +1443,7 @@ class SshNodeManager:
         with self.hub.lock:
             self._live(link)
             if link.error or not link.saved:
-                raise _error(*(link.error or ("ssh_connect_failed", 502)))
+                raise _error(*(link.error or ("ssh_connect_failed", 502)), diagnostic=link.diagnostic)
             return self._describe(link)
 
     def connect(self, spec, accept_new_host_key=False):

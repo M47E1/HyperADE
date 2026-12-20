@@ -4,9 +4,11 @@ import ipaddress
 import json
 import os
 from pathlib import Path
+import re
 
 from hyperade_drop.fs import Directory
 from hyperade_loopback_auth import default_token_path, proof
+from hyperade_loopback_auth.fs import private_directory
 from hyperade_ops_dx import startup_path
 from hyperade_protocol import decode_json, validate_nodes_registry
 from hyperade_protocol._extension_runtime import resolve_ext_dirs
@@ -16,13 +18,33 @@ STARTUP_HEADER = "X-HyperADE-Startup"
 DEFAULT_WEB = Path(__file__).with_name("demo-web")
 
 
+def _check_wsl_state(path):
+    if not (os.environ.get("WSL_DISTRO_NAME") or re.match(r"^/mnt/[a-zA-Z](?:/|$)", str(path))):
+        return
+    try:
+        with private_directory(path):
+            pass
+    except FileNotFoundError:
+        pass  # Startup preflight must not create anything.
+    except PermissionError as exc:
+        if "0700" not in str(exc):
+            raise
+        raise PermissionError("WSL state must be owned by this user with mode 0700. Move the state "
+                              "directory to a native Linux filesystem, not a Windows drive (DrvFs).") from None
+
+
 def startup_paths(data_dir, config, ext_dirs, web_dist, *, shared_token=False):
     data = startup_path(data_dir)
     config = startup_path(config or data / "nodes.json", registry=True)
     extensions = tuple(startup_path(path, extension_root=True) for path in resolve_ext_dirs(ext_dirs))
-    if shared_token:
-        startup_path(default_token_path().parent)
-    return data, config, extensions, startup_path(web_dist or DEFAULT_WEB)
+    web = startup_path(web_dist or DEFAULT_WEB)
+    state = startup_path(default_token_path().parent) if shared_token else None
+    if os.name == "posix":
+        state = state or default_token_path().parent
+        if shared_token or state in data.parents:
+            _check_wsl_state(state)
+        _check_wsl_state(data)
+    return data, config, extensions, web
 
 
 def read_registry(config, *, with_presence=False):
@@ -57,5 +79,8 @@ def startup_id(token, data, config, registry, ext_dirs, web_dist, demo, mode_epo
 def default_data_dir() -> Path:
     windows = os.name == "nt"
     setting, fallback = ("LOCALAPPDATA", "AppData/Local") if windows else ("XDG_STATE_HOME", ".local/state")
+    # Never turn an empty, whitespace-only or relative XDG value into a CWD-based path.
     base = Path(os.environ.get(setting, ""))
-    return (base if base.is_absolute() else Path.home() / fallback) / ("HyperADE" if windows else "hyperade") / "hub-data"
+    if not base.is_absolute():
+        base = Path.home() / fallback
+    return base / ("HyperADE" if windows else "hyperade") / "hub-data"

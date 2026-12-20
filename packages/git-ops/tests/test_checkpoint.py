@@ -1,24 +1,152 @@
 """Exercise the actual Git object store, index, refs and worktree, not a mock Git."""
 
-from hashlib import sha1
+from contextlib import nullcontext
+import errno
+from hashlib import sha1, sha256
 from importlib.util import module_from_spec, spec_from_file_location
 import json
+import ntpath
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+import posixpath
 import runpy
 import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import hyperade_git_ops.checkpoint as checkpoints
+import hyperade_git_ops.provenance as provenance
 from hyperade_git_ops import (GitOpError, create_checkpoint, create_worktree, delete_worktree,
                               list_checkpoints, restore_checkpoint, snapshot_tree)
 
 THREAD = "agent/线程 [1]"
 SECRET_PATHS = ("secrets.json", "sub/Secrets.JSON", "ext-data/demo/secrets.json")
+
+
+class ScopeTests(unittest.TestCase):
+    def test_case_alias_and_removed_worktree_keep_original_ref_hash(self):
+        info = SimpleNamespace(st_dev=2, st_ino=18)
+        fs = Mock(path=posixpath, fsencode=os.fsencode, O_RDONLY=0, O_DIRECTORY=1, O_NOFOLLOW=2)
+        fs.name = "posix"
+        fs.fstat.return_value = fs.stat.return_value = info
+        entry = SimpleNamespace(name="Repo", stat=Mock(return_value=info))
+        fs.scandir.return_value = nullcontext([entry])
+        expected = "refs/hyperade/checkpoints/" + sha256(b"/Repo/task").hexdigest()[:24]
+        with (patch.object(checkpoints, "os", fs), patch.object(provenance, "os", fs),
+              patch.object(checkpoints, "Path", PurePosixPath)):
+            for spelling in ("/Repo/task", "/repo/task"):
+                fs.open.side_effect = [10, 11, 12]
+                self.assertEqual(checkpoints._scope(spelling), expected)
+                fs.open.side_effect = [10, 11, FileNotFoundError()]
+                with self.assertRaises(FileNotFoundError):
+                    checkpoints._scope(spelling)
+                fs.open.assert_any_call("task", 3, dir_fd=11)
+                fs.close.assert_any_call(11)
+            fs.stat.assert_called_with("REPO", dir_fd=10, follow_symlinks=False)
+            entry.stat.assert_called_with(follow_symlinks=False)
+            fs.open.side_effect = [10, 11, 12]
+            self.assertEqual(checkpoints._prefix("/repo/task", THREAD),
+                             expected + sha256(THREAD.encode()).hexdigest()[:40] + "/")
+            git = Mock()
+            git._exec.return_value = b""
+            fs.open.side_effect = [10, 11, FileNotFoundError()]
+            checkpoints._clear_checkpoints(git, "/repo/task")
+            legacy = "refs/hyperade/checkpoints/" + sha256(b"/repo/task").hexdigest()[:24]
+            for scope in (expected, legacy):
+                self.assertIn(scope + "*/*", git._exec.call_args.args[0])
+                self.assertIn(scope.replace("/checkpoints/", "/checkpoint-bases/") + "*/*",
+                              git._exec.call_args.args[0])
+
+    def test_unicode_equivalent_spelling_requires_the_same_nonzero_inode(self):
+        name, disk = "Café", "Cafe\u0301"
+        info = SimpleNamespace(st_dev=2, st_ino=18)
+        entry = SimpleNamespace(name=disk, stat=Mock(return_value=info))
+        with patch.object(checkpoints, "os", Mock(path=posixpath)) as fs:
+            fs.stat.return_value = info
+            fs.scandir.return_value = nullcontext([entry])
+            self.assertEqual(checkpoints._case_name(10, name, info), disk)
+            entry.stat.assert_called_once_with(follow_symlinks=False)
+            entry.stat.return_value = SimpleNamespace(st_dev=2, st_ino=19)
+            self.assertEqual(checkpoints._case_name(10, name, info), name)
+            info.st_ino = 0
+            entry.stat.return_value = info
+            self.assertEqual(checkpoints._case_name(10, name, info), name)
+
+    def test_normalization_only_aliases_require_physical_identity(self):
+        info = SimpleNamespace(st_dev=2, st_ino=18)
+        other = SimpleNamespace(st_dev=2, st_ino=19)
+        for name, disk in (("ガ", "カ\u3099"), ("カ\u3099", "ガ"), ("Café", "Cafe\u0301")):
+            with self.subTest(name=name), patch.object(checkpoints, "os", Mock(path=posixpath)) as fs:
+                # A case-sensitive volume may still treat NFC and NFD as equivalent.
+                entry = SimpleNamespace(name=disk, stat=Mock(return_value=info))
+                fs.scandir.return_value = nullcontext([entry])
+                fs.stat.side_effect = [FileNotFoundError(), info] if name == "Café" else [info]
+                self.assertEqual(checkpoints._case_name(10, name, info), disk)
+                fs.stat.assert_called_with(disk, dir_fd=10, follow_symlinks=False)
+                entry.stat.assert_called_once_with(follow_symlinks=False)
+                fs.stat.side_effect = None
+                fs.stat.return_value = other
+                fs.scandir.reset_mock()
+                self.assertEqual(checkpoints._case_name(10, name, info), name)
+                fs.scandir.assert_not_called()
+
+    def test_longer_alternate_name_only_ignores_name_too_long(self):
+        name = "a" * 253 + "İ"
+        self.assertEqual((len(name.encode()), len(name.swapcase().encode())), (255, 256))
+        fs = Mock(path=posixpath, O_RDONLY=0, O_DIRECTORY=1, O_NOFOLLOW=2)
+        fs.name = "posix"
+        fs.fstat.return_value = SimpleNamespace(st_dev=1, st_ino=2)
+        with patch.object(checkpoints, "os", fs), patch.object(checkpoints, "Path", PurePosixPath):
+            fs.stat.side_effect = OSError(errno.ENAMETOOLONG, "alternate")
+            self.assertEqual(str(checkpoints._case_root("/" + name)), "/" + name)
+            self.assertEqual(fs.stat.call_args_list, [
+                call(name.swapcase(), dir_fd=fs.open.return_value, follow_symlinks=False),
+                call("a" * 253 + "I\u0307", dir_fd=fs.open.return_value, follow_symlinks=False),
+            ])
+            kana = "あ" * 84 + "ガ"
+            self.assertEqual(len(kana.encode()), 255)
+            self.assertEqual(str(checkpoints._case_root("/" + kana)), "/" + kana)
+            fs.stat.assert_called_with("あ" * 84 + "カ\u3099", dir_fd=fs.open.return_value, follow_symlinks=False)
+            for error in (PermissionError(), OSError(errno.EIO, "probe")):
+                fs.stat.side_effect = error
+                for component in (name, kana):
+                    with self.assertRaises(OSError) as raised:
+                        checkpoints._case_root("/" + component)
+                    self.assertIs(raised.exception, error)
+
+    def test_fd_ownership_transferred_before_closing_parent_or_statting_child(self):
+        for operation in ("close", "fstat"):
+            fs = Mock(O_RDONLY=0, O_DIRECTORY=1, O_NOFOLLOW=2)
+            fs.name = "posix"
+            fs.open.side_effect = [10, 11]
+            fs.fstat.return_value = SimpleNamespace(st_ino=0)
+            getattr(fs, operation).side_effect = [OSError(errno.EIO, operation), None]
+            with self.subTest(operation=operation), patch.object(checkpoints, "os", fs), \
+                    patch.object(checkpoints, "Path", PurePosixPath), self.assertRaises(OSError):
+                checkpoints._case_root("/Repo")
+            self.assertEqual(fs.close.call_args_list, [call(10), call(11)])
+
+    def test_distinct_case_sensitive_and_zero_inode_paths_do_not_merge(self):
+        fs = Mock(path=posixpath, fsencode=os.fsencode, O_RDONLY=0, O_DIRECTORY=1, O_NOFOLLOW=2)
+        fs.name = "posix"
+        with (patch.object(checkpoints, "os", fs), patch.object(provenance, "os", fs),
+              patch.object(checkpoints, "Path", PurePosixPath)):
+            for inode in (0, 42):
+                fs.fstat.return_value = SimpleNamespace(st_dev=2, st_ino=inode)
+                fs.stat.return_value = SimpleNamespace(st_dev=2, st_ino=inode + 1)
+                self.assertNotEqual(checkpoints._scope("/Repo"), checkpoints._scope("/repo"))
+            fs.scandir.assert_not_called()
+
+    def test_windows_scope_keeps_normcase_hash_without_a_directory_walk(self):
+        path = r"C:\Repo\Task"
+        fs = SimpleNamespace(name="nt", fsencode=os.fsencode, path=ntpath)
+        with patch.object(checkpoints, "os", fs), patch.object(provenance, "os", fs):
+            self.assertEqual(checkpoints._scope(path), "refs/hyperade/checkpoints/" +
+                             sha256(os.fsencode(ntpath.normcase(path))).hexdigest()[:24])
 
 
 class PathPolicyTests(unittest.TestCase):
@@ -42,6 +170,10 @@ class PathPolicyTests(unittest.TestCase):
             self.assertEqual((is_sensitive(name), checkpoints._protected(name)), (False, False))
         for name in ("draft.part", "cert.p12", "state.db.backup", *[d + "-cache/x" for d in checkpoints.AGENT_DIRS]):
             self.assertEqual((is_sensitive(name), checkpoints._protected(name)), (True, True))
+        for system, sensitive in (("nt", False), ("posix", True)):
+            with self.subTest(system=system), patch.object(os, "name", system):
+                self.assertEqual((is_sensitive(r"docs\note"), checkpoints._protected(r"docs\note")),
+                                 (sensitive, sensitive))
 
 
 @unittest.skipUnless(shutil.which("git"), "Git required")
@@ -75,6 +207,91 @@ class CheckpointTests(unittest.TestCase):
             path = self.repo / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(b"private fixture\n")
+
+    def test_vanished_workspace_fails_before_starting_git(self):
+        fs = Mock(O_RDONLY=0, O_DIRECTORY=1, O_NOFOLLOW=2)
+        fs.name = "posix"
+        fs.open.side_effect = [10, FileNotFoundError()]
+        with patch.object(checkpoints, "os", fs), patch.object(checkpoints, "Git") as git:
+            with self.assertRaises(FileNotFoundError):
+                checkpoints._git(self.repo)
+            git.assert_not_called()
+            fs.close.assert_called_once_with(10)
+
+    def test_legacy_scope_history_restore_sequence_and_cleanup(self):
+        self.initial()
+        first = create_checkpoint(self.repo, THREAD)
+        # Simulate a differently spelled POSIX root even where normcase folds case.
+        alias = self.root / "legacy spelling"
+        (alias / ".git").mkdir(parents=True)
+        scope = "refs/hyperade/checkpoints/" + sha256(os.fsencode(os.path.normcase(alias))).hexdigest()[:24]
+        old = scope + sha256(THREAD.encode()).hexdigest()[:40] + "/"
+        other = scope + sha256(b"other").hexdigest()[:40] + "/"
+        current = checkpoints._prefix(self.repo, THREAD)
+        for prefix, key in (("checkpoints", "commit"), ("checkpoint-bases", "base_tree")):
+            self.git("update-ref", old.replace("checkpoints", prefix) + "1", first[key])
+            self.git("update-ref", other.replace("checkpoints", prefix) + "1", first[key])
+        with patch.object(checkpoints, "_case_root", return_value=self.repo):
+            # Ambiguous sequence numbers must not silently select either tree.
+            with self.assertRaises(GitOpError) as error:
+                list_checkpoints(alias, THREAD)
+            self.assertEqual(error.exception.code, "invalid_checkpoint")
+            for prefix in ("checkpoints", "checkpoint-bases"):
+                self.git("update-ref", "-d", current.replace("checkpoints", prefix) + "1")
+            self.assertEqual(list_checkpoints(alias, THREAD), [first])
+            self.file.write_bytes(b"changed")
+            second = create_checkpoint(alias, THREAD)
+            self.assertEqual(second["seq"], 2)
+            self.assertEqual(self.git("rev-parse", current + "2"), second["commit"])
+            self.assertEqual(list_checkpoints(alias, THREAD), [second, first])
+
+        # The caller now knows only the canonical spelling, with no in-memory alias state.
+        self.assertEqual(list_checkpoints(self.repo, THREAD), [second, first])
+        self.assertEqual(list_checkpoints(self.repo, "other"), [first])
+        self.assertEqual(self.git("rev-parse", current.replace("checkpoints", "checkpoint-bases") + "1"),
+                         first["base_tree"])
+        reader = Mock(_JSON_LIMIT=1 << 20, _json_size=lambda value: len(json.dumps(value)),
+                      _limit=int, GitReadError=RuntimeError)
+        reader._candidates.return_value = ({}, {})
+        for row in (first, second):
+            diff = checkpoints.checkpoint_diff(self.repo, THREAD, row["seq"], reader=reader)
+            self.assertEqual(diff["seq"], row["seq"])
+            self.assertEqual(reader._candidates.call_args.args[1], (row["base_tree"], row["tree"]))
+        saved = restore_checkpoint(self.repo, THREAD, 1)["pre_restore"]
+        self.assertEqual(saved["seq"], 3)
+        self.assertEqual(self.file.read_bytes(), b"original\n")
+        self.assertEqual(list_checkpoints(self.repo, THREAD), [saved, second, first])
+        with patch.object(checkpoints, "_KEEP", 3):
+            fourth = create_checkpoint(self.repo, THREAD)
+        self.assertEqual(list_checkpoints(self.repo, THREAD), [fourth, saved, second])
+        self.assertEqual(self.git("for-each-ref", old, old.replace("checkpoints", "checkpoint-bases")), "")
+        self.assertEqual(list_checkpoints(self.repo, "other"), [first])
+        checkpoints._clear_checkpoints(checkpoints._git(self.repo), self.repo)
+        self.assertEqual(self.git("for-each-ref", "refs/hyperade/"), "")
+
+    def test_legacy_migration_is_atomic_even_on_a_deduplicated_write(self):
+        alias = self.root / "legacy spelling"
+        (alias / ".git").mkdir(parents=True)
+        legacy = checkpoints._raw_scope(alias)
+        with patch.object(checkpoints, "_raw_scope", return_value=legacy):
+            first = create_checkpoint(self.repo, THREAD)
+        sibling = checkpoints._raw_scope(self.root / "sibling") + checkpoints._thread(THREAD) + "1"
+        self.git("update-ref", sibling, first["commit"])
+        pin = checkpoints._prefix(self.repo, THREAD).replace("checkpoints", "checkpoint-bases") + "1"
+        self.git("update-ref", pin, first["base_tree"])
+        with patch.object(checkpoints, "_case_root", return_value=self.repo):
+            before = self.git("for-each-ref", "refs/hyperade/")
+            self.assertEqual(list_checkpoints(alias, THREAD), [first])
+            self.assertEqual(self.git("for-each-ref", "refs/hyperade/"), before)
+            with self.assertRaises(GitOpError):  # Never clobber a conflicting destination pin.
+                create_checkpoint(alias, THREAD, tree=first["tree"])
+            self.assertEqual(self.git("for-each-ref", "refs/hyperade/"), before)
+            self.git("update-ref", "-d", pin)
+            self.assertIsNone(create_checkpoint(alias, THREAD, tree=first["tree"]))
+        self.assertEqual(list_checkpoints(self.repo, THREAD), [first])
+        checkpoints._clear_checkpoints(checkpoints._git(self.repo), self.repo)
+        self.assertEqual(self.git("for-each-ref", "--format=%(refname)", "refs/hyperade/"), sibling)
+        self.assertEqual(self.git("rev-parse", sibling), first["commit"])
 
     def test_three_turns_keep_index_log_and_status_and_deduplicate(self):
         self.initial()
@@ -217,6 +434,7 @@ class CheckpointTests(unittest.TestCase):
         reader.is_sensitive_path.return_value = False
         reader._candidates.return_value = ({(name, None): False for name in SECRET_PATHS}, {})
         diff = checkpoints.checkpoint_diff(self.repo, THREAD, added["seq"], reader=reader)
+        self.assertEqual(diff["path_separator"], os.sep)
         self.assertEqual([f["path"] for f in diff["files"] if f["redacted"]], list(SECRET_PATHS))
         self.assertEqual((diff["diff"], diff["additions"], diff["deletions"]), ("", 0, 0))
         self.assertEqual(reader._tracked_stats.call_args.args[2], {})

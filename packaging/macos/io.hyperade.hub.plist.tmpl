@@ -13,6 +13,14 @@
         <string>{{LAUNCHER}}</string>
         <string>up</string>
     </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    </dict>
+    <!-- CWD-based adapters start in an empty system directory. Configure project roots explicitly. -->
+    <key>WorkingDirectory</key>
+    <string>/private/var/empty</string>
     <key>RunAtLoad</key>
     <false/>
     <key>KeepAlive</key>

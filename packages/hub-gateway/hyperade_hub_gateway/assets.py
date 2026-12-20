@@ -13,7 +13,7 @@ from xml.etree import ElementTree
 from hyperade_artifact_sandbox import SVG_CSP
 from hyperade_artifact_sandbox._fs import _open_checked, _stamp, normalize_path, valid_path
 from hyperade_artifact_sandbox.policy import plain_segment, sensitive_segment
-from hyperade_drop.fs import Part
+from hyperade_drop.fs import Part, is_plain_local
 
 THEME_LIMIT = 6 << 20
 THEME_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
@@ -64,9 +64,10 @@ def _gzip_ok(header):
 class AssetCache:
     def __init__(self, root):
         self.files = {}
-        root = Path(os.path.abspath(root))
+        root = Path(root).absolute()
         budget = 64 << 20
-        if not plain_directory(root):
+        # Reject indirect ancestors before os.walk; safe_read still pins every file.
+        if not valid_path(root) or not is_plain_local(root):
             return
         for directory, dirs, files in os.walk(root):
             dirs[:] = [name for name in dirs if plain_directory(Path(directory) / name)
@@ -88,6 +89,14 @@ class AssetCache:
                 self.files[url] = data, zipped, mime, tag, policy
                 if budget <= 0 or len(self.files) >= 8192:
                     return
+
+    @property
+    def validation_error(self):
+        # Check the loaded result, including budget exhaustion and rejected index files.
+        if "/index.html" not in self.files:
+            return ("Missing or unsafe /index.html. Use the physical web directory (realpath), "
+                    "without symlinks or reparse points.")
+        return None
 
     def get(self, path, headers):
         if path not in self.files and (path.startswith("/assets/") or "." in path.rsplit("/", 1)[-1]):

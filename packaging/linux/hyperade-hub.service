@@ -3,6 +3,11 @@ Description=HyperADE Hub
 
 [Service]
 Type=simple
+Environment="PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin"
+# Keep CWD-based adapters out of HOME and the Hub's private state.
+StateDirectory=hyperade-service
+StateDirectoryMode=0700
+WorkingDirectory=%S/hyperade-service
 ExecStart={{COMMAND}} up
 Restart=on-failure
 RestartSec=5

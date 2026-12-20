@@ -10,7 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from hyperade_git_diff import GitReadError, is_sensitive_path, workspace_diff, workspace_summary
-from hyperade_git_diff.policy import FILE_ATTRIBUTE_REPARSE_POINT
+from hyperade_git_diff.policy import FILE_ATTRIBUTE_REPARSE_POINT, relative_path
 from hyperade_git_diff.reader import _Git, _safe, _similar_moves, _tracked_stats, _untracked_patch
 
 _GIT = shutil.which("git.exe" if os.name == "nt" else "git")
@@ -1064,7 +1064,14 @@ class GitDiffTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             workspace_summary(str(self.root / ".."))
         self.write("nested/file.txt", "ok\n")
-        self.assertIn("+ok", self.diff("nested\\file.txt")["diff"])
+        if os.name == "nt":
+            self.assertIn("+ok", self.diff("nested\\file.txt")["diff"])
+        else:
+            self.write(r"nested\file.txt", "literal\n")
+            with self.assertRaises(ValueError):
+                self.diff(r"nested\file.txt")
+            self.assertIn("+ok", self.diff("nested/file.txt")["diff"])
+            self.assertNotIn("literal", self.diff()["diff"])
 
     def _diff_without_prefix_pathspec(self, path, **kwargs):
         run = _Git.run
@@ -1336,6 +1343,18 @@ class GitDiffTests(unittest.TestCase):
 
 
 class SensitivePathsTests(unittest.TestCase):
+    def test_separator_policy_and_redaction(self):
+        for system in ("posix", "nt"):
+            with self.subTest(system=system), patch.object(os, "name", system):
+                self.assertTrue(is_sensitive_path(r"docs\.env\file"))
+                if system == "nt":
+                    self.assertEqual(relative_path(r"docs\note"), "docs/note")
+                    self.assertFalse(is_sensitive_path(r"docs\note"))
+                else:
+                    with self.assertRaises(ValueError):
+                        relative_path(r"docs\note")
+                    self.assertTrue(is_sensitive_path(r"docs\note"))
+
     def test_sensitive_components(self):
         for name in (".git/config", "nested/.SSH/config", ".gnupg/data", ".env", ".env.local",
                      "secrets.json", "sub/Secrets.JSON", "ext-data/demo/secrets.json", "Secrets.JSON. ",

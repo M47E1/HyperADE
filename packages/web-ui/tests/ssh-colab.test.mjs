@@ -43,13 +43,17 @@ function placeholders(text) {
 
 test('normalizeSshPayload trims inputs, omits empty user, validates port bounds, and gates accept_new_host_key', () => {
   const minimal = normalizeSshPayload({ host: '  dev-box  ', user: '   ', port: '' });
-  assert.deepEqual(minimal, { host: 'dev-box', port: 22 });
+  assert.deepEqual(minimal, { host: 'dev-box' });
   assert.equal('user' in minimal, false);
   assert.equal('name' in minimal, false);
   assert.equal('accept_new_host_key' in minimal, false);
 
   const omitted = normalizeSshPayload({ host: 'dev-box' });
-  assert.deepEqual(omitted, { host: 'dev-box', port: 22 });
+  assert.deepEqual(omitted, { host: 'dev-box' });
+  assert.deepEqual(normalizeSshPayload({ host: 'dev-box', port: '  ' }), omitted);
+  for (const port of ['22', 22]) {
+    assert.deepEqual(normalizeSshPayload({ host: 'dev-box', port }), { host: 'dev-box', port: 22 });
+  }
   assert.equal('user' in omitted, false);
 
   assert.deepEqual(
@@ -67,13 +71,13 @@ test('normalizeSshPayload trims inputs, omits empty user, validates port bounds,
     'accept_new_host_key' in normalizeSshPayload({ host: 'gpu.local' }, { acceptNewHostKey: false }),
     false,
   );
-  assert.deepEqual(normalizeSshPayload({ host: 'ops@gpu.local', user: '' }), { host: 'ops@gpu.local', port: 22 });
+  assert.deepEqual(normalizeSshPayload({ host: 'ops@gpu.local', user: '' }), { host: 'ops@gpu.local' });
 
   const expectCode = (fn, code) => assert.throws(fn, err => err instanceof ApiError && err.code === code);
   for (const host of ['', '   ', '-oProxyCommand=x', 'bad host', 'a'.repeat(254)]) {
     expectCode(() => normalizeSshPayload({ host }), 'ssh_invalid_host');
   }
-  for (const port of [0, 65536, -1, 22.5, '0', '65536', '22a', 'abc', '000022']) {
+  for (const port of [0, 65536, -1, 22.5, '0', '65536', '22a', 'abc', '000022', null, true, [22]]) {
     expectCode(() => normalizeSshPayload({ host: 'box', port }), 'ssh_invalid_port');
   }
   expectCode(() => normalizeSshPayload({ host: 'ops@box', user: 'root' }), 'ssh_user_conflict');
@@ -236,7 +240,7 @@ test('SshModal resets acceptHostKey after failed probe/connect and guards protot
     hosts: [],
     nodes: [
       { id: 'constructor', name: 'Proto Node', host: '10.0.0.1', port: 22, online: true },
-      { id: 'toString', name: 'Str Node', host: '10.0.0.2', port: 22, online: false },
+      { id: 'toString', name: 'Str Node', host: '10.0.0.2', online: false },
     ],
     probeCalls: [],
     connectCalls: [],
@@ -274,6 +278,9 @@ test('SshModal resets acceptHostKey after failed probe/connect and guards protot
   let tree = view();
 
   // #15: prototype-named node IDs default to unchecked and pass cleanup_remote=false.
+  assert.deepEqual(byType(tree, 'div').filter(n => n.props.class === 'ssh-node-meta').map(textOf),
+    ['10.0.0.1:22', '10.0.0.2']);
+  assert.equal(byType(tree, 'input').find(n => n.props.type === 'number').props.value, '');
   const checkboxes = () => byType(tree, 'input').filter(n => n.props.type === 'checkbox');
   assert.equal(checkboxes().length, 3); // acceptHostKey + 2 nodes
   assert.equal(checkboxes()[0].props.checked, false);
@@ -312,6 +319,7 @@ test('SshModal resets acceptHostKey after failed probe/connect and guards protot
   await flush();
   tree = view();
   assert.equal(api.probeCalls[0].accept_new_host_key, true);
+  assert.equal('port' in api.probeCalls[0], false);
   assert.equal(checkboxes()[0].props.checked, false);
 
   // Re-check acceptHostKey, fail connect -> acceptHostKey resets to false.
@@ -328,10 +336,14 @@ test('SshModal resets acceptHostKey after failed probe/connect and guards protot
 
   // Subsequent connect without re-checking must not send accept_new_host_key.
   api.connectImpl = async p => ({ id: 'ok', name: p.name });
+  byType(tree, 'input').find(n => n.props.type === 'number').props.onInput({ currentTarget: { value: '22' } });
+  tree = view();
   byType(tree, 'form')[0].props.onSubmit({ preventDefault() {} });
   await flush();
   tree = view();
   assert.equal('accept_new_host_key' in api.connectCalls[1], false);
+  assert.equal(api.connectCalls[1].port, 22);
+  assert.equal(byType(tree, 'input').find(n => n.props.type === 'number').props.value, '');
 
   // Validation errors in probe and connect must also reset acceptHostKey.
   const inputsAfter = () => byType(tree, 'input').filter(n => n.props.type === 'text');

@@ -20,7 +20,10 @@ _DEVICE = re.compile(r"CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³]|CONIN\$|CON
 
 
 def is_sensitive_path(rel_path) -> bool:
-    for name in os.fspath(rel_path).replace("\\", "/").casefold().split("/"):
+    raw = os.fspath(rel_path)
+    if os.name != "nt" and "\\" in raw:
+        return True
+    for name in re.split(r"[/\\]", raw.casefold()):
         name = name.rstrip(" .")
         if (name in _PRIVATE or name.startswith(_IDENTITY) or name.startswith(_AGENT_PREFIXES)
                 or ".sqlite" in name or name.endswith(_SECRETS)
@@ -38,7 +41,11 @@ def relative_path(value):
     raw = os.fspath(value)
     if not isinstance(raw, str):
         raise ValueError("Invalid relative path")
-    parts = raw.replace("\\", "/").split("/")
+    if os.name == "nt":
+        raw = raw.replace("\\", "/")
+    elif "\\" in raw:
+        raise ValueError("Invalid relative path")
+    parts = raw.split("/")
     if not all(_plain(name) and name.casefold() != ".git" for name in parts):
         raise ValueError("Invalid relative path")
     return "/".join(parts)

@@ -4,24 +4,27 @@ import http.client
 import io
 import json
 import os
+import plistlib
+import shlex
 import sqlite3
 import subprocess
 import sys
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from configparser import ConfigParser
 from contextlib import closing, nullcontext, redirect_stderr
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
 from threading import Event
 from unittest.mock import Mock, patch
 
 from hyperade_hub_gateway import __main__ as cli
-from hyperade_hub_gateway import gateway
+from hyperade_hub_gateway import gateway, paths
 from hyperade_hub_gateway.local import UnavailableNode
 from hyperade_hub_gateway.server import GatewayServer
 from hyperade_loopback_auth import HEADER_TOKEN, fs
 from hyperade_loopback_auth.fs import InstanceBusy
-from hyperade_ops_dx import launcher
+from hyperade_ops_dx import desktop_entry, launcher
 from test_hub_gateway import TOKEN, request, running
 
 
@@ -41,6 +44,65 @@ def pending_rows(data):
     # Reopening with StateStore would itself cancel the pending MCP approval.
     with closing(sqlite3.connect((data / "state.db").as_uri() + "?mode=ro", uri=True)) as db:
         return db.execute("SELECT * FROM decision_items ORDER BY id").fetchall()
+
+
+class PosixStartupTests(unittest.TestCase):
+    def test_xdg_state_is_absolute_or_home_relative_default(self):
+        home = PurePosixPath("/fixture")
+        with (patch.object(paths, "os", SimpleNamespace(name="posix", environ={})) as system,
+              patch.object(paths, "Path", side_effect=PurePosixPath) as path):
+            path.home.return_value = home
+            for raw in ("", "  ", "\t", ".", "state", "../state", "~/state", " /state", "/var/state"):
+                with self.subTest(raw=raw):
+                    system.environ["XDG_STATE_HOME"] = raw
+                    base = PurePosixPath(raw) if raw == "/var/state" else home / ".local/state"
+                    self.assertEqual(paths.default_data_dir(), base / "hyperade/hub-data")
+
+    def test_wsl_preflight_reports_0700_only_and_never_creates_or_repairs(self):
+        state = PurePosixPath("/fixture/.local/state/hyperade")
+        system = SimpleNamespace(name="posix", environ={"WSL_DISTRO_NAME": "test"})
+        with (patch.object(paths, "os", system), patch.object(paths, "startup_path", side_effect=lambda p, **kw: p),
+              patch.object(paths, "default_token_path", return_value=state / "token"),
+              patch.object(paths, "private_directory") as check):
+            check.side_effect = PermissionError("token parent must be owned by this user and mode 0700")
+            with self.assertRaisesRegex(PermissionError, "WSL.*0700.*native Linux"):
+                paths.startup_paths(state / "hub-data", None, (), None, shared_token=True)
+            check.assert_called_once_with(state)
+            system.environ.clear()
+            drive = PurePosixPath("/mnt/c/state")
+            with self.assertRaisesRegex(PermissionError, "0700.*DrvFs"):
+                paths.startup_paths(drive, None, (), None)
+            check.assert_called_with(drive)
+            check.side_effect = PermissionError("unsafe token path component")
+            with self.assertRaisesRegex(PermissionError, "unsafe token path component"):
+                paths._check_wsl_state(drive)
+            check.side_effect = FileNotFoundError
+            paths._check_wsl_state(drive)
+            check.reset_mock()
+            paths._check_wsl_state(state)
+            check.assert_not_called()
+
+    def test_service_templates_render_with_safe_cwd_and_cli_search_paths(self):
+        script = Path(__file__).resolve().parent / "sample app" / "hyperade.py"
+        with patch.object(sys, "platform", "darwin"):
+            _, agent = desktop_entry._entries(script, True)
+        plist = plistlib.loads(agent.data)
+        self.assertEqual(plist["ProgramArguments"], [sys.executable, "-I", "-S", "-B", str(script), "up"])
+        self.assertEqual(plist["WorkingDirectory"], "/private/var/empty")
+        self.assertEqual(plist["EnvironmentVariables"]["PATH"],
+                         "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin")
+        self.assertFalse(plist["RunAtLoad"])
+        with patch.object(sys, "platform", "linux"), patch.dict(os.environ, XDG_DATA_HOME="", XDG_CONFIG_HOME=""):
+            _, entry = desktop_entry._entries(script, True)
+        unit = ConfigParser(interpolation=None)
+        unit.read_string(entry.data.decode())
+        service = unit["Service"]
+        self.assertNotIn("{{", entry.data.decode())
+        self.assertEqual(shlex.split(service["ExecStart"].replace("%%", "%")), plist["ProgramArguments"])
+        self.assertEqual(shlex.split(service["Environment"]), ["PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin"])
+        self.assertEqual(service["StateDirectoryMode"], "0700")
+        self.assertEqual(service["StateDirectory"], "hyperade-service")
+        self.assertEqual(service["WorkingDirectory"], "%S/" + service["StateDirectory"])
 
 
 class InstanceTests(unittest.TestCase):

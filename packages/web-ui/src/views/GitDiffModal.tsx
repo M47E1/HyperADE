@@ -88,8 +88,10 @@ export default function GitDiffModal({ target, workspaceId, workspaceName, prima
   demo, isolating, disabled, busy, revision, run, stillValid, fill, send, close, sessions }: Props) {
   const seq = request?.seq;
   const history = seq != null;
-  const prefix = (root ?? workspaceId).replaceAll('\\', '/').replace(/\/$/, '') + '/';
-  const name = request?.path?.replaceAll('\\', '/');
+  const directory = root ?? workspaceId;
+  const windows = /^(?:[a-z]:[\\/]|(?:\\\\|\/\/)[^\\/]+[\\/][^\\/]+)/i.test(directory);
+  const prefix = (windows ? directory.replaceAll('\\', '/') : directory).replace(/\/$/, '') + '/';
+  const name = windows ? request?.path?.replaceAll('\\', '/') : request?.path;
   const requestedPath = name?.startsWith(prefix) ? name.slice(prefix.length) : name;
   const [path, setPath] = useState(requestedPath);
   const [scope, setScope] = useState<'all' | 'staged' | 'unstaged'>('all');
@@ -99,7 +101,7 @@ export default function GitDiffModal({ target, workspaceId, workspaceName, prima
   const [summary, setSummary] = useState<GitSummary>();
   const [primary, setPrimary] = useState<GitSummary>();
   const [reported, setReported] = useState<string[]>();
-  const [patch, setPatch] = useState<Patch>();
+  const [patch, setPatch] = useState<Patch & { requested?: string; path_separator?: '/' | '\\' }>();
   const [loading, setLoading] = useState(true);
   const [readError, setReadError] = useState('');
   const [error, setError] = useState('');
@@ -175,7 +177,7 @@ export default function GitDiffModal({ target, workspaceId, workspaceName, prima
         setPrimary(main);
         if (main?.merging != null) setReported(undefined);
       }
-      return diff;
+      return { ...diff, requested: path };
     });
     void read.then(value => { if (!signal.aborted) setPatch(value); })
       .catch(err => { if (!signal.aborted) setReadError(errorText(err)); })
@@ -287,7 +289,12 @@ export default function GitDiffModal({ target, workspaceId, workspaceName, prima
     if (!opened) setError(t('diffPrimaryHint'));
   }
 
-  const files = path ? patch?.files.filter(file => file.path === path || file.orig_path === path) : patch?.files;
+  // Only a filtered live response can infer Windows paths when the separator is absent.
+  const accepted = patch?.path_separator ? patch.path_separator === '\\' : (!history && patch?.requested === path);
+  const literal = (file: Pick<GitFileStatus, 'path' | 'orig_path'>) => file.path === path || file.orig_path === path;
+  const selected = root == null && !directory.startsWith('/') && path?.includes('\\') && accepted
+    && !patch?.files.some(literal) && !summary?.files?.some(literal) ? path.replaceAll('\\', '/') : path;
+  const files = selected ? patch?.files.filter(file => file.path === selected || file.orig_path === selected) : patch?.files;
   const canPr = status?.available && status.authenticated;
   const action = confirm?.kind === 'discard' ? t('diffDiscard') : confirm?.kind === 'merge' ? t('diffMerge')
     : confirm?.kind === 'push' ? t('diffPush') : t('diffPr');
@@ -370,7 +377,7 @@ export default function GitDiffModal({ target, workspaceId, workspaceName, prima
           {summary.truncated && <Notice>{t('truncatedList')}</Notice>}
           <div class="diff-list">
             {summary.files?.map(file => <div key={file.path} class="diff-item row wrap">
-              <button type="button" aria-pressed={path === file.path} onClick={() => setPath(path === file.path ? undefined : file.path)}>
+              <button type="button" aria-pressed={selected === file.path} onClick={() => setPath(selected === file.path ? undefined : file.path)}>
                 <code>{file.index_status}{file.worktree_status}</code>{file.path}{file.redacted && t('redactedSuffix')}
               </button>
               <FileActions file={file} disabled={locked} stage={() => write(() => api.stage([file.path]))}
@@ -379,7 +386,7 @@ export default function GitDiffModal({ target, workspaceId, workspaceName, prima
             </div>)}
           </div>
         </>}
-        {path && <code>{path}</code>}
+        {selected && <code>{selected}</code>}
         {patch?.truncated && <Notice>{t('shortPatch')}</Notice>}
         {files?.length === 0 && <p class="empty">{path ? t('emptyPatch') : t('noChanges')}</p>}
         {files?.map(file => <DiffPane key={language + file.path} file={file} split={split} comments={comments} drafts={drafts} change={change} disabled={!!busy}/>)}

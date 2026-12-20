@@ -30,7 +30,7 @@ export default function SshModal({ close, onNotice }: { close: () => void; onNot
   const [name, setName] = useState('');
   const [host, setHost] = useState('');
   const [user, setUser] = useState('');
-  const [port, setPort] = useState('22');
+  const [port, setPort] = useState('');
   const [acceptHostKey, setAcceptHostKey] = useState(false);
   const [cleanupMap, setCleanupMap] = useState<Record<string, boolean>>(emptyCleanupMap);
   const [busyAction, setBusyAction] = useState('');
@@ -123,7 +123,7 @@ export default function SshModal({ close, onNotice }: { close: () => void; onNot
       setName('');
       setHost('');
       setUser('');
-      setPort('22');
+      setPort('');
       setProbeOk('');
       await reloadNodes();
       void refreshMesh();
@@ -214,7 +214,7 @@ export default function SshModal({ close, onNotice }: { close: () => void; onNot
           </label>
           <label class="field">
             <span>{t('sshPort')}</span>
-            <input type="number" min={1} max={65535} value={port} disabled={busy}
+            <input type="number" min={1} max={65535} placeholder="22" value={port} disabled={busy}
               onInput={e => onPortChange(e.currentTarget.value)}/>
           </label>
         </div>
@@ -245,7 +245,7 @@ export default function SshModal({ close, onNotice }: { close: () => void; onNot
         {loading && !nodes.length && <small class="muted">{t('sshLoading')}</small>}
         {!loading && !nodes.length && !listError && <small class="muted">{t('sshEmpty')}</small>}
         {nodes.map(node => {
-          const target = `${node.user ? node.user + '@' : ''}${node.host}:${node.port}`;
+          const target = `${node.user ? node.user + '@' : ''}${node.host}${node.port == null ? '' : ':' + node.port}`;
           const reconnecting = busyAction === 'reconnect:' + node.id;
           const removing = busyAction === 'remove:' + node.id;
           return <div key={node.id} class="ssh-node">
