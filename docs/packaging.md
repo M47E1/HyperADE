@@ -1,7 +1,7 @@
 # HyperADE packages
 
 For the one-line commands see the [quickstart](../README.md#30-second-quickstart).
-The v1.0.0 build prepares eight application packages. Check the actual tag on
+Each release build prepares eight application packages. Check the actual tag on
 [Releases](https://github.com/M47E1/HyperADE/releases/latest) before downloading. For tag `vX.Y.Z`:
 
 | Package | Standard | Commercial |
@@ -13,8 +13,10 @@ The v1.0.0 build prepares eight application packages. Check the actual tag on
 HyperADE source is MIT-licensed. Standard includes 28 non-commercial sprites.
 `-commercial` builds disable sprite loading and exclude those sprites. Keep the
 [third-party notices](../THIRD_PARTY_NOTICES.md) and bundled runtime licenses intact.
-The **Lite ZIP must be < 2.5 MiB** (2,621,440 bytes); the extracted Lite folder
-has a separate **< 6 MiB** check (6,291,456 bytes). Lite does not include Python or .NET.
+In v1.0.1+, each Windows Lite ZIP (Standard or Commercial) must be **< 3.00 MiB**
+(3,145,728 bytes). The v1.0.0 limit was **< 2.5 MiB** (2,621,440 bytes).
+The extracted Lite folder has a separate **< 6 MiB** check (6,291,456 bytes).
+Lite does not include Python or .NET.
 macOS and Linux ship the CLI + PWA, not native desktop shells. Native shells
 are deferred to v1.1; community contributions are welcome. The maintained UI
 languages are Simplified Chinese (`zh-CN`) and English (`en`) only.
@@ -68,6 +70,26 @@ entry or a mismatch. Use `Get-FileHash -Algorithm SHA256 -LiteralPath <file>` on
   or disagrees with the files, install a verified package in a fresh folder rather than guessing.
 
 ### Optional crypto
+
+For Web Push or LAN AEAD v2 in v1.0.1+, install `cryptography>=42,<45` in a
+private virtual environment for the Hub:
+
+- **`install.sh`, Homebrew or portable installs:** Run `hyperade crypto enable`,
+  then verify with `hyperade crypto status`.
+- **Windows ZIP or Setup:** These packages do not include a `hyperade` CLI
+  wrapper, and `HyperADEShell.exe` does not accept `crypto` subcommands.
+  From a source checkout matching the installed version, use Python 3.10+
+  with `venv` support to run `python scripts/hyperade.py crypto enable` and
+  then `python scripts/hyperade.py crypto status` before starting `HyperADEShell.exe`.
+
+`HyperADEShell.exe`, the `install.sh` and Homebrew launchers, `hyperade up`
+and `hyperade hub` automatically start the **Hub** in the verified environment
+with `-I -B`. Without crypto enabled, Lite defaults to `-I -S -B`.
+
+LAN Mesh requires `cryptography` on both ends. A **standalone Node**
+(`hyperade node`) does not load the Hub's private environment. Install
+`hyperade[crypto]` in the Node's own Python environment and start the Node
+as described in [the Node Agent guide](../packages/node-agent/README.md).
 
 In v1.0.0, `HyperADEShell.exe`, the `install.sh` and Homebrew wrappers, and the
 launchers and services created by `hyperade desktop` start Python with `-I -S -B`.

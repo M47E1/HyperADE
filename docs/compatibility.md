@@ -42,9 +42,13 @@ v1 readers can consume.
 
 ## Runtime and distribution
 
-The core keeps `dependencies = []`. Lite runs on Python 3.10+ with `python -S`;
-the [Lite ZIP](packaging.md) must be **< 2.5 MiB** (2,621,440 bytes), excluding
-system runtimes. `hyperade[crypto]` (`cryptography>=42,<45`) is optional. For a
+The core keeps `dependencies = []`. Lite runs on Python 3.10+ with `python -S`
+by default. The Windows [Lite ZIP](packaging.md) excludes system runtimes and
+must be **< 3.00 MiB** (3,145,728 bytes) in v1.0.1+, up from **< 2.5 MiB** in v1.0.0.
+The offline Python portable ZIP has a separate **< 2.5 MiB** budget
+(2,621,440 bytes), checked by `scripts/bench_baseline.py`.
+
+[`hyperade[crypto]`](packaging.md#optional-crypto) (`cryptography>=42,<45`) is optional. For a
 mixed deployment, upgrade Nodes first, then the Hub, before enabling enhanced features.
 Stop the services and back up the complete data directories before upgrading.
 Never downgrade in place against a shared or migrated directory. Restore the
@@ -72,11 +76,14 @@ python -B -S -X utf8 scripts/bench_baseline.py --check
 
 The benchmark uses a fresh store and demo Gateway, then indexes 1,000 tasks and
 10,000 bilingual messages in a separate store. It runs ten rounds of English,
-Chinese and mixed queries. Only wrong row counts, zero total hits or a ZIP at
-or above the Lite limit fail the gate. Timings are observations. Entry JS and
-CSS (gzip level 6, static imports only) have a warning-only 61,440-byte budget.
+Chinese and mixed queries. Timings are observations. Entry JS and CSS
+(gzip level 6, static imports only) have a warning-only 61,440-byte budget.
 
-`lite_zip_bytes` measures the Python portable ZIP, not a Windows shell build.
+`scripts/bench_baseline.py --check` enforces three requirements: correct row
+counts, nonzero total hits and `lite_zip_bytes` **< 2.5 MiB** (2,621,440 bytes).
+`lite_zip_bytes` measures the offline Python portable ZIP (`HyperADE-portable.zip`).
+The Windows Lite ZIP has a separate **< 3.00 MiB** release gate in v1.0.1+.
+
 Use `--web-dist DIR` to supply a built UI; otherwise the script packages
 `packages/web-ui/dist` if it contains `index.html`, or `demo-web` if not.
 With no UI build, the entry size is `null` (`skipped_no_dist`), not zero.
