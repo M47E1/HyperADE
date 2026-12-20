@@ -1,12 +1,12 @@
-import { t, type Locale, withScope } from '../i18n';
+import { t, type Key, type Locale, withScope } from '../i18n';
 import { lazy, Suspense } from 'preact/compat';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { errorText, writeTheme } from '../api';
 import { uploadTheme } from '../routeApi';
-import { AgentIcon, CheckIcon, Files, UploadIcon } from '../openIcons';
+import { CheckIcon, Files, UploadIcon } from '../openIcons';
 import { isNative } from '../native';
 import { getState, mutateTheme, useStore } from '../state';
-import { commercial, presets, settingsSectionFromHash, spriteFamily, spriteModels, spriteUrl } from '../types';
+import { commercial, presets, settingsSectionFromHash, spriteFamily, spriteUrl } from '../types';
 import type { Preset, SettingsSection, SpriteMood, ThemeConfig, ThemeUploadKind } from '../types';
 import type { SetupActions } from '../App';
 import { NodeIcon, Notice, PageHeading, themeAsset } from '../ui';
@@ -14,11 +14,12 @@ import { Emblem } from '../hud';
 import { Smartphone } from '../IconsExtra';
 import { SetupPanel } from './SetupPanel';
 import { NotifyPanel } from './NotifyPanel';
-import { DesktopPreferences } from './DesktopPreferences';
+import { ComposerSettings, DesktopPreferences } from './DesktopPreferences';
 import { autoCheckUpdates, saveAutoCheckUpdates } from '../updatePreferences';
 import './theme.css';
 
 const QrModal = lazy(() => withScope('modals', import('./QrModal')));
+const SshModal = lazy(() => withScope('modals', import('./SshModal')));
 const ComputeModal = lazy(() => withScope('modals', import('./ComputeModal')));
 const ExtensionsHub = lazy(() => import('./ExtensionsHub'));
 const choices = Object.keys(presets) as Preset[];
@@ -57,6 +58,7 @@ export default function ThemeView({ onAddCompute, onOpenColab, onAddPeripheral, 
   const demo = useStore(state => state.demo);
   const ready = useStore(state => Boolean(state.mesh));
   const localSetup = useStore(state => state.mesh?.local_setup === true);
+  const switching = useStore(state => state.switching);
   const canCheckUpdate = useStore(state => state.mesh?.can_check_update === true);
   const readError = useStore(state => state.themeError);
   const epoch = useStore(state => state.epoch);
@@ -64,12 +66,12 @@ export default function ThemeView({ onAddCompute, onOpenColab, onAddPeripheral, 
   const [wall, setWall] = useState<Preset | 'global'>('global');
   const [busy, setBusy] = useState(false);
   const [qrOpen, setQrOpen] = useState(false);
+  const [sshOpen, setSshOpen] = useState(false);
   const [computeNode, setComputeNode] = useState('');
   const [section, setSection] = useState(() => settingsSectionFromHash(location.hash));
-  const [notice, setNotice] = useState('');
-  const [error, setError] = useState('');
+  const [feedback, setFeedback] = useState<{ section: SettingsSection; key?: Key; message?: string; error?: boolean }>();
   const [autoUpdate, setAutoUpdate] = useState(autoCheckUpdates);
-  const [updatePreferenceError, setUpdatePreferenceError] = useState(false);
+  const [updateSaved, setUpdateSaved] = useState<boolean>();
   const [mcpMode, setMcpMode] = useState<McpMode>('portable');
   const [mcpCopy, setMcpCopy] = useState('');
   const mcpCopySeq = useRef(0);
@@ -77,8 +79,8 @@ export default function ThemeView({ onAddCompute, onOpenColab, onAddPeripheral, 
   mcpModeRef.current = mcpMode;
   const mcpConfig = mcpConfigs[mcpMode];
   const node = nodes.find(node => node.id === selected) ?? nodes[0];
-  const disabled = !ready || busy;
-  const canAdd = ready && localSetup && !demo;
+  const disabled = !ready || switching || busy;
+  const canAdd = ready && localSetup && !demo && !switching;
   const computeNodes = nodes.filter(node => node.compute || (node.kind === 'ephemeral' && node.capabilities?.compute));
   const wallpaper = themeAsset(wall === 'global' ? theme.wallpaper_url : theme.wallpapers?.[wall]);
 
@@ -88,18 +90,25 @@ export default function ThemeView({ onAddCompute, onOpenColab, onAddPeripheral, 
     return () => { mcpCopySeq.current += 1; window.removeEventListener('hashchange', sync); };
   }, []);
 
-  async function change(operation: () => Promise<Partial<ThemeConfig>>, message: string) {
+  useEffect(() => {
+    setSshOpen(false);
+    setFeedback(undefined);
+  }, [canAdd, epoch]);
+
+  async function change(operation: () => Promise<Partial<ThemeConfig>>, message: Key) {
     if (disabled) return;
-    setBusy(true); setNotice(''); setError('');
+    setBusy(true);
+    setFeedback({ section, key: section === 'general' ? 'savingSettings' : 'savingTheme' });
     try {
       await mutateTheme(epoch, operation);
-      if (getState().epoch === epoch) setNotice(message);
-    } catch (error) { setError(errorText(error)); }
-    finally { setBusy(false); }
+      if (getState().epoch === epoch) setFeedback({ section, key: message });
+    } catch (error) {
+      if (getState().epoch === epoch) setFeedback({ section, error: true, message: errorText(error) });
+    } finally { setBusy(false); }
   }
 
   function save(patch: Partial<ThemeConfig>) {
-    void change(() => writeTheme(patch), t('savedTheme'));
+    void change(() => writeTheme(patch), section === 'general' ? 'savedSettings' : 'savedTheme');
   }
 
   async function copyMcp() {
@@ -119,7 +128,7 @@ export default function ThemeView({ onAddCompute, onOpenColab, onAddPeripheral, 
       const value = await uploadTheme(kind, file, nodeId);
       if (value.ok !== true || !value.theme || !themeAsset(value.url)) throw new Error(t('uploadError'));
       return value.theme;
-    }, t('uploaded'));
+    }, 'uploaded');
   }
 
   return <section class="theme-page stack" aria-label={t('settingsCenter')}>
@@ -129,6 +138,8 @@ export default function ThemeView({ onAddCompute, onOpenColab, onAddPeripheral, 
         {settingsNav.map(([id, label]) => <a key={id} href={`#settings/${id}`} aria-current={section === id ? 'page' : undefined}>{label}</a>)}
       </nav>
       <div class="settings-content stack">
+    {(section === 'general' || section === 'appearance') && readError && <Notice error>{readError}</Notice>}
+    {feedback?.section === section && <Notice error={!!feedback.error}>{feedback.key ? t(feedback.key) : feedback.message}</Notice>}
     {section === 'general' && <>
       <section class="panel stack">
         <h2>{t('general')}</h2>
@@ -144,13 +155,14 @@ export default function ThemeView({ onAddCompute, onOpenColab, onAddPeripheral, 
           <option value="topology">{t('topology')}</option>
           <option value="commander">{t('commander')}</option>
         </select></label>
-        {error && <Notice error>{error}</Notice>}
         <p class="muted">{demo ? t('demoSession') : ready ? t('gatewayConnected') : t('gatewayWaiting')}</p>
         <div class="row wrap">
-        <button type="button" onClick={() => setQrOpen(true)}><Smartphone size={14}/>{t('phone')}</button>
+          <button type="button" onClick={() => setQrOpen(true)}><Smartphone size={14}/>{t('phone')}</button>
           {canAdd && onOpenPair && <button type="button" onClick={onOpenPair}>{t('pairHosts')}</button>}
+          {canAdd && <button type="button" onClick={() => setSshOpen(true)}>{t('manageSsh')}</button>}
         </div>
       </section>
+      {canAdd && <ComposerSettings key={epoch}/>}
       {isNative() && <DesktopPreferences/>}
       {canCheckUpdate && <section class="panel stack">
         <h2>{t('updates')}</h2>
@@ -159,10 +171,10 @@ export default function ThemeView({ onAddCompute, onOpenColab, onAddPeripheral, 
           const saved = saveAutoCheckUpdates(next);
           if (saved) setAutoUpdate(next);
           else event.currentTarget.checked = autoUpdate;
-          setUpdatePreferenceError(!saved);
+          setUpdateSaved(saved);
         }}/>{t('autoUpdates')}</label>
         <small class="muted">{t('updateHint')}</small>
-        {updatePreferenceError && <Notice error>{t('storageError')}</Notice>}
+        {updateSaved !== undefined && <Notice error={!updateSaved}>{t(updateSaved ? 'savedSettings' : 'storageError')}</Notice>}
       </section>}
       <NotifyPanel demo={demo} ready={ready}/>
       <section class="panel stack">
@@ -202,10 +214,6 @@ export default function ThemeView({ onAddCompute, onOpenColab, onAddPeripheral, 
       </div>)}
     </section>}
     {section === 'appearance' && <>
-    {readError && <Notice error>{readError}</Notice>}
-    {error && <Notice error>{error}</Notice>}
-    {notice && <Notice>{notice}</Notice>}
-    {busy && <Notice>{t('savingTheme')}</Notice>}
     <section class="panel stack">
       <h2>{t('presets')}</h2>
       <div class="preset-grid">
@@ -226,12 +234,8 @@ export default function ThemeView({ onAddCompute, onOpenColab, onAddPeripheral, 
         {commercial ? <Notice>{t('commercial')}</Notice> : <>
         <div class="sprite-preview"><Portrait theme={theme}/></div>
         <p class="muted">{t('standardPortraits')}<a href="/theme/sprites/LICENSE.md">{t('license')}</a></p>
-        <label class="row toggle-label"><input type="checkbox" checked={theme.sprite_enabled} disabled={disabled || commercial}
+        <label class="row toggle-label"><input type="checkbox" checked={theme.sprite_enabled} disabled={disabled}
           onChange={event => save({ sprite_enabled: event.currentTarget.checked })}/>{t('showPortrait')}</label>
-        <div class="row wrap" role="group" aria-label={t('character')}>
-          {spriteModels.map(id => <button type="button" key={id} class="pill" aria-pressed={theme.sprite_model === id}
-            disabled={disabled} onClick={() => save({ sprite_model: id })}><AgentIcon id={id}/>{spriteFamily(id)[0].toUpperCase()}</button>)}
-        </div>
         <label class="field"><span>{t('status')}</span><select disabled={disabled} value={theme.sprite_mood}
           onChange={event => save({ sprite_mood: event.currentTarget.value as SpriteMood })}>
           <option value="idle">{t('rest')}</option><option value="focus">{t('focus')}</option><option value="happy">{t('happy')}</option>
@@ -278,7 +282,7 @@ export default function ThemeView({ onAddCompute, onOpenColab, onAddPeripheral, 
               const next = await writeTheme({ node_icons: icons });
               if (next.node_icons?.[node.id]) throw new Error(t('discoveredIcon'));
               return next;
-            }, t('iconCleared'));
+            }, 'iconCleared');
           }}>{t('clearIcon')}</button>
         </div>
       </section>
@@ -293,6 +297,8 @@ export default function ThemeView({ onAddCompute, onOpenColab, onAddPeripheral, 
       </div>
     </div>
     {qrOpen && <Suspense fallback={null}><QrModal close={() => setQrOpen(false)}/></Suspense>}
+    {canAdd && sshOpen && <Suspense fallback={null}><SshModal close={() => setSshOpen(false)}
+      onNotice={message => setFeedback({ section: 'general', message })}/></Suspense>}
     {computeNode && <Suspense fallback={null}><ComputeModal nodeId={computeNode} close={() => setComputeNode('')}/></Suspense>}
   </section>;
 }

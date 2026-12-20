@@ -14,7 +14,7 @@ import {
 } from '../drop';
 import { getState, nodeAvailability, nodeIsOnline, selectCommander, selectDrop, useStore } from '../state';
 import { formatTtl, isEphemeralNode, transportBadge } from '../fleetSeats';
-import type { DropClip, DropRecent, DropShare } from '../types';
+import type { DropClip, DropRecent, DropShare, MeshNode } from '../types';
 import { Notice, themeAsset } from '../uiCore';
 import { useMedia } from '../kit';
 import { Activity, Send, ShieldCheck, X } from '../icons';
@@ -103,6 +103,7 @@ function RateSpark({ values }: { values: number[] }) {
 
 type RecordMode = 'sent' | 'directory' | 'outbox';
 type FileRecord = { id: string; name: string; size: number; time: number; node?: string; nodeId: string };
+const acceptsMedia = (a: MeshNode['adapters'][number]) => a.online !== false && a.capabilities?.media !== false;
 export function dropRecordRows(mode: RecordMode, sent: FileRecord[], directory: FileRecord[], query: string) {
   if (mode === 'outbox') return [];
   const filter = query.trim().toLocaleLowerCase();
@@ -128,15 +129,18 @@ type DropPanelProps = { epoch: number; disabled: boolean; revision: number };
 function QuickClips({ epoch, disabled, revision }: DropPanelProps) {
   const [open, setOpen] = useState(false);
   const [items, setItems] = useState<DropClip[]>([]);
+  const seen = useRef(new Set<string>());
   const [text, setText] = useState('');
   const [busy, setBusy] = useState(false);
   const [copied, setCopied] = useState('');
   const [error, setError] = useState('');
   const [refresh, setRefresh] = useState(0);
   const tooLarge = clipTooLarge(text);
+  const clips = liveClips(items);
+  const unread = open ? 0 : clips.filter(item => !seen.current.has(item.id)).length;
 
   useEffect(() => {
-    if (!open || disabled) { setItems([]); return; }
+    if (disabled) { setItems([]); seen.current.clear(); return; }
     const stop = watchDropList(readClips, setItems, setError);
     const unsubscribe = watchDropUpdates('drop.clip_added', 'hub', id => {
       stop();
@@ -144,12 +148,16 @@ function QuickClips({ epoch, disabled, revision }: DropPanelProps) {
       setRefresh(v => v + 1);
     });
     return () => { unsubscribe(); stop(); };
-  }, [open, disabled, revision, refresh]);
+  }, [disabled, revision, refresh]);
+
+  useEffect(() => {
+    if (open) seen.current = new Set(items.map(item => item.id));
+  }, [open, items]);
 
   useEffect(() => {
     if (!items.length) return;
     const expires = Math.min(...items.map(item => item.expires_at)) * 1000;
-    const timer = setTimeout(() => setItems(liveClips), Math.ceil(expires - Date.now()));
+    const timer = setTimeout(() => setItems(liveClips), Math.max(0, Math.ceil(expires - Date.now())));
     return () => clearTimeout(timer);
   }, [items]);
 
@@ -161,6 +169,7 @@ function QuickClips({ epoch, disabled, revision }: DropPanelProps) {
 
   async function save(id?: string) {
     if (disabled || busy) return;
+    if (id && !window.confirm(t('clipDeleteConfirm'))) return;
     setBusy(true); setError('');
     try {
       if (id) {
@@ -177,7 +186,9 @@ function QuickClips({ epoch, disabled, revision }: DropPanelProps) {
   }
 
   return <details class="drop-clips" onToggle={e => setOpen(e.currentTarget.open)}>
-    <summary>{t('quickClips')}</summary>
+    <summary>{t('quickClips')} {!disabled && <span class="badge" aria-live="polite">
+      {t('clipCount', { count: clips.length })}{unread > 0 && ' · ' + t('clipUnread', { count: unread })}
+    </span>}</summary>
     {open && <div class="stack">
       <form class="row" onSubmit={e => { e.preventDefault(); void save(); }}>
         <textarea rows={2} value={text} disabled={disabled || busy} aria-label={t('quickClips')}
@@ -185,7 +196,7 @@ function QuickClips({ epoch, disabled, revision }: DropPanelProps) {
         <button class="airlock-btn" type="submit" disabled={disabled || busy || !text.trim() || tooLarge}>{t('send')}</button>
       </form>
       {(error || tooLarge) && <Notice error>{tooLarge ? t('clipLimit') : error}</Notice>}
-      <ul class="stack">{liveClips(items).map(item => <li class="row" key={item.id}>
+      <ul class="stack">{clips.map(item => <li class="row" key={item.id}>
         <pre>{item.text}</pre>
         <button type="button" class="airlock-btn" aria-live="polite" onClick={() => {
           setError('');
@@ -257,7 +268,7 @@ function SharedOutbox({ node, query, revision, epoch, disabled, canPush, paired 
       </li>) : !error && <li class="drop-empty">{items ? t('noRecords') : t('readingData')}</li>}
     </ul>
     {qr && rows?.some(item => item.share_id === qr) && <Suspense fallback={<Notice>{t('readingData')}</Notice>}>
-      <DropShareQrModal node={node} id={qr} close={() => setQr('')}/>
+      <DropShareQrModal key={qr} node={node} id={qr} copy={copyText} close={() => setQr('')}/>
     </Suspense>}
   </>;
 }
@@ -298,28 +309,52 @@ export default function DropView() {
   const [query, setQuery] = useState('');
   const [searchOpen, setSearchOpen] = useState(false);
   const [openRow, setOpenRow] = useState<string | null>(null);
-  const [handoffTarget, setHandoffTarget] = useState('');
+  const [handoff, setHandoff] = useState<{ node: string; adapter?: string }>();
+  const commander = useStore(state => state.selection);
   const [handoffBusy, setHandoffBusy] = useState('');
   const [rates, setRates] = useState<number[]>(() => Array(16).fill(0));
   const sending = jobs.find(row => row.stage === 'sending');
   const speed = sending?.speed ?? 0;
-  useEffect(() => { setRates(Array(16).fill(0)); }, [epoch]);
+  useEffect(() => { setRates(Array(16).fill(0)); setHandoff(undefined); }, [epoch]);
   useEffect(() => { setRates(rows => [...rows.slice(-15), speed]); }, [sending?.id, sending?.sent, speed]);
 
   const delivered = jobs.flatMap(row => row.receipt ? [{ id: `receipt/${row.id}`, name: row.receipt.name,
     size: row.receipt.size, time: row.receipt.saved_at, node: row.nodeName, nodeId: row.node }] : []);
   const directory = (recent?.files ?? []).map(file => ({ ...file, id: `file/${selected}/${file.name}`, time: file.mtime, node: node?.name, nodeId: selected }));
   const receipts = dropRecordRows(recordMode, delivered, directory, query);
-  const agentNodes = nodes.filter(row => row.online !== false && row.adapters.some(a => a.online !== false && a.capabilities?.media !== false));
-  const chosenTarget = agentNodes.find(row => row.id === handoffTarget) ?? agentNodes.find(row => row.id === selected) ?? agentNodes[0];
-  const chosenAdapter = chosenTarget?.adapters.find(a => a.online !== false && a.capabilities?.media !== false);
+  const agentNodes = nodes.filter(row => row.online !== false).map(row => ({
+    ...row, adapters: row.adapters.filter(acceptsMedia),
+  })).filter(row => row.adapters.length);
+  const chosenTarget = handoff ? agentNodes.find(row => row.id === handoff.node)
+    : agentNodes.find(row => row.id === selected) ?? agentNodes[0];
+  const engines = chosenTarget?.adapters ?? [];
+  // Never silently reroute an explicit choice if an engine goes offline.
+  const chosenAdapter = handoff?.adapter ? engines.find(a => a.id === handoff.adapter)
+    : engines.length === 1 ? engines[0] : engines.find(a => chosenTarget?.id === commander?.node && a.id === commander?.adapter);
+  const handoffDisabled = disabled || Boolean(handoffBusy);
+  const handoffControls = recordMode === 'directory' && agentNodes.length > 0 && <>
+    {(agentNodes.length > 1 || chosenTarget?.id !== selected) && <select aria-label={t('handoffNode')} value={chosenTarget?.id ?? ''}
+      disabled={handoffDisabled} onChange={e => setHandoff({ node: e.currentTarget.value })}>
+      {!chosenTarget && <option value="" disabled>{t('handoffNode')}</option>}
+      {agentNodes.map(r => <option key={r.id} value={r.id}>{r.name}</option>)}
+    </select>}
+    {chosenTarget && <select aria-label={t('handoffEngine')} value={chosenAdapter?.id ?? ''}
+      disabled={handoffDisabled} onChange={e => setHandoff({ node: chosenTarget.id, adapter: e.currentTarget.value })}>
+      {!chosenAdapter && <option value="" disabled>{t('handoffEngine')}</option>}
+      {engines.map(a => <option key={a.id} value={a.id}>{a.id}</option>)}
+    </select>}
+  </>;
 
   async function sendToCommander(row: FileRecord) {
     const srcId = row.nodeId || selected;
-    if (disabled || !srcId || !chosenTarget || !chosenAdapter || handoffBusy) return;
+    if (handoffDisabled || !srcId || !chosenTarget || !chosenAdapter || row.size > MAX_MEDIA_SIZE) return;
+    const available = () => getState().nodes.some(n => n.id === chosenTarget.id && n.online !== false &&
+      n.adapters.some(a => a.id === chosenAdapter.id && acceptsMedia(a)));
     setHandoffBusy(row.id); setError('');
     try {
+      if (!available()) throw new Error(t('unavailableReceiver'));
       const saved = await dropWrite(epoch, () => handoffDrop({ source_node_id: srcId, target_node_id: chosenTarget.id, filename: row.name }));
+      if (saved.target_node_id !== chosenTarget.id || !available()) throw new Error(t('unavailableReceiver'));
       queueHandoff({ targetNode: saved.target_node_id, targetAdapter: chosenAdapter.id, media_id: saved.media_id, name: saved.name, size: saved.size, mime: saved.mime, mode: saved.mode });
       selectCommander({ node: chosenTarget.id, adapter: chosenAdapter.id, workspace: '', thread: '' });
       location.hash = '#commander';
@@ -463,16 +498,14 @@ export default function DropView() {
           {tabs}
           {recordMode !== 'sent' && refreshRecords}
         </div>
-        {recordMode === 'directory' && agentNodes.length > 1 && <div class="mobile-handoff-bar">
+        {handoffControls && <div class="mobile-handoff-bar row wrap">
           <small>{t('handoffTo')}</small>
-          <select aria-label={t('handoffNode')} value={chosenTarget?.id ?? ''} onChange={e => setHandoffTarget(e.currentTarget.value)}>
-            {agentNodes.map(r => <option key={r.id} value={r.id}>{r.name}</option>)}
-          </select>
+          {handoffControls}
         </div>}
         {outbox || (mobileRows.length ? <ul class="transfer-files">{mobileRows.map(r => <li key={r.id}>
           <FileMark name={r.name}/>
           <div><strong>{r.name}</strong><small>{formatSize(r.size)} · {r.node || node?.name || '—'} · {new Date(r.time * 1000).toLocaleTimeString(language)}</small></div>
-          {recordMode === 'directory' && chosenTarget && r.size <= MAX_MEDIA_SIZE && <button type="button" class="war-mini-btn" disabled={disabled || Boolean(handoffBusy)}
+          {recordMode === 'directory' && chosenTarget && r.size <= MAX_MEDIA_SIZE && <button type="button" class="war-mini-btn" disabled={handoffDisabled || !chosenAdapter}
             onClick={() => void sendToCommander(r)}>{handoffBusy === r.id ? t('handingOff') : t('toCmd')}</button>}
         </li>)}</ul> : <div class="drop-empty"><Files size={26}/><span>{recordMode === 'directory' && recentError ? recentError : recordMode === 'directory' && selected && !recent ? t('loadingInbox') : t('noRecords')}</span></div>)}
         {recordMode === 'directory' && recent?.truncated && <Notice>{t('truncatedInbox')}</Notice>}
@@ -660,11 +693,8 @@ export default function DropView() {
                 </div>
                 {open && <div class="log-more">
                   <span><strong>{t('nodePrefix')}</strong>{row.node || node?.name || '—'}</span>
-                  {recordMode === 'directory' && agentNodes.length > 1 && <select aria-label={t('handoffNode')}
-                    value={chosenTarget?.id ?? ''} onChange={e => setHandoffTarget(e.currentTarget.value)}>
-                    {agentNodes.map(r => <option key={r.id} value={r.id}>{r.name}</option>)}
-                  </select>}
-                  {recordMode === 'directory' && chosenTarget && row.size <= MAX_MEDIA_SIZE && <button type="button" disabled={disabled || Boolean(handoffBusy)}
+                  {handoffControls}
+                  {recordMode === 'directory' && chosenTarget && row.size <= MAX_MEDIA_SIZE && <button type="button" disabled={handoffDisabled || !chosenAdapter}
                     onClick={() => void sendToCommander(row)}>{handoffBusy === row.id ? t('handingOff') : t('toCmd')}</button>}
                 </div>}
               </li>;

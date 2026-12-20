@@ -164,6 +164,7 @@ export interface AutomationRun {
 export type AutomationInput = Omit<Automation, 'id' | 'secret' | 'last_triggered_at' | 'created_at' | 'updated_at'>
   & { secret?: string | null };
 
+export const AUTOMATION_MIN_TIMEOUT_S = 10;
 const automations = '/api/automations';
 const rulePath = (id: string) => `${automations}/${segment(id)}`;
 export const webhookPath = (id: string) => '/api/webhooks/' + segment(id);
@@ -194,17 +195,34 @@ async function saveRule(path: string, { secret, ...fields }: Partial<AutomationI
   return { automation: publicRule(automation) };
 }
 
-async function safeAutomationWrite<T>(write: () => Promise<T>) {
+const automationFields = new Set<string>([
+  'name', 'enabled', 'trigger_kind', 'interval_s', 'webhook_mode', 'allow_tunnel', 'target_kind', 'target',
+  'prompt_template', 'cooldown_s', 'max_concurrent', 'max_runs_per_hour', 'timeout_s', 'secret',
+] satisfies (keyof AutomationInput)[]);
+
+function automationValidation(error: ApiError, secret?: string | null) {
+  if (error.status !== 400 && error.status !== 422) return;
+  const data = error.data as Record<string, unknown> | undefined;
+  const field = data?.field;
+  const reason = data?.reason ?? data?.message ?? data?.detail ?? error.detail;
+  if (typeof field !== 'string' || !automationFields.has(field) || typeof reason !== 'string' ||
+    reason.length > 256 || !reason.trim() || /[\r\n\0]/.test(reason)) return;
+  if (typeof secret === 'string' && secret.trim() && reason.includes(secret.trim())) return;
+  return reason.startsWith(field) ? reason : `${field}: ${reason}`;
+}
+
+async function safeAutomationWrite<T>(write: () => Promise<T>, secret?: string | null) {
   try {
     return await write();
   } catch (error) {
-    if (error instanceof ApiError) throw new ApiError(error.status, undefined);
+    // Never propagate the raw body, error code, or a reflected write-only value.
+    if (error instanceof ApiError) throw new ApiError(error.status, automationValidation(error, secret));
     throw new Error(t('requestFailed'));
   }
 }
-export const createAutomation = (input: AutomationInput) => safeAutomationWrite(() => saveRule(automations, input));
+export const createAutomation = (input: AutomationInput) => safeAutomationWrite(() => saveRule(automations, input), input.secret);
 export const updateAutomation = (id: string, input: Partial<AutomationInput>) =>
-  safeAutomationWrite(() => saveRule(rulePath(id), input));
+  safeAutomationWrite(() => saveRule(rulePath(id), input), input.secret);
 export const deleteAutomation = (id: string) =>
   safeAutomationWrite(() => apiFetch<{ ok: true }>(rulePath(id), { method: 'DELETE' }));
 export const listRuns = (id: string, signal?: AbortSignal) =>

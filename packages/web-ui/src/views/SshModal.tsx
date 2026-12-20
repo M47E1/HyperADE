@@ -155,8 +155,9 @@ export default function SshModal({ close, onNotice }: { close: () => void; onNot
 
   async function remove(node: SshNodeEntry) {
     if (busy) return;
-    setListError('');
     const cleanup = Object.hasOwn(cleanupMap, node.id) && cleanupMap[node.id] === true;
+    if (!window.confirm(t(cleanup ? 'sshCleanupConfirm' : 'sshRemoveConfirm', { name: node.name, host: node.host }))) return;
+    setListError('');
     setBusyAction('remove:' + node.id);
     try {
       await removeSshNode(node.id, cleanup);

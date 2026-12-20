@@ -165,7 +165,11 @@ export function NotifyPanel({ demo, ready }: { demo: boolean; ready: boolean }) 
             <small>{String(ch.config.type || ch.config.channel || 'channel')} {t('hidden')}</small></div>
           <div class="row wrap">
             <button type="button" disabled={disabled} onClick={() => void runTest(ch.id)}>{t('sendTest')}</button>
-            <button type="button" disabled={disabled} onClick={() => void save({ remove_channel_id: ch.id }, t('channelRemoved'))}>{t('remove')}</button>
+            <button type="button" disabled={disabled} onClick={() => {
+              if (window.confirm(t('channelRemoveConfirm', { name: ch.label || ch.id }))) {
+                void save({ remove_channel_id: ch.id }, t('channelRemoved'));
+              }
+            }}>{t('remove')}</button>
           </div>
         </div>)}
       </div> : <p class="muted">{t('noChannels')}</p>}

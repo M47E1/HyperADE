@@ -52,9 +52,12 @@ function initialFormState(schema: readonly ExtensionConfigField[], rawValues: Re
     if (field.type === 'secret') {
       values[key] = '';
       secretConfigured[key] = configuredFlag(rawValues[key]) === true;
-    } else {
-      values[key] = fieldValue(field, Object.hasOwn(rawValues, key) ? rawValues[key] : field.default);
-    }
+    } else if (Object.hasOwn(rawValues, key)) {
+      values[key] = fieldValue(field, rawValues[key]);
+    } else if (field.type === 'boolean' && !field.required && field.default !== true) {
+      // An absent switch is not an explicit opt-out. Keep it mixed in both preflight and save.
+      values[key] = undefined;
+    } else values[key] = fieldValue(field, field.default);
   }
   return { values, secretConfigured };
 }

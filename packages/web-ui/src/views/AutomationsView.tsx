@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'preact/hooks';
 import { errorText } from '../api';
 import { language, t } from '../i18n';
 import {
-  createAutomation, deleteAutomation, listAutomations, listRuns, parseTarget, updateAutomation, webhookPath,
+  AUTOMATION_MIN_TIMEOUT_S, createAutomation, deleteAutomation, listAutomations, listRuns, parseTarget, updateAutomation, webhookPath,
   type Automation, type AutomationInput, type AutomationRun,
 } from '../roomApi';
 import { beginWrite, getState, useStore } from '../state';
@@ -54,10 +54,12 @@ function History({ id, revision }: { id: string; revision: number }) {
   </details>;
 }
 
-const limits = ['cooldown_s', 'max_concurrent', 'max_runs_per_hour', 'timeout_s'] as const;
+const limits = [
+  ['cooldown_s', 0], ['max_concurrent', 1], ['max_runs_per_hour', 1], ['timeout_s', AUTOMATION_MIN_TIMEOUT_S],
+] as const;
 
 function RuleEditor({ rule, disabled, error, save, close }: {
-  rule?: Automation; disabled: boolean; error: string; save: (input: AutomationInput) => void; close: () => void;
+  rule?: Automation; disabled: boolean; error: string; save: (input: AutomationInput) => Promise<boolean>; close: () => void;
 }) {
   const [name, setName] = useState(rule?.name ?? '');
   const [enabled, setEnabled] = useState(rule?.enabled ?? false);
@@ -80,20 +82,23 @@ function RuleEditor({ rule, disabled, error, save, close }: {
   const webhook = trigger === 'webhook';
   const targetText = targets[kind];
   const target = parseTarget(targetText);
+  const timeout = Number(values.timeout_s);
+  const validTimeout = Number.isSafeInteger(timeout) && timeout >= AUTOMATION_MIN_TIMEOUT_S;
+  const canSave = !disabled && !!target && !!name.trim() && !!prompt.trim() && validTimeout;
   return <Modal title={t(rule ? 'autoEdit' : 'autoCreate')} busy={disabled} close={close}>
-    <form class="room-ui" onSubmit={e => {
+    <form class="room-ui" onSubmit={async e => {
       e.preventDefault();
-      if (disabled || !target || !name.trim() || !prompt.trim()) return;
-      const key = secret.current?.value;
-      if (secret.current) secret.current.value = '';
-      save({
+      if (!canSave || !target) return;
+      const field = secret.current;
+      const saved = await save({
         name: name.trim(), enabled, trigger_kind: trigger,
         interval_s: webhook ? null : Number(interval), webhook_mode: webhook ? mode : null,
         allow_tunnel: webhook && tunnel, target_kind: kind, target, prompt_template: prompt,
         cooldown_s: Number(values.cooldown_s), max_concurrent: Number(values.max_concurrent),
-        max_runs_per_hour: Number(values.max_runs_per_hour), timeout_s: Number(values.timeout_s),
-        secret: clear ? null : key,
+        max_runs_per_hour: Number(values.max_runs_per_hour), timeout_s: timeout,
+        secret: clear ? null : field?.value,
       });
+      if (saved && field) field.value = '';
     }}>
       <fieldset disabled={disabled} class="room-form stack">
         <label class="field"><span>{t('autoName')}</span>
@@ -138,24 +143,22 @@ function RuleEditor({ rule, disabled, error, save, close }: {
           <textarea rows={3} required value={prompt} onInput={e => setPrompt(e.currentTarget.value)}/>
         </label>
         <div class="room-fields">
-          {limits.map(key => <label key={key} class="field"><span>{t(`autoLimit_${key}`)}</span>
-            <input type="number" required min={key === 'cooldown_s' ? 0 : 1} step={1} value={values[key]}
+          {limits.map(([key, min]) => <label key={key} class="field"><span>{t(`autoLimit_${key}`)}</span>
+            <input type="number" required min={min} step={1} value={values[key]} aria-invalid={key === 'timeout_s' && !validTimeout}
               onInput={e => setValues({ ...values, [key]: e.currentTarget.value })}/>
           </label>)}
         </div>
+        {!validTimeout && <Notice error>{t('autoLimit_timeout_s')} ≥ {AUTOMATION_MIN_TIMEOUT_S}</Notice>}
         <label class="field"><span>{t('autoSecret')}</span>
           <input ref={secret} type="password" autoComplete="new-password" disabled={clear}
             placeholder={rule ? t('autoKeep') : undefined}/>
         </label>
         {rule?.secret.configured && <label class="row">
-          <input type="checkbox" checked={clear} onChange={e => {
-            if (secret.current) secret.current.value = '';
-            setClear(e.currentTarget.checked);
-          }}/>{t('autoClear')}
+          <input type="checkbox" checked={clear} onChange={e => setClear(e.currentTarget.checked)}/>{t('autoClear')}
         </label>}
         {error && <Notice error>{error}</Notice>}
         <div class="row wrap">
-          <button class="primary" type="submit" disabled={!target || !name.trim() || !prompt.trim()}>{t('autoSave')}</button>
+          <button class="primary" type="submit" disabled={!canSave}>{t('autoSave')}{disabled && '…'}</button>
           <button type="button" onClick={close}>{t('cancel')}</button>
         </div>
       </fieldset>
@@ -173,26 +176,44 @@ export default function AutomationsView() {
   const [editor, setEditor] = useState<Automation | 'new'>();
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const [notice, setNotice] = useState('');
   const [revision, setRevision] = useState(0);
-  const disabled = demo || !ready || !local || busy;
+  const available = !demo && ready && local;
+  const disabled = !available || busy || refreshing;
 
   useEffect(() => {
-    if (disabled) return;
+    setRules(undefined); setEditor(undefined); setError(''); setNotice(''); setRefreshing(false);
+  }, [epoch, available]);
+
+  useEffect(() => {
+    if (!available || busy || editor) return;
     const controller = new AbortController();
     const { signal } = controller;
     void listAutomations(signal).then(result => {
-      if (!signal.aborted) setRules(result.automations);
-    }).catch(err => { if (!signal.aborted) setError(errorText(err)); });
+      if (signal.aborted) return;
+      setRules(result.automations);
+      if (refreshing) setNotice(t('roomRefresh') + ' · ' + t('autoRun_ok'));
+    }).catch(err => { if (!signal.aborted) setError(errorText(err)); })
+      .finally(() => { if (!signal.aborted) setRefreshing(false); });
     return () => controller.abort();
-  }, [disabled, revision, recovery]);
+  }, [available, busy, editor, revision, recovery, epoch]);
 
-  async function write(operation: () => Promise<{ automation: Automation } | { removed: string }>) {
-    if (disabled || getState().demo || getState().mesh?.can_check_update !== true) return;
+  async function write(
+    operation: () => Promise<{ automation: Automation } | { removed: string }>,
+    action: 'autoSave' | 'autoEnabled' | 'autoDisabled' | 'roomDelete' = 'autoSave',
+  ) {
+    const live = () => {
+      const state = getState();
+      return state.epoch === epoch && !state.switching && !state.demo && state.mesh?.can_check_update === true;
+    };
+    if (disabled || !live()) return false;
     let end;
-    setBusy(true); setError('');
+    setBusy(true); setError(''); setNotice(t(action) + '…');
     try {
       end = beginWrite(epoch);
       const result = await operation();
+      if (!live()) return false;
       setRules(rows => {
         if ('removed' in result) return rows?.filter(row => row.id !== result.removed);
         const saved = result.automation;
@@ -201,21 +222,29 @@ export default function AutomationsView() {
           : [saved, ...rows ?? []];
       });
       setEditor(undefined);
+      setNotice(t(action) + ' · ' + t('autoRun_ok'));
       setRevision(n => n + 1);
-    } catch (err) { setError(errorText(err)); }
-    finally { end?.(); setBusy(false); }
+      return true;
+    } catch (err) {
+      setNotice('');
+      if (live()) setError(errorText(err));
+      return false;
+    } finally { end?.(); setBusy(false); }
   }
 
   return <section class="room-ui stack" aria-label={t('automations')}>
     <header class="panel row spread wrap">
       <h1>{t('automations')}</h1>
       <div class="row wrap">
-        <button disabled={disabled} onClick={() => { setError(''); setRevision(n => n + 1); }}>{t('roomRefresh')}</button>
-        <button class="primary" disabled={disabled} onClick={() => { setError(''); setEditor('new'); }}>{t('autoCreate')}</button>
+        <button type="button" disabled={disabled || !!editor} aria-busy={refreshing} onClick={() => {
+          setNotice(''); setError(''); setRefreshing(true); setRevision(n => n + 1);
+        }}>{t('roomRefresh')}</button>
+        <button class="primary" disabled={disabled} onClick={() => { setError(''); setNotice(''); setEditor('new'); }}>{t('autoCreate')}</button>
       </div>
     </header>
     {demo ? <Notice>{t('roomDemo')}</Notice> : !local ? <Notice>{t(ready ? 'autoLocalOnly' : 'readingData')}</Notice> : <>
       {error && !editor && <Notice error>{error}</Notice>}
+      {!editor && (notice || refreshing) && <small role="status">{refreshing ? t('readingData') : notice}</small>}
       {!error && !rules?.length && <Notice>{t(rules ? 'autoEmpty' : 'readingData')}</Notice>}
       {rules?.map(rule => <article key={rule.id} class="panel stack">
         <div class="row wrap spread">
@@ -232,12 +261,12 @@ export default function AutomationsView() {
               checked={rule.enabled} disabled={disabled} onChange={e => {
                 const enabled = e.currentTarget.checked;
                 e.currentTarget.checked = rule.enabled;
-                void write(() => updateAutomation(rule.id, { enabled }));
+                void write(() => updateAutomation(rule.id, { enabled }), enabled ? 'autoEnabled' : 'autoDisabled');
               }}/>{t(rule.enabled ? 'autoEnabled' : 'autoDisabled')}</label>
-            <button disabled={disabled} onClick={() => { setError(''); setEditor(rule); }}>{t('autoEdit')}</button>
+            <button disabled={disabled} onClick={() => { setError(''); setNotice(''); setEditor(rule); }}>{t('autoEdit')}</button>
             <button class="room-danger" disabled={disabled} onClick={() => {
               if (window.confirm(t('autoDeleteConfirm', { name: rule.name }))) {
-                void write(async () => { await deleteAutomation(rule.id); return { removed: rule.id }; });
+                void write(async () => { await deleteAutomation(rule.id); return { removed: rule.id }; }, 'roomDelete');
               }
             }}>{t('roomDelete')}</button>
           </div>
@@ -253,7 +282,7 @@ export default function AutomationsView() {
       </article>)}
       {editor && <RuleEditor rule={editor === 'new' ? undefined : editor} disabled={disabled} error={error}
         close={() => { setEditor(undefined); setError(''); }}
-        save={data => void write(() => editor === 'new' ? createAutomation(data) : updateAutomation(editor.id, data))}/>}
+        save={data => write(() => editor === 'new' ? createAutomation(data) : updateAutomation(editor.id, data))}/>}
     </>}
   </section>;
 }

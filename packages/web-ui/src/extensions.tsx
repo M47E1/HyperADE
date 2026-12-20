@@ -4,7 +4,7 @@ import type { ComponentChildren } from 'preact';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { extensionAsset, requestExtension } from './api';
 import type { ExtensionResponse } from './api';
-import { getState } from './state';
+import * as store from './state';
 import type { AdapterId, ExtensionEntry, ExtensionSlot, MeshNode, NodeComputeInfo, NodeKind, SlotKind } from './types';
 
 export type ExtLink = { from: string; to: string; color: string; live: boolean; rail?: boolean; offset?: number };
@@ -28,8 +28,8 @@ type ExtensionAPI = {
   online?: boolean;
   compute?: NodeComputeInfo;
   node?: MeshNode;
-  mesh: ReturnType<typeof getState>['mesh'];
-  theme: ReturnType<typeof getState>['theme'];
+  mesh: ReturnType<typeof store.getState>['mesh'];
+  theme: ReturnType<typeof store.getState>['theme'];
   fetchExt: <T = unknown>(path: string, init?: RequestInit) => Promise<ExtensionResponse<T>>;
   fetchNodeExt: <T = unknown>(nodeId: string, path: string, init?: RequestInit) => Promise<ExtensionResponse<T>>;
   setLinks: (links: ExtLink[]) => void;
@@ -47,13 +47,40 @@ type Outlet = {
   tab?: string;
 };
 
+const extensionModeAllowed = () => !store.getState().demo && !store.getState().switching;
+let revision = '';
+
+// One listener for the shared stream, including updates while no slot is mounted.
+function extensionsUpdated(payload: unknown) {
+  const { reason, version } = (payload ?? {}) as { reason?: unknown; version?: unknown };
+  if (!extensionModeAllowed() || typeof reason !== 'string' || !reason) return;
+  if (typeof version === 'string' ? !version.trim() || version.length > 128
+    : typeof version !== 'number' || !Number.isSafeInteger(version) || version < 0) return;
+  const next = String(version);
+  if (next === revision) return;
+  revision = next;
+  if (reason !== 'ui.reload') void store.refreshExtensions();
+}
+store.deferredListeners?.add((event: { type: string; node_id?: unknown; adapter_id?: unknown; payload?: unknown }) => {
+  if (event.type === 'extensions.updated' && event.node_id === 'hub' && event.adapter_id === 'system') extensionsUpdated(event.payload);
+});
+globalThis.window?.addEventListener('extensions.updated', event => extensionsUpdated((event as CustomEvent).detail));
+
 export function extensionSlots(extensions: ExtensionEntry[], outlet: Outlet): Placement[] {
   const placements: Placement[] = [];
   for (const ext of extensions) {
     if (!ext?.ui || ext.status === 'error' || !Array.isArray(ext.ui.slots)) continue;
-    const entry = extensionAsset(ext.id, ext.ui.entry, 'module');
-    const style = extensionAsset(ext.id, ext.ui.style, 'style');
-    if (!entry || (ext.ui.style !== undefined && !style)) continue;
+    const moduleUrl = extensionAsset(ext.id, ext.ui.entry, 'module');
+    const styleUrl = extensionAsset(ext.id, ext.ui.style, 'style');
+    if (!moduleUrl || (ext.ui.style !== undefined && !styleUrl)) continue;
+    // Validate the manifest paths first. Only the host may add a cache key.
+    const params = new URLSearchParams();
+    if (revision) params.set('v', revision);
+    const manifest = ext.sha256 || ext.version;
+    if (manifest) params.set('rev', manifest);
+    const suffix = revision || manifest ? '?' + params : '';
+    const entry = moduleUrl + suffix;
+    const style = styleUrl && styleUrl + suffix;
     ext.ui.slots.forEach((slot, i) => {
       const key = `ext/${ext.id}/${i}`;
       if (slot?.kind !== outlet.kind || (outlet.tab && outlet.tab !== key)) return;
@@ -69,16 +96,10 @@ export function extensionSlots(extensions: ExtensionEntry[], outlet: Outlet): Pl
   return placements.sort((a, b) => (a.slot.order ?? 0) - (b.slot.order ?? 0));
 }
 
-const modules = new Map<string, Promise<ExtensionModule>>();
 const styles = new Map<string, { link: HTMLLinkElement; count: number }>();
 
-function loadModule(url: string) {
-  let result = modules.get(url);
-  if (!result) {
-    result = import(/* @vite-ignore */ url);
-    modules.set(url, result!);
-  }
-  return result!;
+function loadModule(url: string): Promise<ExtensionModule> {
+  return import(/* @vite-ignore */ url);
 }
 
 function retainStyle(url: string) {
@@ -121,15 +142,15 @@ function MountedSlot({ placement, nodeId, adapterId, nodeKind }: {
       return { ...init, signal: init?.signal ? AbortSignal.any([init.signal, lifetime.signal]) : lifetime.signal };
     };
     const linkKey = `${placement.key}:${nodeId ?? ''}:${adapterId ?? ''}`;
-    const findNode = () => nodeId ? getState().nodes.find(row => row.id === nodeId) : undefined;
+    const findNode = () => nodeId ? store.getState().nodes.find(row => row.id === nodeId) : undefined;
     const api: ExtensionAPI = {
       extId: ext.id, nodeId, adapterId,
       get node() { return findNode(); },
       get nodeKind() { return nodeKind ?? findNode()?.kind ?? 'host'; },
       get online() { return findNode()?.online; },
       get compute() { return findNode()?.compute; },
-      get mesh() { return getState().mesh; },
-      get theme() { return getState().theme; },
+      get mesh() { return store.getState().mesh; },
+      get theme() { return store.getState().theme; },
       fetchExt: async (path, init) => requestExtension(ext.id, path, withinLifetime(init)),
       fetchNodeExt: async (id, path, init) => requestExtension(ext.id, path, withinLifetime(init), id),
       setLinks: links => { if (!disposed && Array.isArray(links)) setExtLinks(linkKey, links); },
@@ -156,8 +177,6 @@ function MountedSlot({ placement, nodeId, adapterId, nodeKind }: {
   if (failure) throw failure;
   return <div class="extension-slot" data-extension={ext.id} data-slot={slot.kind} ref={ref}/>;
 }
-
-const extensionModeAllowed = () => !getState().demo && !getState().switching;
 
 export function ExtensionHost({ extensions, nodeId, ...outlet }:
   Outlet & { extensions: ExtensionEntry[]; nodeId?: string }) {

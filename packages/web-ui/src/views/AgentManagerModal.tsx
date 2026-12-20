@@ -146,7 +146,11 @@ function NodeAgents({ id, tab, browse, initialAdapter = '' }: {
         {state?.custom_acp.map(row => <div key={row.id} class="peer-row row spread wrap">
           <strong>{row.display_name} · {t(probeLabel[state.diagnostics.find(d => d.id === row.id)?.status ?? 'unverified'])}</strong>
           <div class="row wrap"><button type="button" disabled={busy} onClick={() => void probe(row.id)}>{t('probe')}</button>
-            <button type="button" disabled={busy} onClick={() => void run(async () => { await changeNodeAcp(id, { action: 'remove', id: row.id }); })}>{t('remove')}</button></div>
+            <button type="button" disabled={busy} onClick={() => {
+              if (window.confirm(t('acpRemoveConfirm', { node: id, name: row.display_name, id: row.id }))) {
+                void run(async () => { await changeNodeAcp(id, { action: 'remove', id: row.id }); });
+              }
+            }}>{t('remove')}</button></div>
         </div>)}
       </>}
   </div>;

@@ -288,10 +288,15 @@ test('SshModal resets acceptHostKey after failed probe/connect and guards protot
   assert.equal(checkboxes()[2].props.checked, false);
 
   const removeButtons = () => byType(tree, 'button').filter(b => textOf(b) === i18n.lookup('sshRemove'));
+  const prompts = [];
+  const previousWindow = globalThis.window;
+  globalThis.window = { confirm(message) { prompts.push(message); return true; } };
+  t.after(() => { if (previousWindow === undefined) delete globalThis.window; else globalThis.window = previousWindow; });
   removeButtons()[0].props.onClick();
   await flush();
   tree = view();
   assert.deepEqual(api.removeCalls, [['constructor', false]]);
+  assert.equal(prompts[0], i18n.t('sshRemoveConfirm', api.nodes[0]));
 
   // Explicitly checking cleanup for 'constructor' sends true without polluting Object.prototype.
   checkboxes()[1].props.onChange({ currentTarget: { checked: true } });
@@ -301,6 +306,7 @@ test('SshModal resets acceptHostKey after failed probe/connect and guards protot
   await flush();
   tree = view();
   assert.deepEqual(api.removeCalls[1], ['constructor', true]);
+  assert.equal(prompts[1], i18n.t('sshCleanupConfirm', api.nodes[0]));
   assert.equal(typeof Object.prototype.constructor, 'function');
   assert.equal(checkboxes()[1].props.checked, false);
 

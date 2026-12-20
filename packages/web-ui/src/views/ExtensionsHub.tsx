@@ -396,14 +396,22 @@ export function ExtensionsHub({ ready, localSetup, demo, epoch }: ExtensionsHubP
       'reload',
       signal => reloadExtensions(signal),
       res => {
+        // Also invalidate the module URL when the shared event stream is reconnecting.
+        globalThis.window?.dispatchEvent(new CustomEvent('extensions.updated', {
+          detail: { reason: 'ui.reload', version: (res && 'version' in res ? res.version : undefined) ?? 'reload-' + Date.now() },
+        }));
         setNotice({ text: t('extHubReloaded') });
         void syncStoreExtensions(flattenExtensionState(res));
       },
     );
   }
 
+  const canRemove = canManage && !mutating && removeTarget && extensions.some(ext =>
+    ext.id === removeTarget.id && ext.sha256 === removeTarget.sha256 && ext.version === removeTarget.version &&
+    ext.managed === true && isManageableExtension(ext));
+
   function handleConfirmRemove(ext: ExtensionEntry) {
-    if (!isManageableExtension(ext) || ext.managed !== true) return;
+    if (!canRemove || !isLive(epoch) || !isManageableExtension(ext) || ext.managed !== true) return;
     void runMutation(
       `delete:${ext.id}`,
       signal => deleteExtension(ext.id, signal),
@@ -698,13 +706,14 @@ export function ExtensionsHub({ ready, localSetup, demo, epoch }: ExtensionsHubP
       busy={busyKey === `delete:${removeTarget.id}`}>
       <div class="stack">
         <p>{t('extRemoveBody', { id: removeTarget.id })}</p>
+        {!mutating && !canRemove && <Notice error>{t('extRemoveChanged')}</Notice>}
         <div class="row wrap">
-          <button type="button" class="primary" disabled={mutating}
-            onClick={() => handleConfirmRemove(removeTarget)}>
-            {busyKey === `delete:${removeTarget.id}` ? t('extActionRemoving') : t('extRemoveConfirm')}
-          </button>
           <button type="button" disabled={mutating} onClick={() => setRemoveTarget(undefined)}>
             {t('cancel')}
+          </button>
+          <button type="button" class="ext-danger-btn" disabled={!canRemove}
+            onClick={() => handleConfirmRemove(removeTarget)}>
+            {busyKey === `delete:${removeTarget.id}` ? t('extActionRemoving') : t('extRemoveConfirm')}
           </button>
         </div>
       </div>
