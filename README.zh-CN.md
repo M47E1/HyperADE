@@ -11,7 +11,7 @@
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/Python-3.10%2B_stdlib_(0_deps)-3776ab" alt="Python 3.10+ 纯标准库" /></a>
   <a href="docs/architecture.md"><img src="https://img.shields.io/badge/Zero-Docker_%26_Electron-0f766e" alt="零 Docker 零 Electron" /></a>
   <a href="docs/packaging.md"><img src="https://img.shields.io/badge/Platform-Windows_%7C_macOS_%7C_Linux-334155" alt="全平台支持" /></a>
-  <a href="CHANGELOG.md#unreleased"><img src="https://img.shields.io/badge/Target-v1.0.1-2563eb" alt="目标版本 v1.0.1，尚未发布" /></a>
+  <a href="CHANGELOG.md#101--2026-12-20"><img src="https://img.shields.io/badge/Release-v1.0.1-2563eb" alt="v1.0.1（2026-12-20）" /></a>
 </p>
 
 <p align="center">
@@ -51,8 +51,8 @@
 - **零产品遥测，不依赖 HyperADE 云端：** 本机运行、通过你的 Tailscale 私网配对设备，无统计埋点、无云端中转与留存。
 - **桌面与手机共用一套指挥台：** 跟进多机会话、审阅改动、处理 CLI 提供的审批。高危请求绝不因超时放行。Git 写操作仅向本机桌面的所有者开放。
 - **私有组网与 100 GiB Drop v2：** Tailscale 上 1-RTT Ed25519 + X25519 互认；分块流式互传支持断点续传、原子不覆盖落盘、HTML/图片沙箱预览及 Drop → Commander 媒体交接。
-- **轻量运行时：** Python 3.10+ 核心（`dependencies = []`）与 Windows WPF/WebView2 桌面壳。Lite ZIP 体积目标为 `< 2.5 MiB`，不含系统运行时。Lite 可用 `python -S` 运行，零第三方 Python 依赖。
-- **[可选加密功能](docs/architecture.md#aead-v2-message-body-encryption)：** v1.0.1 源码版可用 `hyperade crypto status` 查看状态。需要 Web Push 或 LAN AEAD v2 时，显式运行 `hyperade crypto enable`，将 `cryptography>=42,<45` 安装到独立私有虚拟环境。v1.0.0 用户请参阅[源码安装说明](docs/packaging.md#optional-crypto)。
+- **轻量运行时：** Python 3.10+ 核心（`dependencies = []`）与 Windows WPF/WebView2 桌面壳。Windows Lite ZIP 必须 `< 3.00 MiB`，不含系统运行时。Lite 默认使用 `-I -S -B` 启动，无需第三方 Python 包。
+- **[可选加密功能](docs/architecture.md#aead-v2-message-body-encryption)：** 需要 Web Push 或 LAN AEAD v2 时，运行 `hyperade crypto enable` 将 `cryptography>=42,<45` 安装到私有虚拟环境，用 `hyperade crypto status` 查看状态。v1.0.1 的 `HyperADEShell.exe`、`install.sh` 和 Homebrew 启动器以及 `hyperade up`、`hyperade hub` 均会在验证该环境后使用 `-I -B` 启动 Hub。v1.0.0 用户请参阅[源码安装说明](docs/packaging.md#optional-crypto)。
 
 ### 主流方案客观对照
 
@@ -75,7 +75,7 @@
 
 ## 能力矩阵
 
-下表按开发里程碑分组，版本号不代表已发布标签。[v1.0.0](CHANGELOG.md#100--2026-12-20) 于 2026-12-20 发布。[v1.0.1](CHANGELOG.md#unreleased) 尚未发布，沿用 SQLite 架构 v15。界面仅维护简体中文（`zh-CN`）和英语（`en`）。
+下表按开发里程碑分组，版本号不代表已发布标签。[v1.0.1](CHANGELOG.md#101--2026-12-20)（2026-12-20）沿用 [v1.0.0](CHANGELOG.md#100--2026-12-20) 的 SQLite 架构 v15。界面仅维护简体中文（`zh-CN`）和英语（`en`）。
 
 | 版本 | 工作流 | 能力与边界 |
 | --- | --- | --- |
@@ -100,7 +100,7 @@
 | v0.9.0 | 11 个官方可选模块 | 加入 `design-picker`、`issue-tracker`、`cloud-vm-recipes`、`model-gateway` 后共 11 个，均按需安装、默认关闭。 |
 | v0.9.0 | LAN AEAD v2 | 首次配对经 HTTP 明文交换配对码与节点身份信息，仅限可信私网。两端均须启用可选加密功能。配对后的 LAN Mesh 会话强制使用 AEAD v2（RFC 8439 ChaCha20-Poly1305）加密请求与响应消息体，不允许回退到 v1。 |
 
-**升级前请停服，完整备份每个数据目录。** 禁止在共用或已迁移的数据目录上原地降级；回滚时将对应旧版本的备份恢复到独立目录。混部时[先升级 Node，再升级 Hub](docs/packaging.md#install-or-upgrade)。旧节点对 `/handshake/v2` 的错误响应若不是 `404` 或 `405`，可能阻塞握手。详见 [Mesh 协商规则](docs/architecture.md#aead-v2-message-body-encryption)。
+**升级前请停服，完整备份每个数据目录。** 禁止在共用或已迁移的数据目录上原地降级；回滚时将对应旧版本的备份恢复到独立目录。混部时[先升级 Node，再升级 Hub](docs/packaging.md#install-or-upgrade)。旧节点对 `/handshake/v2` 的错误响应若不是 `404` 或 `405`，可能阻塞握手。详见 [Mesh 协商规则](docs/architecture.md#aead-v2-message-body-encryption)。在 v1.0.0 安装过 `bot-bridge` 的用户还需[升级或重装 `bot-bridge 0.2.0`](CHANGELOG.md#101--2026-12-20)。
 
 **一键极简模式：** 标准版顶栏的 EN/ZH 开关旁可将立绘切换为几何纹章。此操作只改变显示，不会从安装包移除立绘。
 
@@ -153,7 +153,7 @@ macOS 和 Linux 当前提供 **CLI + PWA**。用 `hyperade desktop install` 创�
 
 *支持参数：`-Edition full|lite`、`-Commercial`、`-Commercial:$false`、`-Version <tag>`、`-InstallDir <目录>`、`-SkipShortcut`。*
 
-手动下载时请核对 [GitHub Releases](https://github.com/M47E1/HyperADE/releases/latest) 的版本标签。v1.0.0 构建生成 8 份应用安装包，另有[独立模块归档和目录](modules/README.md)：
+手动下载时请核对 [GitHub Releases](https://github.com/M47E1/HyperADE/releases/latest) 的版本标签。v1.0.1 构建生成 8 份应用安装包，另有[独立模块归档和目录](modules/README.md)：
 
 - **Windows Full / Lite Setup EXE（2 份）：** 仅提供标准版。直接运行安装程序，没有 `-commercial` Setup EXE。
 - **Windows Full / Lite 便携 ZIP（4 份）：** Full 和 Lite 均提供标准版及 `-commercial` 版。解压后运行 `HyperADEShell.exe`。
@@ -249,7 +249,7 @@ python3 scripts/hyperade.py --build-ui up --open，必要时使用脚本绝对�
 
 ## 验证与实测数据
 
-[v0.6.1 真机烟雾清单](docs/smoke-checklist.md)只覆盖 v1.0.0 的部分能力。Web UI 首屏 JS + CSS 的 gzip 体积是发布硬门槛，必须 `< 61,440 B`（`< 60 KiB`），由 `scripts/audit_compliance.py --check-bundle` 强制校验。请在候选构建上运行 `scripts/bench_baseline.py`，记录提交和环境，不要把历史基准当作本次实测。
+[v0.6.1 真机烟雾清单](docs/smoke-checklist.md)只覆盖 v1.0.1 的部分能力。Web UI 首屏 JS + CSS 的 gzip 体积是发布硬门槛，必须 `< 61,440 B`（`< 60 KiB`），由 `scripts/audit_compliance.py --check-bundle` 强制校验。请在候选构建上运行 `scripts/bench_baseline.py`，记录提交和环境，不要把历史基准当作本次实测。
 
 ## 开源许可与可选立绘说明
 

@@ -1,8 +1,10 @@
-# HyperADE Web UI (v1.0.0)
+# HyperADE Web UI (v1.0.1)
 
-同一份 Preact 界面适配桌面和手机，仅维护简体中文（`zh-CN`）和英语（`en`）。主要页面与扩展面板通过 `import()` 懒加载，默认首页为「多机拓扑图」（`#topology`，保留 `#mesh` 兼容别名）。桌面、云状和手机布局的首屏 gzip 软预算为 `< 60 KiB`，超出时审计会告警。
+同一份 Preact 界面适配桌面和手机，仅维护简体中文（`zh-CN`）和英语（`en`）。主要页面与扩展面板通过 `import()` 懒加载，默认首页为「多机拓扑图」（`#topology`，保留 `#mesh` 兼容别名）。桌面、云状和手机布局的首屏 JS + CSS 经 gzip 压缩后都必须 `< 60 KiB`（61,440 字节），达到或超过上限将阻断发布。
 
 macOS 和 Linux 当前提供 CLI + PWA，原生桌面壳推迟到 v1.1，欢迎社区贡献。手机接入入口：本机桌面「设置 → 常规与系统」（`#settings/general`）→「手机扫码接入」。
+
+Web Push 需要在 Hub 端运行 `hyperade crypto enable`。`HyperADEShell.exe`、`install.sh` 和 Homebrew 启动器以及 `hyperade up`、`hyperade hub` 均支持该私有虚拟环境，详见 [2026-12-20 升级说明](../../CHANGELOG.md#101--2026-12-20)。
 
 ## 开发与构建
 

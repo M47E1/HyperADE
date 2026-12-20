@@ -1,4 +1,4 @@
-# HyperADE Node Agent v1.0.0
+# HyperADE Node Agent v1.0.1
 
 Python 3.10+, no install step. From the repository root, use the shared
 launcher and test runner; neither needs a manual `PYTHONPATH`:
@@ -36,8 +36,12 @@ python -B scripts/hyperade.py node --node-id desk --host 192.168.1.25 --allow-ci
 ```
 
 The Hub must separately opt in with `hub.lan_pair_cidrs`. Direct HTTP does not
-provide transport encryption. Direct LAN sessions require Mesh AEAD v2 with
-`hyperade[crypto]` on both ends; they cannot fall back to v1.
+provide transport encryption. Direct LAN sessions require Mesh AEAD v2 and
+optional crypto on both ends; they cannot fall back to v1. For a standalone
+Node, install `hyperade[crypto]` in its own Python environment. On the Hub,
+run `hyperade crypto enable`. `HyperADEShell.exe`, the `install.sh` and
+Homebrew launchers, `hyperade up` and `hyperade hub` all use the verified
+private environment. See the [2026-12-20 upgrade notes](../../CHANGELOG.md#101--2026-12-20).
 
 Before upgrading, stop the services and back up the full Node and Hub data
 directories. In mixed deployments **upgrade Nodes before the Hub**. Never

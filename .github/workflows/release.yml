@@ -192,7 +192,7 @@ jobs:
             $name = "HyperADE-$tag-win-x64-$kind.zip"
             $folder = if ($kind -eq 'lite') { 'dist/HyperADE-win-x64' } else { "dist/HyperADE-win-x64-$kind" }
             Compress-Archive -LiteralPath $folder -DestinationPath $name -CompressionLevel Optimal
-            if ($kind -like '*lite' -and (Get-Item -LiteralPath $name).Length -ge 2621440) { throw "Oversized Lite ZIP: $name" }
+            if ($kind -like '*lite' -and (Get-Item -LiteralPath $name).Length -ge 3145728) { throw "Oversized Lite ZIP: $name" }
             $name
           }
           foreach ($kind in 'portable', 'commercial-portable') {

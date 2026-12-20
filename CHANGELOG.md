@@ -2,7 +2,13 @@
 
 ## [Unreleased]
 
-### [1.0.1] — Unreleased
+## [1.0.1] — 2026-12-20
+
+**Upgrade notes**
+
+- **Optional crypto.** `HyperADEShell.exe`, the `install.sh` and Homebrew launchers, `hyperade up` and `hyperade hub` now honor `hyperade crypto enable`. The Hub uses `-I -B` with the verified private virtual environment and falls back to `-I -S -B` when crypto is not enabled.
+- **`bot-bridge` upgrade required.** If you installed `bot-bridge` on v1.0.0, upgrade to or reinstall `bot-bridge 0.2.0` from `hyperade-mod-bot-bridge-0.2.0.tar.gz` to match the new official SHA-256 pin.
+- **Room approvals (non-blocking).** Retrying a cancelled Room approval through `bot-bridge` returns `409 decision_failed`. The approval stays cancelled.
 
 #### Room MCP and adapters
 
@@ -33,6 +39,7 @@
 
 #### Desktop and Web UI
 
+- **Windows Lite.** Standard and Commercial ZIPs must each be `< 3.00 MiB` (3,145,728 bytes). The extracted size limit remains `< 6 MiB`.
 - **First run.** Improved onboarding, pairing, startup recovery, reconnect and authentication refresh. The command palette navigates all five views. Initial JS + CSS must stay below 60 KiB gzipped (61,440 bytes).
 - **Commander upgrades.** Improved Inbox, Diff history, Search and Digest. If approval fails, the UI rolls back its optimistic update without overwriting newer detail. BYO speech transcription and slash templates are accessible from the composer; Drop and SSH actions have clearer confirmations.
 - **Rooms.** Rebind a seat (`rebind`), start it afresh (`afresh`) or stop just that seat. Chronicle shows recorded events rather than inferring history from the current view.

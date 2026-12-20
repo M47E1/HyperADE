@@ -1,8 +1,8 @@
-# HyperADE 1.0.1 (unreleased)
+# HyperADE 1.0.1 (2026-12-20)
 
 > Local-first command deck for coding CLIs on trusted, single-operator machines. Python 3.10+ standard-library core (`dependencies = []`), zero product telemetry, no Docker or Electron. Windows has a native WebView2 shell; macOS and Linux use the CLI + PWA. Maintained languages: `en` and `zh-CN`.
 
-- [Quickstart](README.md) · [简体中文](README.zh-CN.md) · [Changes since 1.0.0](CHANGELOG.md#unreleased) · [Install and upgrade](docs/packaging.md): stop services, back up complete data directories, upgrade Nodes before the Hub. Never downgrade a migrated directory in place.
+- [Quickstart](README.md) · [简体中文](README.zh-CN.md) · [v1.0.1 upgrade notes](CHANGELOG.md#101--2026-12-20) · [Install and upgrade](docs/packaging.md): stop services, back up complete data directories, upgrade Nodes before the Hub. Never downgrade a migrated directory in place.
 - [Architecture and route reference](docs/architecture.md) · [Adapter guide](docs/adapter-guide.md) · [Mobile access](docs/mobile-guide.md) ([中文](docs/mobile-guide.zh-CN.md)).
 
 ## Processes and trust boundaries
@@ -18,7 +18,7 @@ Use `hyperade` or substitute `python3 scripts/hyperade.py` from source (`python`
 
 - `up --open` starts the Hub with an embedded Node. To build the UI first, use `python3 scripts/hyperade.py --build-ui up --open`. `hub` and `node` start the roles separately. `desktop` manages macOS/Linux launchers.
 - `doctor` runs preflight checks. `demo` uses simulated nodes and disables extensions. Demo results are not live CLI verification.
-- `hyperade crypto status` checks the private virtual environment used at launch. Only `hyperade crypto enable` installs [`cryptography>=42,<45`](THIRD_PARTY_NOTICES.md#optional-python-dependency-cryptography) there. Web Push needs crypto on the Hub; LAN Mesh needs it on both ends.
+- `hyperade crypto enable` installs [`cryptography>=42,<45`](THIRD_PARTY_NOTICES.md#optional-python-dependency-cryptography) in a private virtual environment. Check it with `hyperade crypto status`. `HyperADEShell.exe`, the `install.sh` and Homebrew launchers, `hyperade up` and `hyperade hub` use `-I -B` with the verified environment or `-I -S -B` by default. Web Push needs crypto on the Hub; LAN Mesh needs it on both ends.
 - `/api/setup/lan-security` manages `hub.require_encryption` and `hub.lan_pair_cidrs`. Restrict pairing to trusted CIDRs. `GET /api/setup/firewall` is a read-only Windows diagnostic for the primary loopback owner; it neither changes rules nor proves reachability.
 
 ## Room MCP and collaboration
@@ -44,7 +44,7 @@ Run `hyperade ext check <dir>` to review source. After `hyperade ext install <id
 ### Network modules
 
 - [`api-connector`](modules/api-connector/AGENT_SETUP.md): configured REST GET/POST tester.
-- [`bot-bridge`](modules/bot-bridge/AGENT_SETUP.md): Telegram and Feishu commands, `url_verification`, windowed `/status`, one-time decisions and opt-in outbound replies.
+- [`bot-bridge`](modules/bot-bridge/AGENT_SETUP.md): Telegram and Feishu commands, `url_verification`, windowed `/status`, one-time decisions and opt-in outbound replies. If installed on v1.0.0, upgrade or reinstall `bot-bridge 0.2.0` to match the official SHA-256 pin.
 - [`info-feed`](modules/info-feed/AGENT_SETUP.md): manual RSS/Atom/JSON Feed refresh, multiline URLs, unread badge.
 - [`issue-tracker`](modules/issue-tracker/AGENT_SETUP.md): on-demand issue pulls, task previews and copyable plans, not Git actions.
 - [`local-rag`](modules/local-rag/AGENT_SETUP.md): local/self-hosted search and `@rag` context.
