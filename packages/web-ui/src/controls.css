@@ -19,20 +19,17 @@
   border-radius:var(--ctrl-radius);clip-path:none;outline-offset:2px;background:var(--btn-bg);border:1px solid var(--btn-border);
   box-shadow:inset 0 1px 0 var(--btn-highlight);color:var(--ink);filter:none
 }
-:where(button:enabled,.file-button:not(.file-disabled)):hover{--btn-bg:var(--btn-bg-hover);--btn-border:var(--btn-border-hover)}
-:where(button,.file-button):active:not(:disabled,.file-disabled){translate:0 1px}
-.primary{
-  min-height:36px;padding:0 16px;background:var(--accent);color:var(--btn-primary-ink);
-  border:1px solid color-mix(in srgb,var(--accent) 72%,#fff 28%);font-weight:700
-}
-.primary:hover:not(:disabled,.file-disabled){background:color-mix(in srgb,var(--accent),white 14%)}
+:where(button:enabled):hover{--btn-bg:var(--btn-bg-hover);--btn-border:var(--btn-border-hover)}
+:where(button):active:not(:disabled){translate:0 1px}
+.primary{padding:0 16px;background:var(--accent);color:var(--btn-primary-ink);border:1px solid color-mix(in srgb,var(--accent),#fff 28%);font-weight:700}
+.primary:hover:not(:disabled){background:color-mix(in srgb,var(--accent),#fff 14%)}
 
 .stack{display:flex;flex-direction:column;gap:10px;min-width:0}
 .row{display:flex;align-items:center;gap:8px;min-width:0}
-.panel,.notice,.empty-note,.empty{border-radius:var(--dialog-radius);min-width:0}
-.panel,.empty{background:var(--panel)}.panel{padding:14px}
-.notice,.empty-note,.empty{padding:9px 12px;color:var(--muted);overflow-wrap:anywhere}
-.notice,.empty-note{background:var(--card)} .notice.danger{color:var(--bad)}
+.panel,.notice,.empty-note{border-radius:var(--dialog-radius);min-width:0}
+.panel{background:var(--panel);padding:14px}
+.notice,.empty-note{padding:9px 12px;color:var(--muted);overflow-wrap:anywhere;background:var(--card)}
+.notice.danger{color:var(--bad)}
 .empty-note>button,.notice>a{margin-inline-start:8px}
 .notice>a{color:var(--accent-ink);text-decoration:underline}
 .skip-link{position:fixed;top:5px;left:5px;z-index:9;transform:translateY(-200%);background:var(--bg);padding:8px}.skip-link:focus{transform:none}
@@ -40,7 +37,7 @@
 .approval-jump:hover{border-color:currentColor}
 .row.spread{justify-content:space-between}
 .row.wrap{flex-wrap:wrap}
-:where(button) svg,.file-button svg{max-width:1.35em}
+:where(button) svg{max-width:1.35em}
 .nav-ico{display:inline-grid;place-items:center;justify-content:center}
 .device-icon img{width:100%;height:100%;object-fit:cover}
 .device-name{min-width:0}

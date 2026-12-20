@@ -1,4 +1,5 @@
 /* Shared by non-topology routes and modals. */
+.empty{border-radius:var(--dialog-radius);min-width:0;background:var(--panel);padding:9px 12px;color:var(--muted);overflow-wrap:anywhere}
 .field{display:grid;gap:5px;min-width:0}.field>span,.field>label,.muted{color:var(--muted)}
 .field select,.field input:not([type=checkbox],[type=radio]){width:100%}
 .toggle-label{cursor:pointer;min-height:28px}
@@ -38,7 +39,11 @@ dialog p,:where(.panel) p{font-size:13px;line-height:1.6;color:var(--muted)}
 :where(input[type=checkbox],input[type=radio]){padding:0;outline-offset:2px;accent-color:var(--accent-ink)}
 .icon-button{flex:none;width:32px;height:32px;min-height:32px;padding:0;border-radius:var(--ctrl-radius)}
 .file-button{position:relative;display:inline-flex;align-items:center;justify-content:center;gap:6px}
+.file-button svg{max-width:1.35em}
 .file-button:not(.file-disabled){cursor:pointer}
+.file-button:not(.file-disabled):hover{--btn-bg:var(--btn-bg-hover);--btn-border:var(--btn-border-hover)}
+.file-button:not(.file-disabled):active{translate:0 1px}
+.file-button.primary:not(.file-disabled):hover{background:color-mix(in srgb,var(--accent),#fff 14%)}
 .file-button input{opacity:0;position:absolute;inset:0;width:100%;cursor:inherit}
 .file-button:focus-within{outline:2px solid var(--accent-ink);outline-offset:2px}
 button:is(.danger,.ext-danger-btn){
