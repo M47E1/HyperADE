@@ -570,6 +570,9 @@ class IngressTests(unittest.TestCase):
         row = self.hub.list_inbox({})["items"][0]
         self.assertEqual(row["request_id"], aid)
         item_id = row["id"]
+        web_path = f"/api/inbox/{item_id}/resolve"
+        mcp_path = f"/api/approvals/external/{aid}/respond"
+        bot_decline = telegram("/decline " + item_id)
         entered, release = Event(), Event()
         respond = self.hub.approvals.respond
 
@@ -584,16 +587,22 @@ class IngressTests(unittest.TestCase):
             bot = pool.submit(self.http, "POST", INBOUND, telegram("/approve " + item_id), TG)
             try:
                 self.assertTrue(entered.wait(3))
-                web = self.http("POST", f"/api/inbox/{item_id}/resolve", {"decision": "decline"}, owner=True)
-                self.assertTrue(web["already_settled"])
-                mcp = self.http("POST", f"/api/approvals/external/{aid}/respond", {"decision": "deny"},
-                                owner=True, expected=409)
-                self.assertEqual(mcp["error"], "approval_already_resolved")
-                other = self.http("POST", INBOUND, telegram("/decline " + item_id), TG)
-                self.assertTrue(other["already_settled"])
+                in_progress = {"ok": False, "error": "approval_in_progress", "status": "resolving",
+                               "in_progress": True, "already_settled": False}
+                web = self.http("POST", web_path, {"decision": "decline"}, owner=True, expected=409)
+                self.assertEqual(web, in_progress)
+                mcp = self.http("POST", mcp_path, {"decision": "deny"}, owner=True, expected=409)
+                self.assertEqual(mcp, in_progress)
+                other = self.http("POST", INBOUND, bot_decline, TG, expected=409)
+                self.assertEqual(other, {"error": "approval_in_progress"})
             finally:
                 release.set()
             self.assertEqual(bot.result()["status"], "accepted")
+            settled = {"ok": True, "already_settled": True, "status": "accepted"}
+            self.assertEqual(self.http("POST", web_path, {"decision": "decline"}, owner=True), settled)
+            mcp = self.http("POST", mcp_path, {"decision": "deny"}, owner=True, expected=409)
+            self.assertEqual(mcp["error"], "approval_already_resolved")
+            self.assertEqual(self.http("POST", INBOUND, bot_decline, TG), settled)
             dispatch.assert_called_once_with(aid, "approve")
         self.assertEqual(self.hub.approvals.get(aid)["status"], "approved")
         self.assertEqual(self.hub.list_inbox({})["pending_count"], 0)

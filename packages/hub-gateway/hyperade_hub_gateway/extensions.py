@@ -1095,7 +1095,8 @@ class HubExtensionContext(ExtensionContext):
         data = decode_json(raw)
         if status != 200:
             return status, {"error": data["error"] if data.get("error") in (
-                "not_found", "filtered_decision_blocked", "permanent_approval_forbidden", "needs_reconcile"
+                "not_found", "filtered_decision_blocked", "permanent_approval_forbidden", "needs_reconcile",
+                "approval_in_progress",
             ) else "decision_failed"}
         return status, {k: data[k] for k in ("ok", "status", "already_settled")}
 
