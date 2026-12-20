@@ -79,6 +79,29 @@ class UpdateTests(unittest.TestCase):
             self.assertEqual(events, [("system.update_available", {"latest_version": "1.2.3"})])
             self.assertFalse(manager.stage.exists())
 
+    def test_cache_lifetime_and_force_throttle_by_status(self):
+        release = json.dumps(self._release()[0]).encode()
+        for status, first, ttl, throttle in (
+            ("offline", OSError(), 60, 0), ("error", b"invalid", 60, 0),
+            ("rate_limited", updater.HTTPError(updater.LATEST, 429, "limit", {}, None), 300, 5),
+            ("ok", release, 1800, 5),
+        ):
+            for force, delay in ((False, ttl), (True, throttle)):
+                with (self.subTest(status=status, force=force), tempfile.TemporaryDirectory() as temp,
+                      patch.object(updater, "_fetch", side_effect=[first, release]) as fetch,
+                      patch.object(updater, "monotonic", return_value=100) as clock):
+                    manager = self._manager(Path(temp).resolve())
+                    self.assertEqual(manager.check()["status"], status)
+                    if delay:
+                        clock.return_value = 100 + delay - 1
+                        self.assertTrue(manager.check(force=force)["cached"])
+                        self.assertEqual(fetch.call_count, 1)
+                    clock.return_value = 100 + delay
+                    result = manager.check(force=force)
+                    self.assertFalse(result["cached"])
+                    self.assertEqual(result["status"], "ok")
+                    self.assertEqual(fetch.call_count, 2)
+
     def test_installer_updates_select_only_matching_release_exe(self):
         metadata, _, _ = self._release()
         for variant in ("Full", "Lite"):

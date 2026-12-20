@@ -795,11 +795,15 @@ test('explicit node or adapter offline vetoes stale running observations, includ
   for (const target of keys) assert.equal(state.observedRunning(state.getState(), state.threadKey(target, 'thread')), true);
   const data = useTopology();
   assert.equal(data.observedCount, 0);
+  assert.equal(data.nodes.find(n => n.id === 'peer').adapters.find(a => a.id === 'codex').online, false);
   for (const node of data.nodes) assert.equal(data.running(node, node.adapters[0]), false);
   for (const mobile of [false, true]) {
     const graph = meshGraph(data, mobile);
     assert.equal(graph.edges.filter(edge => edge.live).length, 0);
-    if (mobile) assert.deepEqual(graph.nodes.filter(n => n.agent).map(n => n.label), ['Codex', 'Agy', 'Codex', 'Claude']);
+    const offlineCard = state.threadKey(keys[1], '');
+    assert.equal(graph.by[offlineCard], undefined);
+    assert.ok(graph.edges.every(edge => edge.a !== offlineCard && edge.b !== offlineCard));
+    if (mobile) assert.deepEqual(graph.nodes.filter(n => n.agent).map(n => n.label), ['Codex', 'Agy', 'Claude']);
     else assert.ok(graph.nodes.filter(n => n.host).every(n => n.y >= 155 && n.y <= 185));
   }
 });

@@ -1,12 +1,12 @@
 import { t } from '../i18n';
 import { useId } from 'preact/hooks';
-import { useEffect, useRef, useState } from '../kit';
-import { errorText } from '../api';
+import { useEffect, useLayoutEffect, useRef, useState } from '../kit';
+import { ApiError, errorText } from '../api';
 import { discoverMesh, pairPeer, unpairPeer } from '../routeApi';
 import { RefreshButton } from '../RefreshButton';
 import { RefreshCw } from '../openIcons';
-import { beginWrite, getState, refreshMesh, subscribePeerPaired, useStore, type PairedPeer } from '../state';
-import type { DiscoveredPeer, Discovery, PairResponse } from '../types';
+import { beginWrite, getState, refreshMeshAfterWrite, subscribePeerPaired, useStore, type PairedPeer } from '../state';
+import type { DiscoveredPeer, Discovery, HandshakeStatus, MeshNode, PairResponse } from '../types';
 import { Modal, NodeIcon, Notice } from '../ui';
 import { changeHostNode, readHostNode, setupError } from './setupApi';
 import type { HostNode } from './setupApi';
@@ -25,33 +25,150 @@ function discoveredPeer(peer: DiscoveredPeer) {
 
 type PairTarget = ReturnType<typeof discoveredPeer>;
 
-function PairDialog({ peer, close, success, localSetup }: {
+// This only selects guidance. The Hub still authorizes the exact LAN CIDR.
+function isLanPeer(ip: string) {
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(ip)) {
+    const octets = ip.split('.').map(Number);
+    const [a, b] = octets;
+    return octets.every(n => n <= 255) && a !== 127 && !(a === 100 && b >= 64 && b <= 127);
+  }
+  if (!ip.includes(':') || !/^[\da-f:.]+$/i.test(ip)) return false;
+  try {
+    const host = new URL('http://[' + ip + ']/').hostname;
+    return host !== '[::1]' && !host.startsWith('[fd7a:115c:a1e0:');
+  } catch { return false; }
+}
+
+function pairError(error: unknown) {
+  const code = error instanceof ApiError ? error.code : error instanceof Error ? error.message : error;
+  switch (code) {
+    case 'optional_crypto_required': return t('pairCryptoRequired');
+    case 'encryption_required': return t('pairEncryptionRequired');
+    case 'node_already_paired': return t('pairAlreadySaved');
+    case 'tailscale_unavailable': return t('noTailscale');
+    default: return setupError(error);
+  }
+}
+
+function normalizedIp(ip: string) {
+  if (!ip.includes(':')) return ip.trim();
+  const host = ip.trim().toLowerCase().replace(/^\[(.+)\]$/, '$1');
+  if (!/^[\da-f:.]+$/.test(host)) return '';
+  try { return new URL('http://[' + host + ']/').hostname.slice(1, -1); }
+  catch { return ''; }
+}
+
+function matchesTarget(peer: PairTarget, result: PairResponse, node: MeshNode, registered?: MeshNode) {
+  const id = result.peer?.id || peer.id;
+  if (!id?.trim() || node.id !== id || (peer.id && peer.id !== id)) return false;
+  const ip = normalizedIp(peer.ip);
+  // The receipt can identify the peer, but only the fresh snapshot can confirm its endpoint.
+  const hasEndpoint = [node, registered].some(row => row?.id === id && row.tailscale_ip && row.port != null);
+  return !!ip && hasEndpoint && [result.peer, node, registered].every(row =>
+    (row?.tailscale_ip == null || normalizedIp(row.tailscale_ip) === ip) &&
+    (row?.port == null || row.port === peer.port));
+}
+
+function handshakeStage(result: PairResponse, node?: MeshNode, retry = false): HandshakeStatus {
+  // A receipt alone never proves that the newly saved peer is reachable.
+  const initial = result.handshake_error ? 'failed' : result.handshake_status;
+  if (!node) return initial === 'failed' ? 'failed' : 'saved';
+  if (!retry && initial === 'failed') return 'failed';
+  if (node.handshake_error) return 'failed';
+  if (node.handshake_status === 'connected' && node.online === false) return 'saved';
+  if (node.handshake_status) return node.handshake_status;
+  if (!retry && initial && initial !== 'connected') return initial;
+  if (node.online === true) return 'connected';
+  return initial && initial !== 'connected' ? initial : 'saved';
+}
+
+function PairDialog({ peer, close, success, localSetup, discovery }: {
   peer: PairTarget; close: () => void; success: (receipt: PairResponse) => void; localSetup: boolean;
+  discovery?: Discovery;
 }) {
   const epoch = useStore(state => state.epoch);
+  const mesh = useStore(state => state.mesh);
   const [code, setCode] = useState('');
   const [mutual, setMutual] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [receipt, setReceipt] = useState<PairResponse>();
+  const [stage, setStage] = useState<HandshakeStatus>('saved');
+  const checking = useRef<AbortController>();
+  useLayoutEffect(() => () => checking.current?.abort(), [epoch]);
+  const lan = receipt?.transport === 'lan' || isLanPeer(peer.ip);
+  const blocked = lan && (discovery?.crypto_available === false || mesh?.crypto_available === false);
+
+  const active = (controller: AbortController) => checking.current === controller &&
+    !controller.signal.aborted && getState().epoch === epoch;
+
+  async function checkConnection(result: PairResponse, retry = false) {
+    const controller = checking.current;
+    if (!controller || !active(controller)) return;
+    setBusy(true);
+    setError(!retry && result.handshake_error ? pairError(result.handshake_error) : '');
+    setStage(!retry && (result.handshake_error || result.handshake_status === 'failed') ? 'failed' : 'handshaking');
+    try {
+      const snapshot = await refreshMeshAfterWrite(controller.signal);
+      if (!active(controller)) return;
+      const node = (snapshot?.nodes ?? snapshot?.peers)?.find(row => row.id !== snapshot?.self?.id &&
+        matchesTarget(peer, result, row, snapshot?.peers?.find(entry => entry.id === row.id)));
+      if ((result.transport === 'lan' || lan) && (snapshot?.crypto_available === false ||
+          node?.crypto_available === false || (!retry && result.crypto_available === false))) {
+        setStage('failed');
+        setError(t('pairCryptoRequired'));
+        return;
+      }
+      const next = handshakeStage(result, node, retry);
+      setStage(next);
+      if (next === 'connected') success(result);
+      else if (next === 'failed') {
+        const reason = node?.handshake_error || result.handshake_error;
+        if (reason) setError(pairError(reason));
+      } else if (!snapshot) setError(getState().meshError);
+    } catch (err) {
+      if (active(controller)) { setStage('saved'); setError(pairError(err)); }
+    } finally { if (active(controller)) setBusy(false); }
+  }
+
   async function submit() {
-    if (!/^[0-9]{6}$/.test(code) || busy) return;
+    if (!/^[0-9]{6}$/.test(code) || busy || blocked || receipt) return;
+    const controller = checking.current = new AbortController();
     setBusy(true);
     setError('');
     let end: (() => void) | undefined;
     try {
       end = beginWrite(epoch);
       const result = await pairPeer({ code, tailscale_ip: peer.ip, port: peer.port, mutual: localSetup && mutual });
-      if (!result?.paired) throw new Error(result?.error || t('pairFailed'));
-      success(result);
-      void refreshMesh();
-    } catch (err) { setError(errorText(err)); }
-    finally { end?.(); setBusy(false); }
+      if (!active(controller)) return;
+      if (result?.paired !== true) throw new Error(result?.error || t('pairFailed'));
+      setCode('');
+      setReceipt(result);
+      void checkConnection(result);
+    } catch (err) { if (active(controller)) { setError(pairError(err)); setBusy(false); } }
+    finally { end?.(); }
   }
+  if (receipt) return <Modal title={t('pairNode')} close={close}>
+    <div class="stack">
+      <strong role="status">{peer.name} · {t('pairSaved')}
+        {stage === 'handshaking' && ' · ' + t('pairHandshaking')}
+        {stage === 'failed' && ' · ' + t('pairHandshakeFailed')}
+        {stage === 'connected' && ' · ' + t('pairConnected')}
+      </strong>
+      {error && <Notice error>{error}</Notice>}
+      {stage !== 'connected' && <p>{lan ? t('pairLanChecklist') : t('pairPending')}</p>}
+      <div class="row wrap">
+        <button type="button" onClick={close}>{t('close')}</button>
+        <button type="button" disabled={busy} class="primary" onClick={() => void checkConnection(receipt, true)}>{t('refresh')}</button>
+      </div>
+    </div>
+  </Modal>;
   return <Modal title={t('pairNode')} close={close} busy={busy}>
     <form class="stack" onSubmit={event => { event.preventDefault(); void submit(); }}>
       <p>{t('checkPeer')} <strong>{peer.name}</strong>{t('peerCode')}</p>
       <label class="field"><span>{t('nodeIp')}</span><input type="text" value={peer.ip} readOnly/></label>
       <label class="field"><span>{t('port')}</span><input type="text" value={peer.port} readOnly/></label>
+      {lan && <Notice error={blocked}>{blocked ? t('pairCryptoRequired') : t('pairLanRequirement')}</Notice>}
       <label class="field"><span>{t('pairCode')}</span>
         <input class="pair-code" type="text" value={code} inputMode="numeric" autoComplete="one-time-code" autoFocus
           pattern="[0-9]{6}" maxLength={6} required disabled={busy}
@@ -60,7 +177,7 @@ function PairDialog({ peer, close, success, localSetup }: {
       {localSetup && <label class="row"><input type="checkbox" checked={mutual} disabled={busy}
         onChange={event => setMutual(event.currentTarget.checked)}/>{t('mutual')}</label>}
       {error && <Notice error>{error}</Notice>}
-      <button type="submit" class="primary" disabled={busy || code.length !== 6}>{busy ? t('pairing') : t('confirmPair')}</button>
+      <button type="submit" class="primary" disabled={busy || blocked || code.length !== 6}>{busy ? t('pairing') : t('confirmPair')}</button>
     </form>
   </Modal>;
 }
@@ -96,7 +213,7 @@ function HostNodePanel({ setWorking, close }: { setWorking: (value: boolean) => 
           const next = await readHostNode(abort.signal);
           if (!abort.signal.aborted && version === mutation.current) show(next);
         } catch (err) {
-          if (!abort.signal.aborted && version === mutation.current) setError(setupError(err));
+          if (!abort.signal.aborted && version === mutation.current) setError(pairError(err));
         } finally {
           if (!abort.signal.aborted && version === mutation.current) setBusy(false);
         }
@@ -110,7 +227,7 @@ function HostNodePanel({ setWorking, close }: { setWorking: (value: boolean) => 
   useEffect(() => {
     if (!paired) return;
     const timer = window.setTimeout(() => {
-      void refreshMesh();
+      void refreshMeshAfterWrite();
       closeRef.current();
     }, 1500);
     return () => window.clearTimeout(timer);
@@ -146,7 +263,7 @@ function HostNodePanel({ setWorking, close }: { setWorking: (value: boolean) => 
     attempt.current = undefined;
     setBusy(true); setWorking(true); setError('');
     try { show(await changeHostNode(action)); }
-    catch (err) { setError(setupError(err)); }
+    catch (err) { setError(pairError(err)); }
     finally { updating.current = false; setBusy(false); setWorking(false); }
   }
 
@@ -158,7 +275,7 @@ function HostNodePanel({ setWorking, close }: { setWorking: (value: boolean) => 
   return <div class="stack peer-row">
     <p>{t('pairingHint')}</p>
     {error && <Notice error>{error}</Notice>}
-    {host?.error && !error && <Notice error>{host.error}</Notice>}
+    {host?.error && !error && <Notice error>{pairError(host.error)}</Notice>}
     {!busy && host && !host.tailscale_available && !host.running &&
       <Notice>{t('noTailscale')}</Notice>}
     {host?.running && <>
@@ -215,7 +332,7 @@ export default function PairModal({ close, onNotice, onOpenColab }: {
     const abort = new AbortController();
     setError(''); setScanning(true);
     void discoverMesh(abort.signal).then(result => { if (!abort.signal.aborted) setDiscovery(result); })
-      .catch(err => { if (!abort.signal.aborted) setError(errorText(err)); })
+      .catch(err => { if (!abort.signal.aborted) setError(pairError(err)); })
       .finally(() => { if (!abort.signal.aborted) setScanning(false); });
     return () => abort.abort();
   }, [scan, ready, demo, hostTab]);
@@ -234,7 +351,7 @@ export default function PairModal({ close, onNotice, onOpenColab }: {
       onNotice(result.remote_revoked ? t('revoked', { name: revoke.name })
         : t('localOnly', { name: revoke.name }));
       setRevoke(undefined); setPaired('');
-      await refreshMesh();
+      await refreshMeshAfterWrite();
       setScan(v => v + 1);
     } catch (err) { setRevokeError(errorText(err)); }
     finally { end?.(); setRevoking(false); }
@@ -245,10 +362,10 @@ export default function PairModal({ close, onNotice, onOpenColab }: {
     !nodes.some(node => node.id === peer.id || node.tailscale_ip === peer.ip));
 
   if (target) {
-    return <PairDialog key={target.key} peer={target} localSetup={localSetup} close={() => setTarget(undefined)} success={receipt => {
+    return <PairDialog key={target.key} peer={target} discovery={discovery} localSetup={localSetup && !isLanPeer(target.ip)} close={() => setTarget(undefined)} success={receipt => {
       setPaired(target.key); setTarget(undefined); close();
-      onNotice(receipt.host_confirmed === false ? t('pendingPeer')
-        : receipt.mutual ? t('mutualDone') : t('oneWayDone'));
+      onNotice(t('pairConnected') + ' · ' + (receipt.host_confirmed === false ? t('pendingPeer')
+        : receipt.mutual ? t('mutualDone') : t('oneWayDone')));
     }}/>;
   }
   if (revoke) {

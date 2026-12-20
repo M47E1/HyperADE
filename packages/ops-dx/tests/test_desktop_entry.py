@@ -92,6 +92,45 @@ class DesktopTests(IsolatedHome):
             self.assertTrue((self.home / ".config/systemd/user" / self.unit.name).is_file())
             self.assertFalse(any((self.home / rc).exists() for rc in (".bashrc", ".zshrc")))
 
+    def test_port_is_part_of_shortcut_and_service_ownership(self):
+        for platform, shortcut, service in (("linux", self.shortcut, self.unit), ("darwin", self.command, self.plist)):
+            with self.subTest(platform=platform):
+                self.invoke(platform, "install", "--service", "--port", "1024")
+                original = shortcut.read_bytes(), service.read_bytes()
+                listen = ["--listen", "127.0.0.1:1024"]
+                if platform == "linux":
+                    for line in (ini(shortcut)["Desktop Entry"]["Exec"], ini(service)["Service"]["ExecStart"]):
+                        self.assertTrue(line.endswith(' "--listen" "127.0.0.1:1024"'))
+                else:
+                    self.assertEqual(shlex.split(shortcut.read_text().splitlines()[1])[-3:], ["--app", *listen])
+                    self.assertEqual(plistlib.loads(original[1])["ProgramArguments"][-3:], ["up", *listen])
+                for action in ("install", "remove"):
+                    for args in ((), ("--port", "65535")):
+                        self.assertIn("Refusing", self.invoke(platform, action, "--service", *args, status=2))
+                        self.assertEqual((shortcut.read_bytes(), service.read_bytes()), original)
+                self.invoke(platform, "remove", "--service", "--port", "1024")
+                self.assertFalse(shortcut.exists() or service.exists())
+
+    def test_invalid_ports_rejected_before_writes(self):
+        for action in ("install", "remove"):
+            for value in ("0", "1023", "65536", "1.5", "abc"):
+                with self.subTest(action=action, port=value), self.assertRaises(SystemExit):
+                    self.invoke("linux", action, "--port", value)
+        self.assertEqual(list(self.home.iterdir()), [])
+
+    def test_omitted_port_preserves_legacy_bytes(self):
+        command = [sys.executable, "-I", "-S", "-B", str(self.script)]
+        self.invoke("linux", "install", "--service")
+        for path, quote in ((self.shortcut, desktop._desktop_arg), (self.unit, desktop._unit_arg)):
+            template = (ROOT / "packaging/linux" / path.name).read_text(encoding="utf-8")
+            self.assertEqual(path.read_bytes(), template.replace("{{COMMAND}}", " ".join(map(quote, command))).encode())
+        self.invoke("darwin", "install", "--service")
+        expected = "#!/bin/sh\nexec " + shlex.join([*command, "up", "--app"]) + "\n"
+        self.assertEqual(self.command.read_bytes(), expected.encode())
+        agent = plistlib.loads((ROOT / "packaging/macos/io.hyperade.hub.plist.tmpl").read_bytes())
+        agent["ProgramArguments"] = [*command, "up"]
+        self.assertEqual(self.plist.read_bytes(), plistlib.dumps(agent))
+
     def test_macos_script_plist_and_explicit_bootstrap(self):
         self.script = self.home / "App <one> & user's $name" / "hyperade.py"
         expected = [sys.executable, "-I", "-S", "-B", str(self.script), "up"]

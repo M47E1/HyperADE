@@ -1,6 +1,7 @@
 import { t } from '../i18n';
 import { useEffect, useState } from 'preact/hooks';
 import { createDesktopShortcut, isNative } from '../native';
+import { availableLocalAgents } from '../onboarding';
 import { useStore } from '../state';
 import { agentDisplay, probeLabel } from '../types';
 import { Modal, Notice } from '../ui';
@@ -42,6 +43,7 @@ export default function OnboardingModal({ open, onComplete, onAddCompute, onOpen
 
   if (!open) return null;
 
+  const agents = availableLocalAgents(local);
   const optional = (action: () => void) => { setStep(2); action(); };
   return <Modal title={t('welcome')} close={onComplete}>
     <div class="stack onboarding">
@@ -53,12 +55,15 @@ export default function OnboardingModal({ open, onComplete, onAddCompute, onOpen
       {step === 0 && <div class="stack">
         <div class="row wrap"><ThemeSwitches disabled={disabled} chooseTheme={chooseTheme}/></div>
         <h3>{t('confirmAgents')}</h3>
-        {local?.adapters.length ? <ul class="onboarding-agents">
-          {local.adapters.map(agent => <li key={agent.id} class="row spread">
+        {agents.length ? <ul class="onboarding-agents">
+          {agents.map(agent => <li key={agent.id} class="row spread">
             <span>{agentDisplay(agent.id, agent.display_name)}</span>
             <span class="badge">{agent.probe_status ? t(probeLabel[agent.probe_status]) : agent.online ? t('online') : t('unavailable')}</span>
           </li>)}
-        </ul> : <p>{t('noLocalAgents')}</p>}
+        </ul> : <>
+          <p>{t('noLocalAgents')}</p>
+          <div><a href="#settings/agents" onClick={onComplete}>{t('setupAgentsNow')}</a></div>
+        </>}
       </div>}
       {step === 1 && <div class="stack">
         <h3>{t('optional')}</h3>

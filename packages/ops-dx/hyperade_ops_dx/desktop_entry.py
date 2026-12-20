@@ -51,18 +51,26 @@ def _unit_arg(arg):
     return '"' + quoted + '"'
 
 
-def _entries(launcher, service):
+def _port(value):
+    if not value.isascii() or not value.isdecimal() or not 1024 <= int(value) <= 65535:
+        raise argparse.ArgumentTypeError("Expected a port in 1024..65535")
+    return int(value)
+
+
+def _entries(launcher, service, port=None):
     home = _absolute(Path.home())
     python, script = str(_absolute(sys.executable)), str(_absolute(launcher))
     command = [python, "-I", "-S", "-B", script]
+    listen = ["--listen", f"127.0.0.1:{port}"] if port is not None else []
     if sys.platform == "darwin":
-        shortcut = "#!/bin/sh\nexec " + shlex.join([*command, "up", "--app"]) + "\n"
+        shortcut = "#!/bin/sh\nexec " + shlex.join([*command, "up", "--app", *listen]) + "\n"
         yield Entry(home / "Applications/HyperADE.command", shortcut.encode(), executable=True)
         if service:
             name = "io.hyperade.hub.plist"
             agent = plistlib.loads((_TEMPLATES / "macos" / (name + ".tmpl")).read_bytes())
             paths = {"{{PYTHON}}": python, "{{LAUNCHER}}": script}
             agent["ProgramArguments"] = [paths.get(arg, arg) for arg in agent["ProgramArguments"]]
+            agent["ProgramArguments"].extend(listen)
             yield Entry(home / "Library/LaunchAgents" / name, plistlib.dumps(agent),
                         enabled=plistlib.dumps(dict(agent, RunAtLoad=True)))
     else:
@@ -71,6 +79,10 @@ def _entries(launcher, service):
 
         def render(path, quote):
             template = (_TEMPLATES / "linux" / path.name).read_text(encoding="utf-8")
+            if listen:
+                suffix = " " + " ".join(map(quote, listen))
+                template = "\n".join(line + suffix if line.startswith(("Exec=", "ExecStart=")) else line
+                                     for line in template.split("\n"))
             return Entry(path, template.replace("{{COMMAND}}", " ".join(map(quote, command))).encode())
 
         data = _absolute(os.environ.get("XDG_DATA_HOME") or home / ".local/share")
@@ -166,13 +178,14 @@ def main(argv=None, *, launcher=None):
     install.add_argument("--enable-service", action="store_true", help="also install and start the user service")
     for action in (install, actions.add_parser("remove", allow_abbrev=False)):
         action.add_argument("--service", action="store_true", help="include the user service file")
+        action.add_argument("--port", type=_port, help="Hub loopback port (1024..65535)")
     args = parser.parse_args(argv)
     if sys.platform not in ("linux", "darwin"):
         print("Desktop installation unsupported here. On Windows use the native shell and installer.", file=sys.stderr)
         return 2
     try:
         enable = getattr(args, "enable_service", False)
-        entries = list(_entries(launcher or _ROOT / "scripts/hyperade.py", args.service or enable))
+        entries = list(_entries(launcher or _ROOT / "scripts/hyperade.py", args.service or enable, args.port))
         if enable:
             tool = "launchctl" if sys.platform == "darwin" else "systemctl"
             executable = shutil.which(tool)

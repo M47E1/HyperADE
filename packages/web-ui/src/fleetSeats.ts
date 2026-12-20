@@ -1,4 +1,5 @@
 import { t } from './i18n';
+import { countAvailableAgents } from './onboarding';
 import type { MeshAdapter, MeshNode } from './types';
 
 export type FleetNodeLike = Pick<MeshNode, 'id' | 'name' | 'kind' | 'transport' | 'capabilities' | 'online' | 'rtt_ms' | 'compute' | 'ephemeral' | 'drop_enabled'> & {
@@ -133,7 +134,7 @@ export function formatTtl(expiresAt?: string, nowMs = Date.now()): string {
 }
 
 export function agentDensityMode(node: Pick<FleetNodeLike, 'adapters' | 'capabilities' | 'compute' | 'kind' | 'transport' | 'ephemeral'>): DensityMode {
-  const count = node.adapters.length;
+  const count = countAvailableAgents(node);
   if (count === 0 && (node.capabilities?.compute || Boolean(node.compute) || isEphemeralNode(node) || node.kind === 'endpoint')) {
     return 'compute-only';
   }
@@ -144,8 +145,9 @@ export function agentDensityMode(node: Pick<FleetNodeLike, 'adapters' | 'capabil
 
 export function fleetNodeSummary(node: FleetNodeLike): string {
   const c = node.compute;
-  const agents = t('agentTotal', { count: node.adapters.length });
-  if (node.adapters.length === 0 && c) {
+  const count = countAvailableAgents(node);
+  const agents = t('agentTotal', { count });
+  if (count === 0 && c) {
     if (c.vram_total_mb) return `${agents} · ${Math.round(c.vram_total_mb / 1024)}G GPU`;
     if (c.gpu_name) return `${agents} · ${c.gpu_name}`;
   }

@@ -12,6 +12,7 @@ import unittest
 from unittest.mock import Mock, patch
 from urllib.parse import urlsplit
 
+from hyperade_drop.fs import Directory
 from hyperade_drop.protocol import TEMP_PREFIX, DropError
 from hyperade_loopback_auth import ENV_TOKEN, verify_peer
 from hyperade_node_agent import NodeApp
@@ -57,15 +58,166 @@ class DoctorTests(IsolatedFiles):
         self.assertEqual([call.args[0] for call in which.call_args_list], ["git", *(cmd for _, cmd in doctor.ADAPTERS)])
         self.assertEqual(report["web_ui"], {"built": True, "path": str(dist), "index_html": str(dist / "index.html")})
         self.assertEqual(report["listen"], {"host": "::1", "port": 32123, "in_use": True})
+        dimensions = report["dimensions"]
+        self.assertEqual(dimensions["runtime"]["status"], "ready")
+        self.assertTrue(dimensions["runtime"]["web_ui_assets_ok"])
+        self.assertEqual(dimensions["listen"]["status"], "in_use")
+        self.assertFalse(dimensions["listen"]["ok"])
+        self.assertEqual(dimensions["agents"]["available"], ["codex", "pi-rpc"])
+        self.assertEqual(dimensions["agents"]["available_count"], 2)
         runner.assert_called_once_with(["tailscale", "status", "--json"], capture_output=True, check=True, timeout=3.0)
         port_probe.assert_called_once_with("::1", 32123)
         formatted = doctor.format_doctor_report(report)
-        for phrase in ("ready", "codex", "online", "another --listen address"):
+        for phrase in ("ready", "codex", "online", "another --listen address", "Runtime:", "Listen:", "Agents:"):
             self.assertIn(phrase, formatted)
         self.assertEqual(json.loads(json.dumps(report)), report)
 
+    def test_runtime_ready_with_no_clis_no_crypto_and_unverified_listener(self):
+        (self.root / "index.html").touch()
+        with patch("importlib.util.find_spec", return_value=None) as spec:
+            report = doctor.run_doctor(web_dist=self.root, which=lambda _: None,
+                                       runner=Mock(side_effect=FileNotFoundError), port_probe=Mock(side_effect=OSError))
+        spec.assert_called_with("cryptography")
+        self.assertTrue(report["ok"])
+        dimensions = report["dimensions"]
+        self.assertFalse(dimensions["runtime"]["crypto_available"])
+        self.assertFalse(dimensions["runtime"]["git_available"])
+        self.assertEqual(dimensions["listen"]["status"], "unverified")
+        self.assertFalse(dimensions["listen"]["ok"])
+        self.assertIn("manually", dimensions["listen"]["hints"][0])
+        agents = dimensions["agents"]
+        self.assertEqual((agents["ok"], agents["status"], agents["available_count"]), (False, "none", 0))
+        self.assertEqual(agents["missing_count"], agents["total_count"])
+        self.assertIn("Settings → Agents & ACP", agents["hints"][0])
+        self.assertIn("PATH", doctor.format_doctor_report(report))
+
+    def test_broken_entry_is_distinct_from_absent_build(self):
+        dist = self.root / "web-dist"
+        dist.mkdir()
+        (dist / "index.html").write_text('<script type="module" src="/assets/start.js?v=2#x"></script>')
+        self.assertIsNone(launcher.resolve_web_dist(repo_root=self.root))
+        with patch("importlib.util.find_spec", return_value=object()):
+            report = doctor.run_doctor(repo_root=self.root, which=lambda _: None, listen="127.0.0.1:0",
+                                       runner=Mock(side_effect=FileNotFoundError))
+        self.assertFalse(report["ok"])
+        runtime = report["dimensions"]["runtime"]
+        self.assertEqual(runtime["status"], "not_ready")
+        self.assertTrue(runtime["crypto_available"])
+        self.assertTrue(runtime["web_ui_built"])
+        self.assertFalse(runtime["web_ui_assets_ok"])
+        self.assertEqual(runtime["missing_assets"], ["assets/start.js"])
+        self.assertEqual(report["dimensions"]["listen"]["status"], "available")
+        output = doctor.format_doctor_report(report)
+        self.assertIn("assets/start.js", output)
+        self.assertIn("Crypto dependency (cryptography): detected", output)
+        self.assertIn("no TCP listener detected", output)
+        self.assertNotIn("not built", output)
+
+    def test_validate_entry_scripts_and_search_past_broken_dist(self):
+        dist = self.root / "web-dist"
+        dist.mkdir()
+        index = dist / "index.html"
+        self.assertEqual(launcher.validate_web_dist(dist), ["index.html"])
+        for html in ("", "<p>test</p>", """<!-- <script src="ghost.js"></script> -->
+                <div src="not-a-script.js"></div><script>1</script>
+                <noscript><script src="fallback.js"></script></noscript>
+                <script>const example = '<script src="example.js">';</script>
+                <script src="//cdn.invalid/a.js"></script><script src="https://cdn.invalid/x"></script>
+                <script src="HTTP://cdn.invalid/b"></script><script src="data:text/javascript,0"></script>
+                <script src="blob:abc"></script>"""):
+            index.write_text(html)
+            self.assertEqual(launcher.validate_web_dist(dist), [])
+        index.write_text("""<SCRIPT data-src="fake" src='./app%20main.js#x'></SCRIPT>
+                            <script src="%2e%2e/outside.js"></script><script src=dir.js></script>""")
+        (dist / "app main.js").write_bytes(b"x")
+        (self.root / "outside.js").write_bytes(b"x")
+        (dist / "dir.js").mkdir()
+        self.assertEqual(launcher.validate_web_dist(dist), ["../outside.js", "dir.js"])
+        dev = self.root / "packages/web-ui/dist"
+        dev.mkdir(parents=True)
+        (dev / "index.html").touch()
+        self.assertEqual(launcher.resolve_web_dist(repo_root=self.root), dev)
+
+    def test_unreadable_entry_and_index_are_rejected(self):
+        index, script = self.root / "index.html", self.root / "entry.js"
+        index.write_text('<script src="/entry.js"></script>')
+        script.write_bytes(b"x")
+        original = Directory.open_read
+        for blocked in (index, script):
+            def limited(parent, name):
+                if parent.path / name == blocked:
+                    raise PermissionError()
+                return original(parent, name)
+            with patch.object(Directory, "open_read", limited):
+                self.assertEqual(launcher.validate_web_dist(self.root), [blocked.name])
+                self.assertIsNone(launcher.resolve_web_dist(self.root, repo_root=self.root))
+
+    def test_empty_script_rejected_in_raw_temp_path(self):
+        with TemporaryDirectory() as home:
+            dist = Path(home)
+            (dist / "index.html").write_text('<noscript><script src="skip.js"></script></noscript>'
+                                             '<script src="entry.js"></script>')
+            script = dist / "entry.js"
+            script.touch()
+            self.assertEqual(launcher.validate_web_dist(dist), ["entry.js"])
+            script.write_bytes(b"x")
+            self.assertEqual(launcher.validate_web_dist(dist), [])
+
+    @unittest.skipUnless(os.name == "nt", "Windows junctions only")
+    def test_junction_rejected_at_root_ancestor_and_script_directory(self):
+        import _winapi
+
+        dist = self.root / "web-dist"
+        real = self.root / "real"
+        (real / "nested").mkdir(parents=True)
+        (real / "index.html").touch()
+        (real / "nested/index.html").touch()
+        (real / "entry.js").write_bytes(b"x")
+        try:
+            _winapi.CreateJunction(str(real), str(dist))
+        except (OSError, AttributeError) as exc:
+            self.skipTest(f"Cannot create a junction: {exc}")
+        self.assertEqual(launcher.validate_web_dist(dist), ["index.html"])
+        self.assertIsNone(launcher.resolve_web_dist(repo_root=self.root))
+        self.assertEqual(launcher.validate_web_dist(dist / "nested"), ["index.html"])
+        (self.root / "index.html").write_text('<script src="web-dist/entry.js"></script>')
+        self.assertEqual(launcher.validate_web_dist(self.root), ["web-dist/entry.js"])
+
+    def test_index_and_script_must_be_single_link_files(self):
+        index = self.root / "index.html"
+        index.write_text('<script src="main.js"></script>')
+        script = self.root / "main.js"
+        script.write_bytes(b"x")
+        alias = self.root / "alias"
+        for entry in (index, script):
+            try:
+                alias.hardlink_to(entry)
+            except OSError as exc:
+                self.skipTest(f"Cannot create a hard link: {exc}")
+            self.assertEqual(launcher.validate_web_dist(self.root), [entry.name])
+            alias.unlink()
+        self.assertEqual(launcher.validate_web_dist(self.root), [])
+
+    def test_out_of_tree_script_symlink_rejected(self):
+        dist = self.root / "web-dist"
+        dist.mkdir()
+        (dist / "index.html").write_text('<script src="entry.js"></script>')
+        target = self.root / "external.js"
+        target.write_bytes(b"x")
+        self.symlink(dist / "entry.js", target)
+        self.assertEqual(launcher.validate_web_dist(dist), ["entry.js"])
+
+    def test_linked_script_is_rejected_even_inside_dist(self):
+        (self.root / "index.html").write_text('<script src="alias.js"></script>')
+        script = self.root / "entry.js"
+        script.write_bytes(b"x")
+        self.symlink(self.root / "alias.js", script)
+        self.assertEqual(launcher.validate_web_dist(self.root), ["alias.js"])
+
     def test_default_port_probe_only_connects_to_ip_literals(self):
         with patch.object(doctor.socket, "socket") as factory:
+            for host in ("0.0.0.0", "::"):
+                self.assertIsNone(doctor._port_in_use(host, 12345))
             handle = factory.return_value.__enter__.return_value
             handle.connect_ex.return_value = 0
             self.assertTrue(doctor._port_in_use("::1", 12345))

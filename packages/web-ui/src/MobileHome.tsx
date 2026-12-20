@@ -9,6 +9,7 @@ import { MobileMesh } from './MobileMesh';
 import { ExtensionHost, extensionSlots } from './extensions';
 import { agentDensityMode, formatTtl, isEphemeralNode, transportBadge } from './fleetSeats';
 import { nodeIsOnline } from './state';
+import { availableLocalAgents } from './onboarding';
 import { cardId, type TopologyProps } from './topologyData';
 import { AgentCard } from './UnitCards';
 
@@ -18,8 +19,8 @@ export function MobileHome({ data, onPair }: TopologyProps) {
   const rawRoster = [...(data.local ? [data.local] : []), ...data.remotes];
   const orderedRoster = data.fleetMode
     ? [...rawRoster].sort((a, b) => {
-        const aAct = a.adapters.some(ag => data.running(a, ag)) ? 1 : 0;
-        const bAct = b.adapters.some(ag => data.running(b, ag)) ? 1 : 0;
+        const aAct = availableLocalAgents(a).some(ag => data.running(a, ag)) ? 1 : 0;
+        const bAct = availableLocalAgents(b).some(ag => data.running(b, ag)) ? 1 : 0;
         if (aAct !== bAct) return bAct - aAct;
         return Number(nodeIsOnline(b)) - Number(nodeIsOnline(a));
       })
@@ -36,7 +37,7 @@ export function MobileHome({ data, onPair }: TopologyProps) {
     el?.scrollIntoView({ behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block: 'center' });
   };
   return <div ref={root} className="mobile-topology">
-    <MobileMesh data={data} onPair={onPair} onJumpCard={jumpMobileCard}/>
+    <MobileMesh data={data} onPair={onPair} onJumpCard={jumpMobileCard} visibleRoster={visibleRoster}/>
     {data.fleetMode && <div className="mobile-fleet-strip" role="group" aria-label={t('quickNodes')}>
       <button type="button" className="mobile-fleet-pill" aria-pressed={!focusedId} onClick={() => setFocusedId('')}>
         {t('allNodes', { count: orderedRoster.length })}
@@ -44,7 +45,7 @@ export function MobileHome({ data, onPair }: TopologyProps) {
       {orderedRoster.map(node => {
         const cloud = isEphemeralNode(node);
         const online = nodeIsOnline(node);
-        const activeN = node.adapters.filter(a => data.running(node, a)).length;
+        const activeN = availableLocalAgents(node).filter(a => data.running(node, a)).length;
         return <button key={node.id} type="button"
           className={'mobile-fleet-pill' + (cloud ? ' is-cloud' : '')}
           aria-pressed={focusedId === node.id}
@@ -62,6 +63,7 @@ export function MobileHome({ data, onPair }: TopologyProps) {
       const local = node === data.local;
       const kind = node.kind ?? 'host';
       const density = agentDensityMode(node);
+      const agents = availableLocalAgents(node);
       const secNo = String(i + (showLocalExt ? 2 : 1)).padStart(2, '0');
       return <section key={node.id} className="mobile-section">
         <Section n={secNo} name={density === 'compute-only' ? t('cloudCompute') : local ? t('localHarness') : t('remoteHarness')}
@@ -74,12 +76,11 @@ export function MobileHome({ data, onPair }: TopologyProps) {
           <span>{[node.compute?.vram_total_mb && `VRAM ${Math.round(((node.compute.vram_used_mb ?? 0) / node.compute.vram_total_mb) * 100)}%`,
             node.compute?.tok_s != null && `${node.compute.tok_s.toFixed(1)} tok/s`,
             formatTtl(node.ephemeral?.expires_at)].filter(Boolean).join(' · ') || t('managedCompute')}</span>
-        </div> : <>
-          {node.adapters.map((agent, j) => <AgentCard key={cardId(node, agent)} node={node} agent={agent} demo={data.demo} canProbe={data.localSetup}
+        </div> : agents.length
+          ? agents.map((agent, j) => <AgentCard key={cardId(node, agent)} node={node} agent={agent} demo={data.demo} canProbe={data.localSetup}
             code={String(j + 1).padStart(2, '0') + ' / ' + agent.id.toUpperCase()}
-            active={data.running(node, agent)} simulated={data.simulated(node, agent)}/>)}
-          {!node.adapters.length && <p className="empty-note">{t('noAgents')}</p>}
-        </>}
+            active={data.running(node, agent)} simulated={data.simulated(node, agent)}/>)
+          : <p className="empty-note">{t('noAgents')}</p>}
         <ExtensionHost kind="topology_node_card" nodeId={node.id} local={local} nodeKind={kind} position="after_agents" extensions={data.extensions}/>
       </section>;
     })}

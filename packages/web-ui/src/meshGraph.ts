@@ -1,5 +1,6 @@
 import { t } from './i18n';
 import { isEphemeralNode, transportBadge } from './fleetSeats';
+import { availableLocalAgents } from './onboarding';
 import { nodeIsOnline } from './state';
 import { agentDisplay, spriteFamily, type AgentTarget } from './types';
 import { availability, cardId, type TopologyProps } from './topologyData';
@@ -48,7 +49,7 @@ export function meshGraph(data: TopologyProps['data'], mobile: boolean) {
       hostPos.set(node.id, { x, y, angle });
       nodes.push({ id, x, y, label: trim(node.name, 16), info: linked ? avail : t('unverified'), sub: avail, color, live: linked, host: true, hostId: node.id, ephemeral: cloud });
       edges.push({ a: id, b: 'ts', live: linked, color, dashed: cloud });
-      const leaves = node.adapters.slice(0, 4);
+      const leaves = availableLocalAgents(node).slice(0, 4);
       const spread = leaves.length > 1 ? Math.min(1.55, 0.48 * (leaves.length - 1)) : 0;
       leaves.forEach((agent, j) => {
         const aAngle = angle + (leaves.length > 1 ? (j / (leaves.length - 1) - 0.5) * spread : 0);
@@ -113,7 +114,7 @@ export function meshGraph(data: TopologyProps['data'], mobile: boolean) {
     nodes.push({ id, x, y, label: trim(node.name, mobile ? 11 : 18), info: linked ? avail : t('unverified'), sub: avail, color, live: linked, host: true, hostId: node.id, ephemeral: cloud });
     edges.push({ a: id, b: 'ts', live: meshLive && linked, color, dashed: cloud });
     const anchors = mobile ? (local ? pts.ml : pts.mp) : (local ? pts.dl : pts.dp);
-    for (const [j, agent] of node.adapters.entries()) {
+    for (const [j, agent] of availableLocalAgents(node).entries()) {
       const name = agentDisplay(agent.id, agent.display_name), live = data.running(node, agent), card = cardId(node, agent);
       const agentColor = spriteFamily(agent.id)[1];
       const base = anchors[j];

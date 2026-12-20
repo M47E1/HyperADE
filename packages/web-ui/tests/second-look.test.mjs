@@ -82,6 +82,7 @@ const { default: CommanderView, secondLookReplyIndex, jumps } = await import(awa
 }, source => `
   import { useState, useMemo, useCallback, useRef, useEffect } from 'preact/hooks';
   import { getState, useStore } from '../state';
+  import { hasAvailableAgents } from '../onboarding';
   import { clampExtraPanes, maxSplitColumns } from '../splitHelpers';
   const AgentPane = 'pane', Suspense = 'suspense', SecondLookModal = 'review';
   const useMedia = q => q.includes('min-width'), threadKey = (_, id) => id, canonicalThread = (_, __, id) => id;

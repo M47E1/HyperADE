@@ -4,9 +4,12 @@ using System.IO;
 using System.Net;
 using System.Net.Http;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
+using Microsoft.Win32.SafeHandles;
 
 namespace HyperADE.DesktopShell;
 
@@ -32,6 +35,11 @@ internal sealed class Backend(int port, bool demo) : IDisposable
 
     internal async Task StartAsync(CancellationToken ct)
     {
+        BrowserVerified = false;
+        // A browser retry must not turn our live child into an external Hub or start a second one.
+        if (OwnsHub && !OwnedHubExited) { FindHub(); return; }
+        if (child is not null || job is not null) await StopOwnedHubAsync();
+        ct.ThrowIfCancellationRequested();
         bool ready = await Healthy(http, ct) is not null;
         ct.ThrowIfCancellationRequested();
         if (ready) { ownsHub = false; return; }
@@ -50,11 +58,8 @@ internal sealed class Backend(int port, bool demo) : IDisposable
         foreach (string arg in new[] { "-I", "-S", "-B", "-X", "utf8", "-c", bootstrap, JsonSerializer.Serialize(imports),
             "--listen", Origin.Authority, "--parent-stdin", "--data-dir", Path.Combine(Program.DataDirectory, "hub-data") })
             start.ArgumentList.Add(arg);
-        if (webDist is not null)
-        {
-            start.ArgumentList.Add("--web-dist");
-            start.ArgumentList.Add(webDist);
-        }
+        start.ArgumentList.Add("--web-dist");
+        start.ArgumentList.Add(webDist);
         if (demo) start.ArgumentList.Add("--demo");
         job = new HubJob();
         child = Process.Start(start) ?? throw new InvalidOperationException("Could not start Python.");
@@ -273,18 +278,134 @@ internal sealed class Backend(int port, bool demo) : IDisposable
         return int.TryParse(new string(name.Skip(7).TakeWhile(char.IsAsciiDigit).ToArray()), out int minor) ? minor : 0;
     }
 
-    private static (string Root, string[] Imports, string? WebDist) FindHub()
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FileInfoByHandle
+    {
+        public FileAttributes Attributes;
+        public System.Runtime.InteropServices.ComTypes.FILETIME Created, Accessed, Written;
+        public uint Volume, SizeHigh, SizeLow, Links, IndexHigh, IndexLow;
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern SafeFileHandle CreateFileW(string path, uint access, FileShare share,
+        nint security, FileMode mode, uint flags, nint template);
+
+    [DllImport("kernel32.dll", ExactSpelling = true)]
+    private static extern bool GetFileInformationByHandle(SafeFileHandle file, out FileInfoByHandle info);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern uint GetFinalPathNameByHandleW(SafeFileHandle file, StringBuilder path, int capacity, uint flags);
+
+    private static SafeFileHandle OpenPlain(string path, bool directory)
+    {
+        // OPEN_REPARSE_POINT | BACKUP_SEMANTICS: inspect the entry itself, never its target.
+        string expected = @"\\?\" + path;
+        var actual = new StringBuilder(expected.Length + 1);
+        var file = CreateFileW(expected, directory ? 0u : 0x80000000u,
+            directory ? FileShare.ReadWrite : FileShare.Read, 0, FileMode.Open, 0x02200000, 0);
+        if (!file.IsInvalid && GetFileInformationByHandle(file, out var info) &&
+            (info.Attributes & (FileAttributes.ReparsePoint | FileAttributes.Device | FileAttributes.Directory)) ==
+                (directory ? FileAttributes.Directory : 0) && (directory || info.Links == 1) &&
+            GetFinalPathNameByHandleW(file, actual, actual.Capacity, 0) == expected.Length &&
+            expected.Equals(actual.ToString(), StringComparison.OrdinalIgnoreCase)) return file;
+        file.Dispose();
+        throw new InvalidDataException();
+    }
+
+    internal static string[] ValidateWebDist(string webDist)
+    {
+        // Keep parents open without FILE_SHARE_DELETE through the reads, including the dist ancestors.
+        var parents = new Dictionary<string, SafeFileHandle>();
+        void Pin(string path)
+        {
+            if (!parents.ContainsKey(path)) parents.Add(path, OpenPlain(path, true));
+        }
+        static bool Unreadable(Exception ex) => ex is IOException or UnauthorizedAccessException or ArgumentException
+            or InvalidDataException or NotSupportedException;
+        try
+        {
+            if (webDist.Split('/', '\\').Contains("..")) throw new InvalidDataException();
+            string root = Path.GetFullPath(webDist);
+            string path = Path.GetPathRoot(root)!;
+            if (path.Length != 3 || path[1] != ':') throw new InvalidDataException();
+            Pin(path);
+            foreach (string part in root[path.Length..].Split('\\', StringSplitOptions.RemoveEmptyEntries))
+            {
+                path = Path.Combine(path, part);
+                Pin(path);
+            }
+            using var index = new FileStream(OpenPlain(Path.Combine(root, "index.html"), false), FileAccess.Read);
+            using var reader = new StreamReader(index, new UTF8Encoding(false, true));
+            var missing = new List<string>();
+            foreach (string name in EntryScripts(reader.ReadToEnd()).Distinct())
+            {
+                try
+                {
+                    if (name.Contains(':') || name.Contains('\\') || name.EndsWith('/')) throw new InvalidDataException();
+                    string parent = root;
+                    var parts = name.Split('/', StringSplitOptions.RemoveEmptyEntries);
+                    if (parts.Length == 0 || parts.Contains("..")) throw new InvalidDataException();
+                    foreach (string part in parts[..^1])
+                    {
+                        if (part == ".") continue;
+                        parent = Path.Combine(parent, part);
+                        Pin(parent);
+                    }
+                    using var file = new FileStream(OpenPlain(Path.Combine(parent, parts[^1]), false), FileAccess.Read);
+                    if (file.ReadByte() < 0) throw new InvalidDataException();
+                }
+                catch (Exception ex) when (Unreadable(ex)) { missing.Add(name.Length == 0 ? "index.html" : name); }
+            }
+            return missing.ToArray();
+        }
+        catch (Exception ex) when (Unreadable(ex)) { return ["index.html"]; }
+        finally { foreach (var parent in parents.Values) parent.Dispose(); }
+    }
+
+    private static IEnumerable<string> EntryScripts(string html)
+    {
+        // Consume whole tags and quoted values so comments, data-src and attribute text aren't scripts.
+        const RegexOptions options = RegexOptions.IgnoreCase | RegexOptions.CultureInvariant |
+            RegexOptions.Singleline | RegexOptions.NonBacktracking;
+        const string tags = """<!--.*?-->|<(?<tag>[a-z][\w:.-]*)(?<attrs>(?:"[^"]*"|'[^']*'|[^"'<>])*)>""";
+        const string attrs = """(?:"[^"]*"|'[^']*')|\ssrc\s*=\s*(?:"(?<src>[^"]*)"|'(?<src>[^']*)'|(?<src>[^\s"'<>]+))""";
+        var openings = new Regex(tags, options);
+        int offset = 0;
+        while (openings.Match(html, offset) is { Success: true } tag)
+        {
+            offset = tag.Index + tag.Length;
+            string element = tag.Groups["tag"].Value.ToLowerInvariant();
+            if (element is not ("script" or "noscript" or "style")) continue;
+            // Ignore raw text (including tag-like JS strings) and the no-JS fallback.
+            var end = new Regex($@"</{element}\s*>", options).Match(html, offset);
+            offset = end.Success ? end.Index + end.Length : html.Length;
+            if (element != "script") continue;
+            foreach (Match attr in Regex.Matches(tag.Groups["attrs"].Value, attrs, options))
+            {
+                string src = WebUtility.HtmlDecode(attr.Groups["src"].Value).Trim();
+                if (src.Length == 0 || Regex.IsMatch(src, @"^(?:https?:|data:|blob:|//)", options)) continue;
+                yield return Uri.UnescapeDataString(src.Split('?', '#')[0]).TrimStart('/');
+            }
+        }
+    }
+
+    private static (string Root, string[] Imports, string WebDist) FindHub()
     {
         static bool IsHub(string dir) => Directory.Exists(Path.Combine(dir, "hyperade_hub_gateway"));
+        static string RequireWebDist(string path)
+        {
+            var missing = ValidateWebDist(path);
+            if (missing.Length != 0)
+                throw new InvalidDataException($"前端入口文件缺失、不可读或路径不安全：{string.Join("、", missing)}。请重新构建前端或恢复完整安装包。");
+            return path;
+        }
         for (var dir = new DirectoryInfo(AppContext.BaseDirectory); dir is not null; dir = dir.Parent)
         {
             string packages = Path.Combine(dir.FullName, "packages");
             string hub = Path.Combine(dir.FullName, "hub");
             if (IsHub(hub))
             {
-                string webDist = Path.Combine(dir.FullName, "web-dist");
-                if (!File.Exists(Path.Combine(webDist, "index.html")))
-                    throw new FileNotFoundException("The portable HyperADE web build is missing.");
+                string webDist = RequireWebDist(Path.Combine(dir.FullName, "web-dist"));
                 string adapters = Path.Combine(hub, "adapters.zip");
                 return (dir.FullName, File.Exists(adapters) ? [hub, adapters] : [hub], webDist);
             }
@@ -293,8 +414,7 @@ internal sealed class Backend(int port, bool demo) : IDisposable
                 "adapters/codex", "adapters/acp", "adapters/agy-acp", "adapters/claude-code", "adapters/pi-rpc",
                 "adapters/dsh", "node-agent", "hub-gateway", "notify", "git-diff", "git-ops", "state-store", "qr-svg", "ops-dx", "ephemeral-worker"];
             string web = Path.Combine(packages, "web-ui", "dist");
-            return (dir.FullName, roots.Select(name => Path.Combine(packages, name)).ToArray(),
-                File.Exists(Path.Combine(web, "index.html")) ? web : null);
+            return (dir.FullName, roots.Select(name => Path.Combine(packages, name)).ToArray(), RequireWebDist(web));
         }
         throw new DirectoryNotFoundException("No packages/hub-gateway or bundled hub directory was found above HyperADEShell.exe.");
     }
@@ -305,6 +425,7 @@ internal sealed class Backend(int port, bool demo) : IDisposable
         var ownedJob = job;
         child = null;
         job = null;
+        ownsHub = false;
         try
         {
             if (owned is null) return;

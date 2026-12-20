@@ -2,6 +2,7 @@ import { t } from './i18n';
 import { useSyncExternalStore } from './kit';
 import { controlTurn, errorText, frameEvents, readExtensions, readMesh, readTheme, readThread, recoverSession, toggleDemo, watchEvents } from './api';
 import { loadFleetSeats, pickFleetSeat, reconcileFleetSeats, saveFleetSeats, swapFleetSeatsState, togglePinSeatState } from './fleetSeats';
+import { hasAvailableAgents, isAvailableAgent } from './onboarding';
 import type { FleetSeatsState } from './fleetSeats';
 import { visibleMessages as mergeText, type StreamMessage } from './replyText';
 import { commercial, isAdapterId, tabFromHash } from './types';
@@ -71,6 +72,7 @@ interface State {
   writes: number;
   commanderBusy: ReadonlyMap<string, string>;
   meshError: string;
+  meshLoading: boolean;
   modeError: string;
   themeError: string;
   theme: ThemeConfig;
@@ -99,7 +101,7 @@ function modeState(epoch: number) {
 
 let current: State = {
   ...modeState(0), tab: locationTab(), nodes: [], connection: 'connecting', demo: false, switching: false,
-  writes: 0, meshError: '', modeError: '', selection: blankSelection, dropNode: '', fleetSeats: loadFleetSeats(),
+  writes: 0, meshError: '', meshLoading: false, modeError: '', selection: blankSelection, dropNode: '', fleetSeats: loadFleetSeats(),
   pendingApprovals: 0, recovery: 0,
 };
 const listeners = new Set<() => void>();
@@ -227,10 +229,10 @@ function applyMesh(mesh: MeshState, requestedMode?: boolean, hubRtt?: number) {
   const nodes = meshNodes(mesh);
   const changed = demo !== current.demo;
   const selection = changed ? blankSelection : current.selection;
-  const node = nodes.find(row => row.id === selection.node && row.adapters?.length)
-    ?? nodes.find(row => row.online !== false && row.adapters?.length) ?? nodes.find(row => row.adapters?.length);
-  const adapter = node?.adapters.find(entry => entry.id === selection.adapter)?.id
-    ?? node?.adapters.find(entry => entry.online !== false)?.id ?? node?.adapters[0]?.id ?? '';
+  const node = nodes.find(row => row.id === selection.node && hasAvailableAgents(row))
+    ?? nodes.find(row => row.online !== false && hasAvailableAgents(row)) ?? nodes.find(hasAvailableAgents);
+  const adapter = node?.adapters.find(entry => entry.id === selection.adapter && isAvailableAgent(entry))?.id
+    ?? node?.adapters.find(isAvailableAgent)?.id ?? '';
   const valid = node?.id === selection.node && adapter === selection.adapter;
   const drop = changed ? '' : current.dropNode;
   const source = (demo ? nodes[0]?.id : mesh.self?.id) ?? nodes[0]?.id;
@@ -251,26 +253,74 @@ function applyMesh(mesh: MeshState, requestedMode?: boolean, hubRtt?: number) {
   });
 }
 
+export const MESH_TIMEOUT_MS = 30_000;
 let meshRead = 0;
+let meshInFlight: { epoch: number; controller: AbortController; promise: Promise<MeshState | undefined> } | undefined;
 let themeRead = 0;
 let themeWrite = 0;
 let themePending = 0;
 let themeQueue: Promise<unknown> = Promise.resolve();
 let extensionsRead = 0;
-export async function refreshMesh(signal?: AbortSignal): Promise<MeshState | undefined> {
-  if (current.switching) return undefined;
-  const request = ++meshRead;
+
+// A caller can stop waiting without cancelling a read shared with other views.
+function waitForMesh(read: Promise<MeshState | undefined>, signal: AbortSignal) {
+  return new Promise<MeshState | undefined>((resolve, reject) => {
+    const abort = () => resolve(undefined);
+    signal.addEventListener('abort', abort, { once: true });
+    read.then(resolve, reject).finally(() => signal.removeEventListener('abort', abort));
+    if (signal.aborted) abort();
+  });
+}
+
+async function readMeshBounded(controller = new AbortController()) {
+  const timer = setTimeout(() => controller.abort(), MESH_TIMEOUT_MS);
   try {
-    const start = performance.now();
-    const value = await readMesh(signal);
-    if (!signal?.aborted && request === meshRead) {
-      applyMesh(value, undefined, Math.round(performance.now() - start));
-      return value;
-    }
+    const value = await waitForMesh(readMesh(controller.signal), controller.signal);
+    if (controller.signal.aborted) throw new Error(t('meshTimeout'));
+    if (!value) throw new Error(t('meshFailed'));
+    return value;
+  } finally { clearTimeout(timer); }
+}
+
+async function loadMesh(controller: AbortController, request: number) {
+  const start = performance.now();
+  try {
+    const value = await readMeshBounded(controller);
+    if (request !== meshRead) return;
+    applyMesh(value, undefined, Math.round(performance.now() - start));
+    return value;
   } catch (error) {
-    if (!signal?.aborted && request === meshRead) update({ meshError: errorText(error) });
+    if (request === meshRead) update({ meshError: errorText(error) });
+  } finally {
+    if (request === meshRead) {
+      meshInFlight = undefined;
+      update({ meshLoading: false });
+    }
   }
-  return undefined;
+}
+
+export function refreshMesh(signal?: AbortSignal): Promise<MeshState | undefined> {
+  if (current.switching || signal?.aborted) return Promise.resolve(undefined);
+  if (meshInFlight?.epoch !== current.epoch) {
+    const controller = new AbortController();
+    meshInFlight = { epoch: current.epoch, controller, promise: loadMesh(controller, ++meshRead) };
+  }
+  const { promise } = meshInFlight;
+  if (!current.meshLoading) update({ meshLoading: true });
+  return signal ? waitForMesh(promise, signal) : promise;
+}
+
+function invalidateMeshRead() {
+  ++meshRead;
+  meshInFlight?.controller.abort();
+  meshInFlight = undefined;
+}
+
+// Polls may share a read; a committed write must never consume a pre-write snapshot.
+export function refreshMeshAfterWrite(signal?: AbortSignal): Promise<MeshState | undefined> {
+  if (current.switching || signal?.aborted) return Promise.resolve(undefined);
+  invalidateMeshRead();
+  return refreshMesh(signal);
 }
 
 export async function refreshExtensions(signal?: AbortSignal) {
@@ -345,15 +395,15 @@ export function beginWrite(epoch = current.epoch) {
 export async function changeDemo() {
   if (!current.mesh || current.switching || current.writes) return;
   const enabled = !current.demo;
-  ++meshRead;
+  invalidateMeshRead();
   clearDeltas();
-  update({ switching: true, modeError: '', connection: 'connecting' });
+  update({ switching: true, meshLoading: false, meshError: '', modeError: '', connection: 'connecting' });
   try {
     const result = await toggleDemo(enabled);
-    applyMesh(await readMesh(), result.enabled);
+    applyMesh(await readMeshBounded(), result.enabled);
     if (current.demo !== enabled) throw new Error(t('modeFailed'));
   } catch (error) {
-    try { applyMesh(await readMesh()); }
+    try { applyMesh(await readMeshBounded()); }
     catch { update({ ...modeState(current.epoch + 1), mesh: undefined, nodes: [], hubRtt: undefined, selection: blankSelection, dropNode: '' }); }
     update({ modeError: errorText(error) });
   } finally {
@@ -669,7 +719,7 @@ export function connectEvents(epoch: number) {
       return;
     }
     if (type === 'mesh.updated') {
-      void refreshMesh(abort.signal);
+      void refreshMeshAfterWrite(abort.signal);
       return;
     }
     if (!thread || !isAdapterId(adapter)) return;

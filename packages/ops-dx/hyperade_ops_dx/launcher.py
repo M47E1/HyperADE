@@ -7,20 +7,79 @@ import os
 import secrets
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import webbrowser
+from html.parser import HTMLParser
 from pathlib import Path
 from threading import Event, Thread
+from urllib.parse import unquote
 
 DEFAULT_LISTEN = "127.0.0.1:18089"
 
 
-def resolve_web_dist(explicit=None, *, repo_root=None) -> Path | None:
-    root = Path(repo_root) if repo_root is not None else Path(__file__).resolve().parents[3]
+class _EntryScripts(HTMLParser):
+    CDATA_CONTENT_ELEMENTS = HTMLParser.CDATA_CONTENT_ELEMENTS + ("noscript",)
+
+    def __init__(self):
+        super().__init__()
+        self.paths = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag != "script":
+            return
+        src = (dict(attrs).get("src") or "").strip()
+        if not src or src.lower().startswith(("http:", "https:", "data:", "blob:", "//")):
+            return
+        self.paths.append(unquote(src.split("?", 1)[0].split("#", 1)[0]).lstrip("/"))
+
+
+def validate_web_dist(dist) -> list[str]:
+    """Check local entry scripts without executing HTML or following links."""
+    from hyperade_drop.fs import Directory
+
+    parser = _EntryScripts()
+    missing = []
+    try:
+        root = Path(dist).absolute()
+        # Inspect the supplied chain before any expansion (including Windows junctions).
+        for path in (*reversed(root.parents), root):
+            info = path.lstat()
+            if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                return ["index.html"]
+        with Directory(root) as base:
+            with base.open_read("index.html") as index:
+                parser.feed(index.read().decode("utf-8"))
+                parser.close()
+            for name in dict.fromkeys(parser.paths):
+                try:
+                    relative = Path(name)
+                    if relative.anchor or ":" in name or "\\" in name or ".." in relative.parts or name.endswith("/"):
+                        raise ValueError("Unsafe entry path")
+                    with Directory(base.path / relative.parent) as parent, parent.open_read(relative.name) as script:
+                        base.same_location()
+                        if not script.read(1):
+                            raise ValueError("Empty entry script")
+                except (OSError, ValueError, RuntimeError):
+                    missing.append(name or "index.html")
+    except (OSError, ValueError, RuntimeError, AssertionError):
+        return ["index.html"]
+    return missing
+
+
+def web_dist_candidates(explicit=None, *, repo_root=None):
+    root = Path(repo_root) if repo_root is not None else Path(__file__).absolute().parents[3]
     candidates = [Path(explicit)] if explicit is not None else []
     candidates.extend((root / "web-dist", root / "packages" / "web-ui" / "dist"))
-    return next((path.absolute() for path in candidates if (path / "index.html").is_file()), None)
+    for path in candidates:
+        if (path / "index.html").is_file():
+            yield path.absolute()
+
+
+def resolve_web_dist(explicit=None, *, repo_root=None) -> Path | None:
+    candidates = web_dist_candidates(explicit, repo_root=repo_root)
+    return next((path for path in candidates if not validate_web_dist(path)), None)
 
 
 def _ip_literal(host):

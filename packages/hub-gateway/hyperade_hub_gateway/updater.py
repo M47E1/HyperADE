@@ -22,6 +22,8 @@ LATEST = "https://api.github.com/repos/M47E1/HyperADE/releases/latest"
 DOWNLOAD_HOSTS = frozenset({"github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"})
 MANIFEST = "SHA256SUMS.txt"
 CACHE_TTL = 1800
+FAILURE_CACHE_TTL = 60
+RATE_LIMIT_CACHE_TTL = 300
 TIMEOUT = 5
 MAX_ASSET = 512 << 20
 _VERSION = re.compile(
@@ -170,7 +172,12 @@ class UpdateManager:
         with self._lock:
             mode, variant = self._deployment()
             now = monotonic()
-            if self._cached is not None and now - self._at < (5 if force else CACHE_TTL):
+            status = self._cached["status"] if self._cached else None
+            if status in ("offline", "error"):
+                ttl = 0 if force else FAILURE_CACHE_TTL
+            else:
+                ttl = 5 if force else (RATE_LIMIT_CACHE_TTL if status == "rate_limited" else CACHE_TTL)
+            if self._cached is not None and now - self._at < ttl:
                 info = dict(self._cached, cached=True)
                 if (mode, variant) != (info["deployment_mode"], info["variant"]):
                     info.update(deployment_mode=mode, variant=variant, asset=None, sha256_status="unavailable")

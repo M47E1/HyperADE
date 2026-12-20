@@ -18,6 +18,7 @@ import { formatTtl, isEphemeralNode, transportBadge } from '../fleetSeats';
 import { SegmentedSwitch } from '../SegmentedSwitch';
 import { RefreshButton } from '../RefreshButton';
 import { useMedia } from '../kit';
+import { hasAvailableAgents } from '../onboarding';
 import '../ops.css';
 import '../replyReader.css';
 import { beginWrite, controlSelectedTurn, dismissApproval, eventVersion, getCommanderBusy, getListRevision, getState, getThreadState, nodeIsOnline, observeThreadList, observedRunning, refreshThread, saveDetail, saveReceipt, selectCommander, setCommanderBusy, threadKey, useStore } from '../state';
@@ -1803,7 +1804,7 @@ export default function CommanderView() {
   const adapter = selection.adapter;
   const target = useMemo(() => adapter ? { node: selection.node, adapter } : undefined, [selection.node, adapter]);
   const agent = node?.adapters.find(entry => entry.id === adapter);
-  const rawRoster = nodes.filter(row => row.adapters.length);
+  const rawRoster = nodes.filter(hasAvailableAgents);
   const roster = rawRoster.length >= 3 && mru?.length
     ? [...rawRoster].sort((a, b) => {
         const ia = mru.indexOf(a.id), ib = mru.indexOf(b.id);
@@ -2015,7 +2016,7 @@ export default function CommanderView() {
       setPairNotice(t('splitPaneBusy'));
       return;
     }
-    const currentRoster = latestState.nodes.filter(row => row.adapters.length);
+    const currentRoster = latestState.nodes.filter(hasAvailableAgents);
     const pickIndex = currentExtras.findIndex(p =>
       currentRoster.some(r => r.id === p.nodeId && r.adapters.some(a => a.id === p.adapterId)));
     if (pickIndex < 0) {
@@ -2199,7 +2200,7 @@ export default function CommanderView() {
 
   return <section class="page commander-page">
     {pairNotice && <Notice>{pairNotice}</Notice>}
-    {node && target ? <AgentPane key={epoch} target={target} selection={selection}
+    {node && target && hasAvailableAgents(node) ? <AgentPane key={epoch} target={target} selection={selection}
         epoch={epoch} reviews={reviews} offline={node.online === false} agent={agent} node={node} roster={roster} computeOnly={computeOnly}
         maxCols={maxCols} primaryPaneId={primaryPaneId} promotedState={promotedState} extraPanes={visibleExtras}
         focusedPaneId={focusedPaneId} indexCollapsed={indexCollapsed}

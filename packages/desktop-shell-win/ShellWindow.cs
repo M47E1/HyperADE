@@ -19,7 +19,9 @@ internal sealed class ShellWindow : Window
     private readonly Backend backend;
     private readonly Grid content = new() { Margin = ResizeEdge };
     private readonly CancellationTokenSource stopping = new();
-    private readonly WebView2 web = new();
+    private CancellationTokenSource? attempt;
+    private CancellationTokenSource? render;
+    private WebView2? web;
     private WindowState restore = WindowState.Normal;
     private TrayIcon? tray;
     private nint hwnd;
@@ -41,11 +43,6 @@ internal sealed class ShellWindow : Window
         Opacity = silent ? 0 : 1;
         Background = new SolidColorBrush(Color.FromRgb(35, 28, 51));
         Content = content;
-        content.Children.Add(new TextBlock
-        {
-            Text = "Starting HyperADE…", Foreground = Brushes.White,
-            HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center
-        });
         WindowChrome.SetWindowChrome(this, new WindowChrome
         {
             CaptionHeight = 0, GlassFrameThickness = new Thickness(1), ResizeBorderThickness = ResizeEdge,
@@ -68,7 +65,7 @@ internal sealed class ShellWindow : Window
         DpiChanged += (_, _) => UpdateFrame();
         Closing += (_, e) =>
         {
-            if (!allowExit && prefs.CloseToTray && tray?.Available == true)
+            if (!allowExit && !IsStopping && prefs.CloseToTray && tray?.Available == true)
             {
                 e.Cancel = true;
                 Hide();
@@ -110,7 +107,7 @@ internal sealed class ShellWindow : Window
         TryOnExit(() => { if (Application.Current is { } app) app.SessionEnding -= OnSessionEnding; });
         TryOnExit(() => backend.HubExited -= OnHubExited);
         TryOnExit(() => tray?.Dispose());
-        TryOnExit(web.Dispose);
+        TryOnExit(EndAttempt);
     }
 
     internal void ExitShell()
@@ -121,7 +118,7 @@ internal sealed class ShellWindow : Window
 
     internal void ActivateShell()
     {
-        if (stopping.IsCancellationRequested) return;
+        if (IsStopping) return;
         ShowInTaskbar = true;
         Opacity = 1;
         if (!IsVisible) Show();
@@ -133,28 +130,20 @@ internal sealed class ShellWindow : Window
     private async void Start(object sender, RoutedEventArgs args)
     {
         Loaded -= Start;
-        try
+        await LoadAsync(false);
+    }
+
+    private void FailStartup(Exception ex)
+    {
+        allowExit = true;
+        TryOnExit(() => ShowStartupError(ex));
+        TryOnExit(() =>
         {
-            await StartBackendAndBrowserAsync();
-            if (stopping.IsCancellationRequested) return;
-            var session = await backend.BrowserSessionAsync(stopping.Token);
-            if (stopping.IsCancellationRequested) return;
-            content.Children.RemoveAt(0);
-            SetSession(web.CoreWebView2, session);
-            web.CoreWebView2.Navigate(backend.Origin.AbsoluteUri);
-        }
-        catch (Exception ex)
-        {
-            allowExit = true;
-            TryOnExit(() => ShowStartupError(ex));
-            TryOnExit(() =>
-            {
-                if (!IsStopping && Application.Current is { } app &&
-                    !app.Dispatcher.HasShutdownStarted && !app.Dispatcher.HasShutdownFinished)
-                    app.Shutdown(1);
-            });
-            Cleanup();
-        }
+            if (!IsStopping && Application.Current is { } app &&
+                !app.Dispatcher.HasShutdownStarted && !app.Dispatcher.HasShutdownFinished)
+                app.Shutdown(1);
+        });
+        Cleanup();
     }
 
     private void ShowStartupError(Exception ex)
@@ -176,14 +165,15 @@ internal sealed class ShellWindow : Window
         if (!IsStopping && result == MessageBoxResult.Yes) OpenHttps(url);
     }
 
-    private async Task StartBackendAndBrowserAsync()
+    private async Task StartBackendAndBrowserAsync(bool restart, CancellationToken ct)
     {
-        using var startup = CancellationTokenSource.CreateLinkedTokenSource(stopping.Token);
-        var backendReady = backend.StartAsync(startup.Token);
-        try { await InitializeBrowserAsync(); }
+        // Browser callbacks live for the whole attempt, not just backend startup.
+        using var startup = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var backendReady = restart ? backend.RestartAsync(startup.Token) : backend.StartAsync(startup.Token);
+        try { await InitializeBrowserAsync(ct); }
         catch
         {
-            startup.Cancel();
+            TryOnExit(startup.Cancel);
             // Observe the backend task without masking the browser failure.
             await backendReady.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
             throw;
@@ -191,19 +181,164 @@ internal sealed class ShellWindow : Window
         await backendReady;
     }
 
-    private async Task InitializeBrowserAsync()
+    private void EndAttempt()
+    {
+        using var previous = attempt;
+        using var browser = web;
+        attempt = null;
+        web = null;
+        previous?.Cancel();
+        EndRender();
+        content.Children.Clear();
+    }
+
+    private async Task LoadAsync(bool restart)
+    {
+        if (IsStopping || hubOperation || updateOperation || (restart && !backend.OwnsHub)) return;
+        try
+        {
+            EndAttempt();
+            attempt = CancellationTokenSource.CreateLinkedTokenSource(stopping.Token);
+            await LoadPageAsync(restart, attempt.Token);
+        }
+        catch (Exception ex) { FailStartup(ex); }
+    }
+
+    private async Task LoadPageAsync(bool restart, CancellationToken ct)
+    {
+        content.Children.Add(new TextBlock
+        {
+            Text = restart ? "正在重启本机 Hub…" : "正在加载 HyperADE…", Foreground = Brushes.White,
+            HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center
+        });
+        try
+        {
+            await StartBackendAndBrowserAsync(restart, ct);
+            ct.ThrowIfCancellationRequested();
+            var session = await backend.BrowserSessionAsync(ct);
+            ct.ThrowIfCancellationRequested();
+            content.Children.RemoveAt(0);
+            hubStatus = "connected";
+            var core = web?.CoreWebView2 ?? throw new InvalidOperationException("WebView2 未完成初始化。");
+            SetSession(core, session);
+            WatchRender(ct);
+            core.Navigate(backend.Origin.AbsoluteUri);
+        }
+        catch (Exception ex)
+        {
+            if (ct.IsCancellationRequested || IsStopping) return;
+            if (ex is WebView2RuntimeNotFoundException) throw;
+            ShowRecovery(ct, "无法启动本机 Hub 或 WebView2：" + ex.Message);
+        }
+    }
+
+    private void ShowRecovery(CancellationToken ct, string reason)
+    {
+        if (ct.IsCancellationRequested || IsStopping) return;
+        // Leave the WebView2 callback before disposing its native window.
+        _ = Dispatcher.BeginInvoke(new Action(() =>
+        {
+            if (ct.IsCancellationRequested) return;
+            try { RenderRecovery(reason); }
+            catch (Exception ex) { FailStartup(ex); }
+        }));
+    }
+
+    private void RenderRecovery(string reason)
+    {
+        EndAttempt();
+        var accent = new SolidColorBrush(Color.FromRgb(235, 122, 217));
+        var panel = new StackPanel();
+        panel.Children.Add(new TextBlock
+        {
+            Text = "HyperADE 未能加载", Foreground = Brushes.White, FontSize = 24, FontWeight = FontWeights.SemiBold
+        });
+        panel.Children.Add(new ScrollViewer
+        {
+            MaxHeight = 180, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Margin = new Thickness(0, 16, 0, 24),
+            Content = new TextBlock { Text = reason, Foreground = Brushes.White, TextWrapping = TextWrapping.Wrap }
+        });
+        var actions = new StackPanel { Orientation = Orientation.Horizontal };
+        void AddButton(string label, RoutedEventHandler click, bool primary = false)
+        {
+            var button = new Button
+            {
+                Content = label, Padding = new Thickness(18, 10, 18, 10), Margin = new Thickness(0, 0, 12, 0),
+                BorderThickness = new Thickness(0), Background = primary ? accent : this.Background,
+                Foreground = primary ? this.Background : Brushes.White
+            };
+            button.Click += click;
+            actions.Children.Add(button);
+        }
+        AddButton("重试加载", async (_, _) => await LoadAsync(false), true);
+        if (backend.OwnsHub) AddButton("重启本机 Hub", async (_, _) => await LoadAsync(true));
+        AddButton("退出", (_, _) => ExitShell());
+        panel.Children.Add(actions);
+        // Replace visible content immediately, but keep silent/tray windows hidden.
+        content.Children.Add(new Border
+        {
+            Width = 560, VerticalAlignment = VerticalAlignment.Center, Padding = new Thickness(32),
+            CornerRadius = new CornerRadius(16), Background = new SolidColorBrush(Color.FromRgb(59, 47, 86)), Child = panel
+        });
+    }
+
+    private async Task InitializeBrowserAsync(CancellationToken ct)
     {
         var environment = await CoreWebView2Environment.CreateAsync(null, Path.Combine(Program.DataDirectory, "WebView2"),
             new CoreWebView2EnvironmentOptions("--no-proxy-server"));
-        if (stopping.IsCancellationRequested) return;
-        content.Children.Add(web);
-        await web.EnsureCoreWebView2Async(environment);
-        if (!stopping.IsCancellationRequested) Configure(web.CoreWebView2, environment);
+        ct.ThrowIfCancellationRequested();
+        var browser = new WebView2();
+        web = browser;
+        content.Children.Add(browser);
+        await browser.EnsureCoreWebView2Async(environment);
+        ct.ThrowIfCancellationRequested();
+        Configure(browser.CoreWebView2, environment, ct);
     }
 
     private bool Trusted(string? uri) => uri?.StartsWith(backend.Origin.AbsoluteUri, StringComparison.Ordinal) == true;
 
-    private void Configure(CoreWebView2 core, CoreWebView2Environment environment)
+    private void EndRender()
+    {
+        render?.Cancel();
+        render?.Dispose();
+        render = null;
+    }
+
+    private void WatchRender(CancellationToken ct)
+    {
+        EndRender();
+        render = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        _ = RenderTimeoutAsync(render.Token);
+    }
+
+    private async Task RenderTimeoutAsync(CancellationToken ct)
+    {
+        try { await Task.Delay(TimeSpan.FromSeconds(12), ct); }
+        catch (OperationCanceledException) { return; }
+        ShowRecovery(ct, "首屏在 12 秒内未能渲染。页面可能无响应或前端资源缺失，请检查本机 Hub 和安装包后重试。");
+    }
+
+    private async Task ConfirmRenderAsync(CoreWebView2 core, CancellationToken ct)
+    {
+        try
+        {
+            while (!ct.IsCancellationRequested && Trusted(core.Source))
+            {
+                var rendered = await core.ExecuteScriptAsync("Boolean(document.getElementById('app')?.childElementCount)")
+                    .WaitAsync(ct);
+                ct.ThrowIfCancellationRequested();
+                if (rendered == "true") { EndRender(); return; }
+                await Task.Delay(200, ct);
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+        catch (Exception ex) when (ex is InvalidOperationException or COMException or OperationCanceledException)
+        {
+            ShowRecovery(ct, "无法确认首屏渲染，请重试加载 WebView2。");
+        }
+    }
+
+    private void Configure(CoreWebView2 core, CoreWebView2Environment environment, CancellationToken ct)
     {
         var settings = core.Settings;
         settings.AreHostObjectsAllowed = settings.AreDevToolsEnabled = settings.AreDefaultContextMenusEnabled =
@@ -214,11 +349,37 @@ internal sealed class ShellWindow : Window
             if (!Trusted(e.Request.Uri))
                 e.Response = environment.CreateWebResourceResponse(null, 403, "Blocked", "");
         };
+        ulong? navigation = null;
         core.NavigationStarting += (_, e) =>
         {
-            if (Trusted(e.Uri)) return;
+            if (ct.IsCancellationRequested) { e.Cancel = true; return; }
+            if (Trusted(e.Uri))
+            {
+                if (navigation.HasValue && navigation != e.NavigationId) WatchRender(ct);
+                navigation = e.NavigationId;
+                return;
+            }
             e.Cancel = true;
             if (e.IsUserInitiated && !e.IsRedirected) OpenHttps(e.Uri);
+        };
+        core.NavigationCompleted += async (_, e) =>
+        {
+            ulong id = e.NavigationId;
+            if (ct.IsCancellationRequested || navigation != id || render is null) return;
+            var current = render.Token;
+            if (!e.IsSuccess || e.HttpStatusCode >= 400)
+            {
+                string error = e.HttpStatusCode >= 400 ? $"HTTP {e.HttpStatusCode}" : e.WebErrorStatus.ToString();
+                ShowRecovery(current, $"无法加载本机 Hub 页面（{error}）。请检查 Hub 和端口后重试。");
+                return;
+            }
+            await ConfirmRenderAsync(core, current);
+        };
+        core.ProcessFailed += (_, e) =>
+        {
+            if (e.ProcessFailedKind is CoreWebView2ProcessFailedKind.BrowserProcessExited
+                or CoreWebView2ProcessFailedKind.RenderProcessExited or CoreWebView2ProcessFailedKind.RenderProcessUnresponsive)
+                ShowRecovery(ct, "WebView2 浏览器或渲染进程已退出或无响应，请重试加载。");
         };
         core.FrameNavigationStarting += (_, e) => e.Cancel = !Trusted(e.Uri);
         core.LaunchingExternalUriScheme += (_, e) => e.Cancel = true;
@@ -229,7 +390,7 @@ internal sealed class ShellWindow : Window
         };
         core.WebMessageReceived += async (_, e) =>
         {
-            if (!backend.BrowserVerified || !Trusted(e.Source) || !Trusted(core.Source)) return;
+            if (ct.IsCancellationRequested || !backend.BrowserVerified || !Trusted(e.Source) || !Trusted(core.Source)) return;
             string message;
             try { message = e.TryGetWebMessageAsString(); }
             catch (ArgumentException) { return; }
@@ -317,9 +478,9 @@ internal sealed class ShellWindow : Window
 
     private async Task Publish(CoreWebView2 core, string name, object payload)
     {
-        if (stopping.IsCancellationRequested || !Trusted(core.Source)) return;
         try
         {
+            if (stopping.IsCancellationRequested || web?.CoreWebView2 != core || !Trusted(core.Source)) return;
             await core.ExecuteScriptAsync($"window.dispatchEvent(new CustomEvent({JsonSerializer.Serialize(name)}, {{ detail: {JsonSerializer.Serialize(payload)} }}));");
         }
         catch (Exception ex) when (ex is InvalidOperationException or COMException) { }
@@ -337,30 +498,34 @@ internal sealed class ShellWindow : Window
         {
             if (stopping.IsCancellationRequested || hubOperation || !backend.OwnedHubExited) return;
             hubStatus = "exited";
-            if (web.CoreWebView2 is { } core) await PublishHubStatus(core, "exited");
+            if (web?.CoreWebView2 is { } core) await PublishHubStatus(core, "exited");
         }));
     }
 
     private async Task RecoverHubAsync(CoreWebView2 core, bool restart)
     {
-        if (hubOperation || updateOperation || stopping.IsCancellationRequested) return;
+        if (hubOperation || updateOperation || stopping.IsCancellationRequested || attempt is null) return;
         if (restart && !backend.OwnsHub) return;
+        if (restart) EndRender();
+        var ct = attempt.Token;
         hubOperation = true;
         try
         {
             await PublishHubStatus(core, restart ? "restarting" : "reconnecting");
-            if (restart) await backend.RestartAsync(stopping.Token);
-            var session = await backend.BrowserSessionAsync(stopping.Token);
-            if (!stopping.IsCancellationRequested && Trusted(core.Source))
+            ct.ThrowIfCancellationRequested();
+            if (restart) await backend.RestartAsync(ct);
+            var session = await backend.BrowserSessionAsync(ct);
+            if (!ct.IsCancellationRequested && Trusted(core.Source))
             {
                 SetSession(core, session);
                 await PublishHubStatus(core, "connected");
             }
         }
-        catch (Exception)
+        catch (Exception ex)
         {
-            if (!stopping.IsCancellationRequested)
-                await PublishHubStatus(core, backend.OwnedHubExited || restart ? "exited" : "error");
+            if (ct.IsCancellationRequested) return;
+            if (restart) ShowRecovery(ct, "本机 Hub 重启或登录失败：" + ex.Message);
+            else await PublishHubStatus(core, backend.OwnedHubExited ? "exited" : "error");
         }
         finally { hubOperation = false; }
     }
@@ -371,7 +536,7 @@ internal sealed class ShellWindow : Window
     private async Task PublishPrefs(CoreWebView2 core, string? error = null)
     {
         bool? shortcut = null, autostart = null;
-        try { shortcut = DesktopShortcut.Exists(); }
+        try { shortcut = DesktopShortcut.Exists(backend.Origin.Port); }
         catch (Exception ex) when (PrefError(ex)) { }
         try { autostart = ShellPrefs.Autostart(backend.Origin.Port); }
         catch (Exception ex) when (PrefError(ex)) { }
@@ -385,8 +550,8 @@ internal sealed class ShellWindow : Window
         {
             if (message.StartsWith("set_autostart:", StringComparison.Ordinal))
                 ShellPrefs.SetAutostart(message.EndsWith(":on", StringComparison.Ordinal), backend.Origin.Port);
-            else if (message == "set_shortcut:on") DesktopShortcut.Create();
-            else if (message == "set_shortcut:off") DesktopShortcut.Remove();
+            else if (message == "set_shortcut:on") DesktopShortcut.Create(backend.Origin.Port);
+            else if (message == "set_shortcut:off") DesktopShortcut.Remove(backend.Origin.Port);
             else
             {
                 bool previous = prefs.CloseToTray;
@@ -437,19 +602,16 @@ internal sealed class ShellWindow : Window
         string message;
         try
         {
-            DesktopShortcut.Create();
+            DesktopShortcut.Create(backend.Origin.Port);
             ok = true;
             message = "已在桌面创建或更新 HyperADE 快捷方式。";
         }
         catch (Exception ex) when (ex is COMException or IOException or UnauthorizedAccessException or InvalidOperationException)
         {
             ok = false;
-            message = "未能创建桌面快捷方式，请确认当前用户的桌面目录可写。";
+            message = ex is InvalidOperationException ? ex.Message : "未能创建桌面快捷方式，请确认当前用户的桌面目录可写。";
         }
-        if (stopping.IsCancellationRequested || !Trusted(core.Source)) return;
-        string detail = JsonSerializer.Serialize(new { ok, message });
-        try { await core.ExecuteScriptAsync($"window.dispatchEvent(new CustomEvent('hyperade:shortcut', {{ detail: {detail} }}));"); }
-        catch (Exception ex) when (ex is InvalidOperationException or COMException) { /* WebView closed or navigated. */ }
+        await Publish(core, "hyperade:shortcut", new { ok, message });
         await PublishPrefs(core);
     }
 

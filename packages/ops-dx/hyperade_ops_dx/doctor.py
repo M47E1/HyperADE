@@ -1,13 +1,14 @@
 """Inspect HyperADE readiness without starting services or adapter CLIs."""
 
 import argparse
+import importlib.util
 import ipaddress
 import json
 import shutil
 import socket
 import sys
 
-from .launcher import DEFAULT_LISTEN, parse_listen, resolve_web_dist
+from .launcher import DEFAULT_LISTEN, parse_listen, resolve_web_dist, validate_web_dist, web_dist_candidates
 
 ADAPTERS = (
     ("codex", "codex"), ("claude-code", "claude"), ("agy-acp", "agy"),
@@ -26,7 +27,9 @@ _WINDOWS_SUFFIXES = {
 
 
 def _port_in_use(host, port):
-    if not port or ipaddress.ip_address(host).is_unspecified:
+    if ipaddress.ip_address(host).is_unspecified:
+        return None
+    if not port:
         return False
     family = socket.AF_INET6 if ":" in host else socket.AF_INET
     with socket.socket(family, socket.SOCK_STREAM) as probe:
@@ -61,13 +64,17 @@ def run_doctor(*, repo_root=None, web_dist=None, listen=DEFAULT_LISTEN,
             pass  # Adapter discovery is optional for standalone diagnostics.
     probe = port_probe if port_probe is not None else _port_in_use
     warnings = []
+    runtime_hints, listen_hints, agent_hints = [], [], []
     python = {"version": sys.version.split()[0], "executable": sys.executable,
               "ok": sys.version_info >= (3, 10)}
     if not python["ok"]:
-        warnings.append("Use Python 3.10 or newer.")
+        runtime_hints.append("Use Python 3.10 or newer.")
     git_path = lookup("git")
     if not git_path:
-        warnings.append("Put Git on PATH to enable Git integration.")
+        runtime_hints.append("Put Git on PATH to enable Git integration.")
+    crypto = importlib.util.find_spec("cryptography") is not None
+    if not crypto:
+        runtime_hints.append("Install hyperade[crypto] (cryptography) for LAN pairing with AEAD v2.")
     tailscale = _tailscale(runner)
     if not tailscale["available"] or not tailscale["self_ip"]:
         warnings.append("Start and sign in to Tailscale if you need direct tailnet access.")
@@ -76,41 +83,74 @@ def run_doctor(*, repo_root=None, web_dist=None, listen=DEFAULT_LISTEN,
         path = find_cli(command, windows_suffixes=_WINDOWS_SUFFIXES.get(adapter)) if find_cli else lookup(command)
         adapters.append({"id": adapter, "command": command, "available": bool(path), "path": path})
     missing = [row["command"] for row in adapters if not row["available"]]
-    if missing:
-        warnings.append("Put any adapter CLI you need on PATH: " + ", ".join(missing) + ".")
+    available = [row["id"] for row in adapters if row["available"]]
+    if not available:
+        agent_hints.append("Put an agent CLI on PATH or configure custom ACP in Settings → Agents & ACP.")
+    elif missing:
+        agent_hints.append("Put any adapter CLI you need on PATH: " + ", ".join(missing) + ".")
     dist = resolve_web_dist(web_dist, repo_root=repo_root)
+    web_ready = dist is not None
+    missing_assets = []
     if dist is None:
-        warnings.append("Web UI is not built. Run npm run build in packages/web-ui, pass --web-dist, or use up --demo.")
+        dist = next(web_dist_candidates(web_dist, repo_root=repo_root), None)
+        if dist is None:
+            runtime_hints.append("Web UI is not built. Run npm run build in packages/web-ui, pass --web-dist, or use up --demo.")
+        else:
+            missing_assets = validate_web_dist(dist)
+            runtime_hints.append("Web UI entry files missing, unreadable or unsafe: " + ", ".join(missing_assets)
+                                 + ". Rebuild packages/web-ui or restore the complete web-dist.")
     try:
-        in_use = bool(probe(host, port))
+        in_use = probe(host, port)
     except OSError:
         in_use = None
-        warnings.append("Could not check the listen address; verify the IP and port manually.")
-    if in_use:
-        warnings.append("The listen address already accepts TCP connections. Choose another --listen address for up.")
+    if in_use is None:
+        listen_hints.append("Could not check the listen address; verify the IP and port manually.")
+    elif in_use:
+        listen_hints.append("The listen address already accepts TCP connections. Choose another --listen address "
+                            "or reuse a verified Hub with hyperade up --open.")
+    listen_info = {"host": host, "port": port, "in_use": in_use}
+    ok = python["ok"] and web_ready
     return {
         "python": python, "git": {"available": bool(git_path), "path": git_path},
         "tailscale": tailscale, "adapters": adapters,
         "web_ui": {"built": dist is not None, "path": str(dist) if dist else None,
                    "index_html": str(dist / "index.html") if dist else None},
-        "listen": {"host": host, "port": port, "in_use": in_use},
-        "ok": python["ok"] and dist is not None, "warnings": warnings,
+        "listen": listen_info,
+        "ok": ok, "warnings": warnings + runtime_hints + listen_hints + agent_hints,
+        "dimensions": {
+            "runtime": {
+                "ok": ok, "status": "ready" if ok else "not_ready", "python_ok": python["ok"],
+                "web_ui_built": dist is not None, "web_ui_assets_ok": web_ready, "missing_assets": missing_assets,
+                "git_available": bool(git_path), "crypto_available": crypto, "hints": runtime_hints,
+            },
+            "listen": {
+                **listen_info, "ok": in_use is False, "hints": listen_hints,
+                "status": {True: "in_use", False: "available", None: "unverified"}[in_use],
+            },
+            "agents": {
+                "ok": bool(available), "status": "available" if available else "none",
+                "available_count": len(available), "total_count": len(adapters),
+                "available": available, "missing_count": len(missing), "hints": agent_hints,
+            },
+        },
     }
 
 
 def format_doctor_report(report) -> str:
     python, git, tail, web, listen = (report[key] for key in ("python", "git", "tailscale", "web_ui", "listen"))
     host = f"[{listen['host']}]" if ":" in listen["host"] else listen["host"]
-    status = {True: "accepting TCP", False: "no TCP listener detected", None: "not verified"}
+    runtime, listener, agents = (report["dimensions"][key] for key in ("runtime", "listen", "agents"))
     lines = [
         "HyperADE doctor: " + ("ready" if report["ok"] else "not ready"),
-        f"Python: {python['version']} ({python['executable']})",
-        "Git: " + (git["path"] or "not found"),
-        f"Tailscale: {tail['self_ip'] or ('no local IP' if tail['available'] else 'unavailable')}"
+        f"Runtime: {runtime['status']}",
+        f"  Python: {python['version']} ({python['executable']})",
+        "  Git: " + (git["path"] or "not found"),
+        "  Crypto dependency (cryptography): " + ("detected" if runtime["crypto_available"] else "not found"),
+        f"  Tailscale: {tail['self_ip'] or ('no local IP' if tail['available'] else 'unavailable')}"
         f" ({tail['online_peers']}/{tail['peer_count']} peers online)",
-        "Web UI: " + (web["index_html"] or "not built"),
-        f"Listen: {host}:{listen['port']} ({status[listen['in_use']]})",
-        "Adapters:",
+        "  Web UI: " + (web["index_html"] or "not built"),
+        f"Listen: {'no TCP listener detected' if listener['ok'] else listener['status']} ({host}:{listen['port']})",
+        f"Agents: {agents['status']} ({agents['available_count']}/{agents['total_count']})",
     ]
     lines.extend(f"  {row['id']} ({row['command']}): {row['path'] or 'not found'}" for row in report["adapters"])
     lines.extend("Warning: " + warning for warning in report["warnings"])

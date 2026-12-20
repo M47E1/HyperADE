@@ -24,12 +24,18 @@ export const i18n = await import(i18nUrl);
 await i18n.setLocale('zh-CN');
 for (const scope of ['board', 'mesh', 'commander', 'drop', 'settings', 'modals']) await i18n.withScope(scope, Promise.resolve());
 
+const jsx = { 'preact/jsx-runtime': import.meta.resolve('preact/jsx-runtime') };
 export const kitUrl = await moduleUrl('kit.tsx', {
   preact: import.meta.resolve('preact'), 'preact/hooks': import.meta.resolve('preact/hooks'),
-  'preact/jsx-runtime': import.meta.resolve('preact/jsx-runtime'),
+  ...jsx,
 });
 defaultImports['./kit'] = defaultImports['../kit'] = kitUrl;
+// Only dialog tests need the deferred icon exports.
+export async function openIconsUrl() {
+  return moduleUrl('openIcons.tsx', { ...jsx, './icons': await moduleUrl('icons.tsx', jsx) });
+}
 export const typesUrl = await moduleUrl('types.ts');
+defaultImports['./onboarding'] = defaultImports['../onboarding'] = await moduleUrl('onboarding.ts');
 export const fleetSeatsUrl = await moduleUrl('fleetSeats.ts', { './types': typesUrl });
 defaultImports['./fleetSeats'] = fleetSeatsUrl;
 defaultImports['./replyText'] = await moduleUrl('replyText.ts');

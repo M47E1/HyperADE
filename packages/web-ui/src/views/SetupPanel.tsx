@@ -5,7 +5,7 @@ import { defaultAgentDescription, describedAdapters } from '../agentDescription'
 import { errorText, writeTheme } from '../api';
 import { RefreshCw } from '../openIcons';
 import { RefreshButton } from '../RefreshButton';
-import { mutateTheme, refreshExtensions, refreshMesh, useStore } from '../state';
+import { mutateTheme, refreshExtensions, refreshMeshAfterWrite as refreshMesh, useStore } from '../state';
 import { agentDisplay, probeLabel } from '../types';
 import { Notice } from '../ui';
 import { changeAcp, changeExtDir, diagnosticReason, parseAcpCommand, readSetup, rescanSetup, setupError } from './setupApi';

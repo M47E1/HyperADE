@@ -60,8 +60,16 @@ export interface NodeEphemeralInfo {
   auto_archive: boolean;
 }
 
-export interface MeshNode extends Pick<MeshPeer, 'id' | 'name'> {
+export type HandshakeStatus = 'saved' | 'handshaking' | 'connected' | 'failed';
+interface HandshakeInfo {
+  handshake_status?: HandshakeStatus;
+  handshake_error?: string;
+  crypto_available?: boolean;
+}
+
+export interface MeshNode extends Pick<MeshPeer, 'id' | 'name'>, HandshakeInfo {
   tailscale_ip?: string;
+  port?: number;
   icon?: string;
   kind?: NodeKind;
   transport?: NodeTransport;
@@ -130,6 +138,7 @@ export interface ComputeBindResponse {
 }
 
 export interface MeshState {
+  crypto_available?: boolean;
   can_check_update?: boolean;
   can_open_workspace?: boolean;
   local_setup?: boolean;
@@ -151,9 +160,9 @@ export interface TailnetPeer {
   port?: number;
 }
 export type DiscoveredPeer = MeshPeer | TailnetPeer;
-export interface Discovery { peers: DiscoveredPeer[]; self?: { tailscale_ip: string } | null }
+export interface Discovery { peers: DiscoveredPeer[]; self?: { tailscale_ip: string } | null; crypto_available?: boolean }
 export interface PairRequest { code: string; tailscale_ip: string; port: number; mutual?: boolean }
-export interface PairResponse { paired: boolean; peer?: MeshPeer; transport?: 'loopback' | 'lan' | 'tailscale'; mutual?: boolean; host_confirmed?: boolean; error?: string }
+export interface PairResponse extends HandshakeInfo { paired: boolean; peer?: MeshPeer; transport?: 'loopback' | 'lan' | 'tailscale'; mutual?: boolean; host_confirmed?: boolean; error?: string }
 export interface UnpairResponse { unpaired: boolean; node_id: string; remote_revoked: boolean }
 export interface Workspace { id: string; name: string; path?: string }
 export interface Checkpoint {

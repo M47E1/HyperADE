@@ -4,19 +4,23 @@ import { X } from './icons';
 import { ArrowDown, Radio, Terminal } from './IconsExtra';
 import { useReducedMotion } from './Effects';
 import { meshGraph } from './meshGraph';
-import { openCommander, type TopologyProps } from './topologyData';
+import { availableLocalAgents } from './onboarding';
+import { openCommander, type TopologyNode, type TopologyProps } from './topologyData';
 import { ProbeButton } from './UnitCards';
 
 const ambientDots:[number,number][]=([
  [22,42],[96,14],[184,14],[270,16],[342,64],[20,118],[336,162],[140,180],[262,178],[28,162]
 ])
 
-export const MobileMesh = memo(function MobileMesh({data,onPair,onJumpCard}:TopologyProps & {onJumpCard:(id:string)=>void}) {
- const reduced=useReducedMotion(),[focus,setFocus]=useState<string|null>(null);
+export const MobileMesh = memo(function MobileMesh({data,onPair,onJumpCard,visibleRoster}:TopologyProps & {onJumpCard:(id:string)=>void;visibleRoster:TopologyNode[]}) {
+ const reduced=useReducedMotion(),[selected,setFocus]=useState<string|null>(null);
  const {nodes,edges,by}=meshGraph(data,true);
+ const focus=selected&&by[selected]?selected:null;
  const linked=new Set(focus?[focus]:[]);
  if(focus)for(const e of edges)if(e.a===focus||e.b===focus){linked.add(e.a);linked.add(e.b)}
  const focusedNode=focus?by[focus]:null;
+ const target=focusedNode?.agent;
+ const canLocate=target&&availableLocalAgents(visibleRoster.find(n=>n.id===target.node)).some(a=>a.id===target.adapter);
  const isLiveNode=(id:string)=>by[id]?.live;
  return <section className="mobile-mesh" aria-label={t('matrix')}>
   <div className="mesh-head">
@@ -73,7 +77,7 @@ export const MobileMesh = memo(function MobileMesh({data,onPair,onJumpCard}:Topo
      {focusedNode.agent&&<><button type="button" onClick={()=>openCommander(focusedNode.agent!)}><Terminal size={12}/>{t('commander')}</button>
        {!data.demo && data.localSetup && <ProbeButton target={focusedNode.agent}/>}</>}
      {focusedNode.id==='ts'&&<button type="button" disabled={!data.ready||data.demo} onClick={onPair}><Radio size={12}/>{t('pair')}</button>}
-     {focusedNode.cardId&&onJumpCard&&
+     {focusedNode.cardId&&canLocate&&
       <button type="button" aria-label={t('locate')} onClick={()=>{onJumpCard(focusedNode.cardId!);setFocus(null)}}><ArrowDown size={12}/>{t('card')}</button>}
      <button type="button" className="mesh-pill-close" aria-label={t('closePopover')} onClick={()=>setFocus(null)}><X size={13}/></button>
     </div>

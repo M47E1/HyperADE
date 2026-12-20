@@ -8,6 +8,7 @@ import { OrbitRipple, Section, Topology, useThemeTone } from './Effects';
 import { ExtensionHost, extensionSlots, getExtLinks, subscribeExtLinks } from './extensions';
 import { agentDensityMode, fleetNodeSummary, formatTtl, isEphemeralNode, transportBadge } from './fleetSeats';
 import { focusFleetNode, nodeIsOnline, pinFleetSeat, swapFleetSeats } from './state';
+import { availableLocalAgents, countAvailableAgents } from './onboarding';
 import { availability, cardId, type TopologyNode, type TopologyProps } from './topologyData';
 import { AgentCard, MicroAgentCard } from './UnitCards';
 import { spriteFamily } from './types';
@@ -101,17 +102,17 @@ export function DesktopBoard({ data, onPair, onQr, onColab, onCompute, onManage,
   const standbyTitle = standbyIconEntry?.[0] ? standbyIconEntry[0].replace(/^[a-z]/, c => c.toUpperCase()) : t('noPeer');
 
   const links = single && local ? [
-    ...local.adapters.map((agent, idx) => ({
+    ...availableLocalAgents(local).map((agent, idx) => ({
       from: 'ts', to: cardId(local, agent), color: spriteFamily(agent.id)[1],
       live: data.running(local, agent), offset: (idx - 1) * 5,
     })),
     ...(!data.demo ? extLinks : []),
   ] : [
-    ...(leftNode ? leftNode.adapters.map((agent, idx) => ({
+    ...(leftNode ? availableLocalAgents(leftNode).map((agent, idx) => ({
       from: cardId(leftNode, agent), to: 'ts', color: spriteFamily(agent.id)[1],
       live: data.running(leftNode, agent), offset: (idx - 1) * 5,
     })) : []),
-    ...(rightNode ? rightNode.adapters.map((agent, idx) => ({
+    ...(rightNode ? availableLocalAgents(rightNode).map((agent, idx) => ({
       from: 'ts', to: cardId(rightNode, agent), color: spriteFamily(agent.id)[1],
       live: data.running(rightNode, agent), offset: (idx - 1) * 5,
     })) : []),
@@ -144,12 +145,14 @@ export function DesktopBoard({ data, onPair, onQr, onColab, onCompute, onManage,
   }, [leftNode, rightNode, single, busy, data.extensions]);
 
   const renderAgents = (node: TopologyNode, prefix: string, compact = false) => {
+    const agents = availableLocalAgents(node);
+    if (!agents.length) return <p class="empty-note">{t('noAgents')}</p>;
     const density = agentDensityMode(node);
     if (compact || density === 'heavy') {
-      const activeList = node.adapters.filter(a => data.running(node, a));
+      const activeList = agents.filter(a => data.running(node, a));
       const promoted = density === 'heavy' ? activeList.slice(0, 2) : activeList;
       const promotedIds = new Set(promoted.map(a => a.id));
-      const rest = node.adapters.filter(a => !promotedIds.has(a.id));
+      const rest = agents.filter(a => !promotedIds.has(a.id));
       return <>
         {promoted.map((agent, i) => <AgentCard key={cardId(node, agent)} node={node} agent={agent} demo={data.demo} canProbe={data.localSetup}
           active simulated={data.simulated(node, agent)} code={prefix + String(i + 1).padStart(2, '0') + ' / ' + agent.id.toUpperCase()}/>)}
@@ -159,10 +162,9 @@ export function DesktopBoard({ data, onPair, onQr, onColab, onCompute, onManage,
       </>;
     }
     return <>
-      {node.adapters.map((agent, i) => <AgentCard key={cardId(node, agent)} node={node} agent={agent} demo={data.demo} canProbe={data.localSetup}
+      {agents.map((agent, i) => <AgentCard key={cardId(node, agent)} node={node} agent={agent} demo={data.demo} canProbe={data.localSetup}
         active={data.running(node, agent)} simulated={data.simulated(node, agent)}
         code={prefix + String(i + 1).padStart(2, '0') + ' / ' + agent.id.toUpperCase()}/>)}
-      {!node.adapters.length && <p class="empty-note">{t('noAgents')}</p>}
     </>;
   };
   const manage = (node: TopologyNode) => data.localSetup && !data.demo && onManage && node.online !== false &&
@@ -174,7 +176,8 @@ export function DesktopBoard({ data, onPair, onQr, onColab, onCompute, onManage,
     const density = agentDensityMode(node);
     const headerSlots = !data.demo ? extensionSlots(data.extensions, { kind: 'topology_header_widget', local: isLocal, nodeKind: kind }) : [];
     const beforeSlots = !data.demo ? extensionSlots(data.extensions, { kind: 'topology_node_card', local: isLocal, nodeKind: kind, position: 'before_agents' }) : [];
-    const compact = isLocal && beforeSlots.length > 0 && node.adapters.length >= 3;
+    const count = countAvailableAgents(node);
+    const compact = isLocal && beforeSlots.length > 0 && count >= 3;
     const computeSlots = !data.demo ? extensionSlots(data.extensions, { kind: 'fleet_compute_card', local: isLocal, nodeKind: kind }) : [];
     const afterSlots = !data.demo ? extensionSlots(data.extensions, { kind: 'topology_node_card', local: isLocal, nodeKind: kind, position: 'after_agents' }) : [];
     const widget = headerSlots.length ? <ExtensionHost kind="topology_header_widget" local={isLocal} nodeKind={kind} nodeId={node.id} extensions={data.extensions}/> : undefined;
@@ -206,7 +209,7 @@ export function DesktopBoard({ data, onPair, onQr, onColab, onCompute, onManage,
           {beforeSlots.length > 0 && <ExtensionHost kind="topology_node_card" local={isLocal} nodeKind={kind} nodeId={node.id} position="before_agents" extensions={data.extensions}/>}
         </>}
         <Section n={beforeSlots.length || computeSlots.length ? '02' : '01'} name={isLocal ? t('localHarness') : t('remoteHarness')}
-          aside={compact || density === 'heavy' ? t('autoGrid', { count: node.adapters.length }) : isLocal ? t('localEngines') : t('remoteEngines')}/>
+          aside={(compact || density === 'heavy') && count ? t('autoGrid', { count }) : isLocal ? t('localEngines') : t('remoteEngines')}/>
         {kind === 'host' && manage(node)}
         {renderAgents(node, side === 'left' ? 'A.' : 'B.', compact)}
         {afterSlots.length > 0 && <>
@@ -226,7 +229,7 @@ export function DesktopBoard({ data, onPair, onQr, onColab, onCompute, onManage,
     const widget = headerSlots.length ? <ExtensionHost kind="topology_header_widget" local nodeKind={kind} nodeId={node.id} extensions={data.extensions}/> : undefined;
     return <section class="device-col host">
       <Device node={node} local icon={data.icons?.[node.id]} widget={widget} label={t('localHost')}>
-        <small>{t('agentTotal', { count: node.adapters.length })}</small>
+        <small>{t('agentTotal', { count: countAvailableAgents(node) })}</small>
       </Device>
       {(computeSlots.length > 0 || beforeSlots.length > 0) && <>
         <Section n="01" name={t('localCompute')} aside={t('localSlot')}/>
@@ -242,14 +245,16 @@ export function DesktopBoard({ data, onPair, onQr, onColab, onCompute, onManage,
 
   const singleRight = (node: TopologyNode) => {
     const density = agentDensityMode(node);
-    const activeNum = node.adapters.filter(a => data.running(node, a)).length;
+    const agents = availableLocalAgents(node);
+    const count = agents.length;
+    const activeNum = agents.filter(a => data.running(node, a)).length;
     return <section class={'device-col peer' + (density === 'minimal' ? ' is-minimal' : '')}>
       <header class="device">
         <span class="device-icon"><Terminal size={22}/></span>
         <div class="device-name"><small>{t('agentSeat')}</small><h2>{t('cluster')}</h2></div>
-        <div class="device-telemetry"><span class="hw-tag"><i class={'hw-dot' + (activeNum ? '' : ' idle')}/>{activeNum ? t('activeCount', { count: activeNum }) : t('agentCount', { count: node.adapters.length })}</span></div>
+        <div class="device-telemetry"><span class="hw-tag"><i class={'hw-dot' + (activeNum ? '' : ' idle')}/>{activeNum ? t('activeCount', { count: activeNum }) : t('agentCount', { count })}</span></div>
       </header>
-      <Section n="01" name={t('agents')} aside={density === 'heavy' ? t('autoGrid', { count: node.adapters.length }) : t('activeFirst')}/>
+      <Section n="01" name={t('agents')} aside={count && density === 'heavy' ? t('autoGrid', { count }) : t('activeFirst')}/>
       {manage(node)}
       {renderAgents(node, 'A.')}
     </section>;

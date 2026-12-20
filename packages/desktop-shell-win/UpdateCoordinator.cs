@@ -28,7 +28,7 @@ internal static class UpdateCoordinator
     {
         string app = Path.TrimEndingDirectorySeparator(Path.GetFullPath(AppContext.BaseDirectory));
         var job = new Job(offer, app, Environment.ProcessId, port,
-            offer.Mode == "installer" && DesktopShortcut.Exists(),
+            offer.Mode == "installer" && port == Program.DefaultPort && DesktopShortcut.Exists(port),
             offer.Mode == "installer" && ShellPrefs.Autostart(port));
         string stage = Validate(job);
         string worker = Path.Combine(stage, "worker");
