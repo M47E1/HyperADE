@@ -103,7 +103,7 @@ function RateSpark({ values }: { values: number[] }) {
 
 type RecordMode = 'sent' | 'directory' | 'outbox';
 type FileRecord = { id: string; name: string; size: number; time: number; node?: string; nodeId: string };
-const acceptsMedia = (a: MeshNode['adapters'][number]) => a.online !== false && a.capabilities?.media !== false;
+const acceptsMedia = (a: { online?: boolean; capabilities?: { media?: boolean } }) => a.online !== false && a.capabilities?.media !== false;
 export function dropRecordRows(mode: RecordMode, sent: FileRecord[], directory: FileRecord[], query: string) {
   if (mode === 'outbox') return [];
   const filter = query.trim().toLocaleLowerCase();
