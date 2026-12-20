@@ -140,7 +140,8 @@ def _read_live_prefix(root, name, expected):
 
 
 def _restricted(entries):
-    return {path: oid for path, (mode, oid) in entries.items() if mode == "120000" or _protected(path)}
+    return {path: oid for path, (mode, oid) in entries.items()
+            if mode in ("100644", "100755", "120000") and (mode == "120000" or _protected(path))}
 
 
 def _metadata(git, row):
@@ -163,21 +164,37 @@ class _Lineage:
         prior_tree, previous = _previous(git, history, base, self.head)
         self.before = _tree_entries(git, base or prior_tree) if base or prior_tree else self.entries
         self.hidden = previous.get("private", {})
-        prior = previous.get("head")
+        # A filtered base cannot tell which protected paths already existed.
+        # With no checkpoint metadata, the real HEAD is the index baseline.
+        prior = previous.get("head", self.head)
         self.index = dict(index_entries(git._exec(("ls-files", "--stage", "-z"))))
         raw = git._exec(("status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all", "--"))
         self.dirty = {r[3:]: r[:2] for r in raw.decode().split("\0") if r}
         indexed = _restricted(self.index)
         # Remember an index-only source even when the public tree deduplicates.
         self.staged = {p: oid for p, oid in indexed.items() if self.entries.get(p) != self.index[p]}
-        candidates = set(indexed.items()) | set(_restricted(self.entries).items())
+        committed = _restricted(self.entries)
+        prior_index = committed if prior == self.head else {}
         if prior and prior != self.head and _OID.fullmatch(prior):
-            candidates.update(_restricted(_tree_entries(git, prior, codes=(0, 128))).items())
-        candidates.update(_restricted(self.before).items())
-        present = {p: oid for p, oid in indexed.items() if self.dirty.get(p, "  ")[1] != "D"}
-        self.removed = {(p, oid) for p, oid in candidates if p not in present}
-        self.removed.update(inherited_sources(previous, present, git._exec))
-        self.origins = Origins(self.removed, lambda oid: _blob(git, oid))
+            prior_index = _restricted(_tree_entries(git, prior, codes=(0, 128)))
+        candidates = indexed.items() | committed.items() | prior_index.items() | _restricted(self.before).items()
+        self.present = {p: oid for p, oid in indexed.items() if self.dirty.get(p, "  ")[1] not in ("D", "M")}
+        self.removed = candidates.difference(self.present.items())
+        self.removed.update(inherited_sources(previous, self.present, git._exec))
+
+        def read(oid):
+            return _blob(git, oid)
+
+        # A working-only displacement can explain new edits, not an unchanged
+        # HEAD peer already present alongside that source in the index. Saving
+        # a working edit (including pre-restore) does not change this boundary.
+        self.origins = Origins(self.removed, read)
+        earlier = self.removed.difference(indexed.items())
+        self.head_origins = self.origins if earlier == self.removed else Origins(earlier, read)
+        # Filtered trees omit both new and unchanged protected paths. Only a
+        # newly present identity can explain the disappearance of a public file.
+        self.known = prior_index.items() | previous.get("staged", {}).items()
+        self.known.difference_update(map(tuple, previous.get("removed", ())))
 
     def filter(self, git, paths):
         kept = {}
@@ -192,10 +209,13 @@ class _Lineage:
             if not self.removed or (entry and name not in self.dirty and name not in self.hidden and before == entry):
                 kept[name] = info
                 continue
-            if (indexed and (indexed != entry or before != indexed or name in self.hidden)
-                    and self.origins.match(indexed[1])[0]):
+            index_origins = self.origins if indexed != entry else self.head_origins
+            if (indexed and indexed[0] in ("100644", "100755")
+                    and (indexed != entry or before != indexed or name in self.hidden)
+                    and index_origins.match(indexed[1])[0]):
                 continue
-            if not self.origins.match(load=lambda: _read_live_prefix(git.root, name, info))[0]:
+            live_origins = self.head_origins if entry and name not in self.dirty else self.origins
+            if not live_origins.match(load=lambda: _read_live_prefix(git.root, name, info))[0]:
                 kept[name] = info
         return kept
 
@@ -266,20 +286,24 @@ def _clear_checkpoints(git, root):
         _feed(git, ("update-ref", "--no-deref", "--stdin"), "".join(deletes).encode())
 
 
-def _tree_private(git, base, tree, removed):
+def _tree_private(git, base, tree, lineage):
     """Resolve provenance once, before Git can assign a public rename or template."""
     if base == tree:
-        return {}
+        return {}, []
     before, after = _tree_entries(git, base), _tree_entries(git, tree)
     old, new = _restricted(before), _restricted(after)
     # Absence from a policy-filtered tree is not a deletion. Only lineage
     # observed against the real index and checkout can supply displaced blobs.
-    sources = {(p, oid) for p, oid in removed if new.get(p) != oid}
+    sources = {(p, oid) for p, oid in lineage.removed if new.get(p) != oid}
     private = {p: None for p in old.keys() | new.keys() if before.get(p) != after.get(p)}
-    # An exact move into a protected name also hides its public minus side.
-    incoming = {new[p] for p in new.keys() - before.keys()}
+    # Apply the same normalization in reverse, but only to public deletions.
+    incoming = (lineage.present.items() | new.items()) - (lineage.known | old.items())
+    # A filtered base paired with a raw tree can manufacture an A row. Exclude
+    # it from historical rename pairing as well as the public stats projection.
+    projected_adds = [p for p, oid in new.items() if p not in before and (p, oid) not in incoming]
+    reverse = Origins(incoming, lambda oid: _blob(git, oid))
     for path in before.keys() - after.keys():
-        if before[path][1] in incoming:
+        if path not in private and reverse.match(before[path][1])[0]:
             private[path] = None
     if sources:
         origins = Origins(sources, lambda oid: _blob(git, oid))
@@ -292,7 +316,7 @@ def _tree_private(git, base, tree, removed):
                 hidden, origin = origins.match(after[path][1])
                 if hidden:
                     private[path] = origin
-    return private
+    return private, projected_adds
 
 
 def _stats(git, base, tree, private):
@@ -342,12 +366,14 @@ def _store(git, prefix, history, kind, tree, base, lineage=None):
                 and previous.get("removed", []) == removed):
             return None
     seq = last["seq"] + 1 if last else 1
-    private = _tree_private(git, base, tree, lineage.removed)
+    private, projected_adds = _tree_private(git, base, tree, lineage)
     meta = dict(kind=kind, base_tree=base, ts=datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
                 **_stats(git, base, tree, private))
     # The public API never includes provenance. Persist decisions alongside
     # the exact tree pair so later reads need neither private blobs nor live paths.
     commit_meta = dict(meta, head=lineage.head, staged=lineage.staged, removed=removed, private=private)
+    if projected_adds:
+        commit_meta["projected_adds"] = projected_adds
     with TemporaryFile() as stream:
         stream.write(json.dumps(commit_meta, separators=(",", ":")).encode())
         stream.seek(0)
@@ -493,13 +519,15 @@ def checkpoint_diff(workspace, thread_id, seq, *, reader, max_bytes=262144):
         # File/directory swaps in these trees need not match the live checkout.
         meta = _metadata(git, row)
         private = meta.get("private")
+        projected_adds = meta.get("projected_adds", ())
         removed = meta.get("removed")
         if private is None:  # Legacy checkpoints predate stored per-tree decisions.
             lineage = _Lineage(git, rev[0], [r for r in history if r["seq"] < seq])
             removed = lineage.removed
-            private = _tree_private(git, *rev, removed)
+            private, projected_adds = _tree_private(git, *rev, lineage)
         sources = {(p, oid.encode("ascii")) for p, oid in removed} if removed is not None else None
-        candidates, collisions = reader._candidates(source, rev, safe=safe, private=private, removed_sources=sources)
+        candidates, collisions = reader._candidates(source, rev, safe=safe, private=private,
+                                                    removed_sources=sources, projected_adds=set(projected_adds))
         for (path, old), indirect in candidates.items():
             redacted = indirect or any(not safe(p) for p in (path, old) if p)
             entry = dict(path=path, orig_path=old, additions=0, deletions=0, diff="", binary=False,

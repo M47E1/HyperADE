@@ -26,7 +26,7 @@ class PathPolicyTests(unittest.TestCase):
         packages = Path(__file__).resolve().parents[2]
         diff = packages / "git-diff" / "hyperade_git_diff" / "provenance.py"
         ops = packages / "git-ops" / "hyperade_git_ops" / "provenance.py"
-        self.assertEqual(diff.read_text(encoding="utf-8"), ops.read_text(encoding="utf-8"))
+        self.assertEqual(diff.read_bytes(), ops.read_bytes())
 
     def test_shared_sensitive_paths(self):
         policy = Path(__file__).resolve().parents[2] / "git-diff" / "hyperade_git_diff" / "policy.py"
@@ -1055,6 +1055,364 @@ class CheckpointTests(unittest.TestCase):
                 self.assertIn("+API_KEY=unchanged", result["diff"])
         self.assertEqual(list_checkpoints(self.repo, THREAD), [before])
         self.assertNotIn("settings.ini", self.git("ls-tree", "-r", "--name-only", snapshot_tree(self.repo)))
+
+    def test_deleted_gitlinks_never_supply_blob_evidence(self):
+        self.initial()
+        commit = self.git("rev-parse", "HEAD")
+        for name in ("module", ".env"):
+            (self.repo / name).mkdir()
+            self.git("update-index", "--add", "--cacheinfo", "160000", commit, name)
+        self.git("commit", "-m", "track two gitlinks")
+        create_checkpoint(self.repo, THREAD)
+        for name in ("module", ".env"):
+            (self.repo / name).rmdir()
+        self.file.write_bytes(b"public update\n")
+        # The protected gitlink is still in the real index, but missing on disk.
+        tree = snapshot_tree(self.repo)
+        self.assertEqual(self.git("ls-tree", "--name-only", tree).splitlines(), [".gitignore", "tracked"])
+        self.git("update-index", "--force-remove", "--", "module", ".env")
+        self.git("commit", "-m", "remove gitlinks")
+        reader = self._diff_reader()
+        # Some Git versions omit gitlink deletions with the default ignore policy.
+        # Also exercise the actual 160000 D records from Git, without mocking OIDs.
+        for flags in (reader._DIFF, (*reader._DIFF, "--ignore-submodules=none")):
+            with self.subTest(flags=flags), patch.object(reader, "_DIFF", flags):
+                self.assertIn("+public update", reader.workspace_diff(self.repo)["diff"])
+                row, = reader.workspace_summary(self.repo)["files"]
+                self.assertEqual((row["path"], row["redacted"]), ("tracked", False))
+        after = create_checkpoint(self.repo, THREAD, "after")
+        self.assertEqual((after["tree"], after["files_changed"]), (tree, 1))
+
+    def test_regular_file_replacing_index_gitlink_uses_live_content(self):
+        (self.repo / ".env").write_bytes(b"TOKEN=removed-fixture\n")
+        self.initial()
+        self.git("update-index", "--add", "--cacheinfo", "160000", self.git("rev-parse", "HEAD"), "module")
+        self.git("commit", "-m", "track gitlink")
+        before = create_checkpoint(self.repo, THREAD)
+        (self.repo / ".env").unlink()
+        module = self.repo / "module"
+        module.write_bytes(b"TOKEN = removed-fixture\n")
+        self.assertEqual(snapshot_tree(self.repo), before["tree"])
+        module.write_bytes(b"regular replacement\n")
+        self.file.write_bytes(b"public edit\n")
+        index = self.index.read_bytes()
+        reader = self._diff_reader()
+        self.assertIn("+public edit", reader.workspace_diff(self.repo)["diff"])
+        self.assertTrue(reader.workspace_summary(self.repo)["dirty"])
+        tree = snapshot_tree(self.repo)
+        self.assertEqual(self.git("show", tree + ":module"), "regular replacement")
+        self.assertEqual(create_checkpoint(self.repo, THREAD, "after")["tree"], tree)
+        self.assertEqual(self.index.read_bytes(), index)
+
+    def test_replacement_at_same_path_does_not_cancel_committed_source(self):
+        env = self.repo / ".env"
+        env.write_bytes(b"API_KEY=previous-fixture\n")
+        self.initial()
+        before = create_checkpoint(self.repo, THREAD)
+        self.git("mv", ".env", "settings.ini")
+        self.git("commit", "-m", "move prior config")
+        env.write_bytes(b"API_KEY=current-fixture\n")
+        self.git("add", ".env")
+        self.assertNotEqual(self.git("rev-parse", ":.env"), self.git("rev-parse", "HEAD~1:.env"))
+        (self.repo / "settings.ini").write_bytes(b"API_KEY=previous-fixture\nDEBUG=1\n")
+        reader = self._diff_reader()
+        for view in (reader.workspace_diff(self.repo), reader.workspace_summary(self.repo)):
+            files = {f["path"]: f["redacted"] for f in view["files"]}
+            self.assertTrue(files["settings.ini"])
+            self.assertNotIn("previous-fixture", str(view))
+        self.assertEqual(snapshot_tree(self.repo), before["tree"])
+        after = create_checkpoint(self.repo, THREAD, "after")
+        self.assertEqual((after["tree"], after["files_changed"]), (before["tree"], 0))
+        self.git("add", "settings.ini")
+        staged = reader.workspace_diff(self.repo, "settings.ini", scope="staged")
+        self.assertEqual((staged["redacted"], staged["diff"]), (True, ""))
+        raw = create_checkpoint(self.repo, THREAD, "after", tree=self.git("write-tree"))
+        diff = checkpoints.checkpoint_diff(self.repo, THREAD, raw["seq"], reader=reader)
+        self.assertTrue(next(f for f in diff["files"] if f["path"] == "settings.ini")["redacted"])
+        self.assertNotIn("previous-fixture", str(diff))
+
+    def test_index_only_source_survives_replacement_at_same_path(self):
+        self.initial()
+        env = self.repo / ".env"
+        env.write_bytes(b"API_KEY=index-fixture\n")
+        self.git("add", ".env")
+        before = create_checkpoint(self.repo, THREAD)
+        env.rename(self.repo / "settings.ini").write_bytes(b"API_KEY = index-fixture\n")
+        env.write_bytes(b"API_KEY=new-fixture\n")
+        self.git("add", "-A")
+        view = self._diff_reader().workspace_diff(self.repo, "settings.ini", scope="staged")
+        self.assertEqual((view["redacted"], view["diff"]), (True, ""))
+        self.assertEqual(create_checkpoint(self.repo, THREAD, "after")["tree"], before["tree"])
+
+    def test_numeric_password_survives_config_spacing(self):
+        env = self.repo / ".env"
+        env.write_bytes(b'DB_PASSWORD="827459162835"\n')
+        self.initial()
+        before = create_checkpoint(self.repo, THREAD)
+        env.rename(self.repo / "settings.ini").write_bytes(b'DB_PASSWORD = "827459162835"\n')
+        reader = self._diff_reader()
+        live = reader.workspace_diff(self.repo, "settings.ini")
+        self.assertEqual((live["redacted"], live["diff"]), (True, ""))
+        self.git("add", "-A")
+        self.assertEqual(snapshot_tree(self.repo), before["tree"])
+        raw = create_checkpoint(self.repo, THREAD, "after", tree=self.git("write-tree"))
+        self.assertEqual((raw["files_changed"], raw["additions"], raw["deletions"]), (0, 0, 0))
+        for view in (reader.workspace_diff(self.repo, scope="staged"),
+                     checkpoints.checkpoint_diff(self.repo, THREAD, raw["seq"], reader=reader)):
+            row = next(f for f in view["files"] if f["path"] == "settings.ini")
+            self.assertEqual((row["redacted"], row["diff"]), (True, ""))
+            self.assertNotIn("827459162835", str(view))
+
+    def test_sort_key_alone_cannot_hide_existing_public_schema(self):
+        env = self.repo / ".env"
+        env.write_bytes(b"SORT_KEY=created_at\nDEBUG=true\nPORT=8080\n")
+        fields = self.repo / "fields.json"
+        fields.write_bytes(b'{"sort_key": "created_at", "columns": ["id"]}\n')
+        self.initial()
+        create_checkpoint(self.repo, THREAD)
+        env.unlink()
+        fields.write_bytes(b'{"sort_key": "created_at", "columns": ["id", "title"]}\n')
+        self.git("add", "-A")
+        reader = self._diff_reader()
+        after = create_checkpoint(self.repo, THREAD, "after")
+        self.assertEqual((after["files_changed"], after["additions"], after["deletions"]), (1, 1, 1))
+        self.assertEqual(self.git("show", after["tree"] + ":fields.json"), fields.read_text().strip())
+        for view in (reader.workspace_diff(self.repo, scope="staged"),
+                     checkpoints.checkpoint_diff(self.repo, THREAD, after["seq"], reader=reader)):
+            row = next(f for f in view["files"] if f["path"] == "fields.json")
+            self.assertFalse(row["redacted"])
+            self.assertIn('"title"', row["diff"])
+
+    def test_one_common_format_option_cannot_hide_public_columns(self):
+        env = self.repo / ".env"
+        env.write_bytes(b"SORT_KEY=created_at\nFORMAT=json\nDEBUG=true\nPORT=8080\n")
+        fields = self.repo / "fields.json"
+        fields.write_bytes(b'{"format": "json", "columns": ["id"]}\n')
+        self.initial()
+        create_checkpoint(self.repo, THREAD)
+        env.unlink()
+        fields.write_bytes(b'{"format": "json", "columns": ["id", "title"]}\n')
+        self.git("add", "-A")
+        reader = self._diff_reader()
+        live = reader.workspace_diff(self.repo, "fields.json")
+        self.assertFalse(live["redacted"])
+        self.assertIn('"title"', live["diff"])
+        tree = snapshot_tree(self.repo)
+        self.assertEqual(self.git("show", tree + ":fields.json"), fields.read_text().strip())
+        row = create_checkpoint(self.repo, THREAD)
+        self.assertEqual((row["tree"], row["files_changed"], row["additions"], row["deletions"]), (tree, 1, 1, 1))
+        diff = checkpoints.checkpoint_diff(self.repo, THREAD, row["seq"], reader=reader)
+        self.assertEqual(diff["diff"], live["diff"])
+
+    def test_short_password_requires_the_same_real_credential_field(self):
+        env = self.repo / ".env"
+        env.write_bytes(b'DB_PASSWORD="82745"\n')
+        flags = self.repo / ".env.flags"
+        flags.write_bytes(b'API_KEY=" 7 "\nENABLE_TOKEN=1\nREQUIRE_PASSWORD=1\nUSE_KEY=1\nTOKEN=false\n')
+        self.initial()
+        before = create_checkpoint(self.repo, THREAD)
+        env.rename(self.repo / "settings.ini").write_bytes(b'DB_PASSWORD = "82745"\n')
+        flags.unlink()
+        (self.repo / "tiny.ini").write_bytes(b"API_KEY = 7\n")
+        (self.repo / "public.ini").write_bytes(b"COUNT=7\nENABLE_TOKEN=1\nREQUIRE_PASSWORD=1\nUSE_KEY=1\nTOKEN=false\n")
+        reader = self._diff_reader()
+        live = reader.workspace_diff(self.repo, include_untracked=True)
+        self.git("add", "-A")
+        row = create_checkpoint(self.repo, THREAD, tree=self.git("write-tree"), base_tree=before["tree"])
+        for view in (live, reader.workspace_diff(self.repo, scope="staged"),
+                     checkpoints.checkpoint_diff(self.repo, THREAD, row["seq"], reader=reader)):
+            files = {f["path"]: f for f in view["files"]}
+            for name in ("settings.ini", "tiny.ini"):
+                self.assertEqual((files[name]["redacted"], files[name]["diff"]), (True, ""))
+            self.assertNotIn("82745", str(view))
+            self.assertIn("+COUNT=7", files["public.ini"]["diff"])
+        self.assertEqual(self.git("ls-tree", "--name-only", snapshot_tree(self.repo)).splitlines(),
+                         [".gitignore", "public.ini", "tracked"])
+
+    def test_unborn_checkpoint_retains_displaced_index_blob_after_first_commit(self):
+        env = self.repo / ".env"
+        env.write_bytes(b"API_KEY=unborn-fixture\n")
+        self.git("add", ".env")
+        before = create_checkpoint(self.repo, THREAD)
+        self.git("mv", ".env", "settings.ini")
+        env.write_bytes(b"API_KEY=current-fixture\n")
+        self.git("add", ".env")
+        self.git("commit", "-m", "first commit with replacement")
+        (self.repo / "settings.ini").write_bytes(b"API_KEY=unborn-fixture\nDEBUG=1\n")
+        reader = self._diff_reader()
+        view = reader.workspace_diff(self.repo, "settings.ini")
+        self.assertEqual((view["redacted"], view["diff"]), (True, ""))
+        self.assertTrue(reader.workspace_summary(self.repo)["files"][0]["redacted"])
+        self.assertEqual(snapshot_tree(self.repo), before["tree"])
+        self.assertEqual(create_checkpoint(self.repo, THREAD)["tree"], before["tree"])
+        (self.repo / "guide.ini").write_bytes(b"API_KEY=current-fixture\n")
+        self.assertFalse(reader.workspace_diff(self.repo, "guide.ini")["redacted"])
+
+    def test_default_checkpoint_hides_exact_move_into_filtered_path(self):
+        (self.repo / "settings.ini").write_bytes(b"API_KEY=reverse-fixture\n")
+        # A pre-existing restricted copy is not an incoming move of 'tracked'.
+        (self.repo / ".env.static").write_bytes(b"original\n")
+        self.initial()
+        create_checkpoint(self.repo, THREAD)
+        self.git("mv", "settings.ini", ".env")
+        self.file.unlink()
+        index = self.index.read_bytes()
+        row = create_checkpoint(self.repo, THREAD)
+        self.assertEqual(self.index.read_bytes(), index)
+        self.assertEqual(self.git("ls-tree", "--name-only", row["tree"]), ".gitignore")
+        diff = checkpoints.checkpoint_diff(self.repo, THREAD, row["seq"], reader=self._diff_reader())
+        files = {f["path"]: f for f in diff["files"]}
+        self.assertEqual((files["settings.ini"]["redacted"], files["settings.ini"]["diff"]), (True, ""))
+        self.assertNotIn("reverse-fixture", str(diff))
+        self.assertIn("-original", files["tracked"]["diff"])
+        self.assertEqual((row["files_changed"], row["additions"], row["deletions"]), (1, 0, 1))
+
+    def test_single_record_moves_normalize_endings_and_complete_configs(self):
+        self.git("config", "core.autocrlf", "false")
+        cases = {
+            "service.key": ("plain.txt", b"my-opaque-token\r\n", b"my-opaque-token"),
+            "client.token": ("unix.txt", b"fixture-unix\r\n", b"fixture-unix\n"),
+            "secrets.json": ("pretty.json", b'{"db_pass":"fixture-only"}', b'{\n  "db_pass": "fixture-only"\n}\n'),
+            ".env": ("settings.ini", b"DB_PASS=fixture-ini\n", b"DB_PASS = fixture-ini\n"),
+            ".env.local": ("single.ini", b"RESOURCE=fixture-resource\n", b'RESOURCE = "fixture-resource"\n'),
+        }
+        for path, (_, original, _) in cases.items():
+            (self.repo / path).write_bytes(original)
+        self.initial()
+        base = self.git("rev-parse", "HEAD^{tree}")
+        for path, (dest, _, edited) in cases.items():
+            (self.repo / path).rename(self.repo / dest).write_bytes(edited)
+        reader = self._diff_reader()
+        live = reader.workspace_diff(self.repo, include_untracked=True, timeout=15)
+        self.git("add", "-A")
+        row = create_checkpoint(self.repo, THREAD, base_tree=base, tree=self.git("write-tree"))
+        for view in (live, reader.workspace_diff(self.repo, scope="staged", timeout=15),
+                     checkpoints.checkpoint_diff(self.repo, THREAD, row["seq"], reader=reader)):
+            files = {f["path"]: f for f in view["files"]}
+            for dest, _, _ in cases.values():
+                with self.subTest(dest=dest):
+                    self.assertEqual((files[dest]["redacted"], files[dest]["diff"]), (True, ""))
+        self.assertEqual((row["files_changed"], row["additions"], row["deletions"]), (0, 0, 0))
+        self.assertEqual(self.git("ls-tree", "--name-only", snapshot_tree(self.repo)).splitlines(),
+                         [".gitignore", "tracked"])
+
+    def test_format_and_encoding_need_a_majority_of_all_source_records(self):
+        env = self.repo / ".env"
+        env.write_bytes(b"SORT_KEY=created_at\nFORMAT=json\nENCODING=utf-8\nDEBUG=true\nPORT=8080\n")
+        fields = self.repo / "fields.json"
+        config = {"sort_key": "created_at", "format": "json", "encoding": "utf-8", "columns": ["id"]}
+        fields.write_bytes(json.dumps(config).encode())
+        self.initial()
+        create_checkpoint(self.repo, THREAD)
+        env.unlink()
+        config["columns"].append("title")
+        fields.write_bytes(json.dumps(config).encode())
+        self.git("add", "-A")
+        reader = self._diff_reader()
+        row = create_checkpoint(self.repo, THREAD)
+        for view in (reader.workspace_diff(self.repo, "fields.json"),
+                     checkpoints.checkpoint_diff(self.repo, THREAD, row["seq"], reader=reader)):
+            self.assertFalse(view["redacted"])
+            self.assertIn('"title"', view["diff"])
+        self.assertEqual(json.loads(self.git("show", row["tree"] + ":fields.json")), config)
+        self.assertEqual((row["files_changed"], row["additions"], row["deletions"]), (1, 1, 1))
+
+    def test_unstaged_replacement_displaces_only_the_indexed_identity(self):
+        env = self.repo / ".env"
+        env.write_bytes(b"DB_PASSWORD=old-fixture\n")
+        self.initial()
+        local = self.repo / ".env.local"
+        local.write_bytes(b"API_KEY=index-fixture\n")
+        self.git("add", ".env.local")
+        create_checkpoint(self.repo, THREAD)
+        env.rename(self.repo / "settings.ini")
+        local.rename(self.repo / "other.ini")
+        env.write_bytes(b"DB_PASSWORD=replacement\n")
+        local.write_bytes(b"API_KEY=new-value\n")
+        (self.repo / "guide.ini").write_bytes(b"DB_PASSWORD=replacement\n")
+        self.assertEqual(self.git("diff", "--name-status").splitlines(), ["M\t.env", "M\t.env.local"])
+        index = self.index.read_bytes()
+        reader = self._diff_reader()
+        for view in (reader.workspace_summary(self.repo), reader.workspace_diff(self.repo, include_untracked=True)):
+            flags = {f["path"]: f["redacted"] for f in view["files"]}
+            self.assertTrue(flags["settings.ini"] and flags["other.ini"])
+            self.assertFalse(flags["guide.ini"])
+            self.assertNotIn("fixture", str(view))
+        tree = snapshot_tree(self.repo)
+        self.assertEqual(self.git("ls-tree", "--name-only", tree).splitlines(), [".gitignore", "guide.ini", "tracked"])
+        self.assertEqual(create_checkpoint(self.repo, THREAD)["tree"], tree)
+        self.assertEqual(self.index.read_bytes(), index)
+
+    def test_reverse_moves_match_crlf_snapshot_and_restaged_spacing(self):
+        self.git("config", "core.autocrlf", "true")
+        (self.repo / "settings.ini").write_bytes(b"DB_PASSWORD=fixture-crlf\r\n")
+        (self.repo / "service.ini").write_bytes(b"API_KEY=fixture-spacing\r\n")
+        self.initial()
+        before = create_checkpoint(self.repo, THREAD)
+        self.git("mv", "settings.ini", ".env")
+        self.git("mv", "service.ini", ".env.local")
+        (self.repo / ".env.local").write_bytes(b'API_KEY = "fixture-spacing"\r\n')
+        self.git("add", ".env.local")
+        for name, path in (("settings.ini", ".env"), ("service.ini", ".env.local")):
+            self.assertNotEqual(self.git("rev-parse", before["tree"] + ":" + name), self.git("rev-parse", ":" + path))
+        row = create_checkpoint(self.repo, THREAD)
+        view = checkpoints.checkpoint_diff(self.repo, THREAD, row["seq"], reader=self._diff_reader())
+        self.assertEqual({f["path"]: f["redacted"] for f in view["files"]},
+                         {"settings.ini": True, "service.ini": True})
+        self.assertEqual((view["diff"], view["additions"], view["deletions"]), ("", 0, 0))
+        self.assertEqual((row["files_changed"], row["additions"], row["deletions"]), (0, 0, 0))
+
+    def test_first_filtered_base_cannot_invent_an_incoming_private_copy(self):
+        (self.repo / ".env.static").write_bytes(b"original\n")
+        self.initial()
+        base = snapshot_tree(self.repo)
+        self.assertNotIn(".env.static", self.git("ls-tree", "--name-only", base))
+        self.file.unlink()
+
+        def check(tree=None):
+            row = create_checkpoint(self.repo, THREAD, base_tree=base, tree=tree)
+            view = checkpoints.checkpoint_diff(self.repo, THREAD, row["seq"], reader=self._diff_reader())
+            self.assertFalse(view["redacted"])
+            self.assertIn("-original", view["diff"])
+            self.assertEqual((row["files_changed"], row["additions"], row["deletions"]), (1, 0, 1))
+
+        check()
+        self.git("add", "-u")
+        check(self.git("write-tree"))  # The raw index exposes a synthetic addition.
+
+    def test_replaced_private_copy_cannot_displace_saved_public_working_edit(self):
+        env = self.repo / ".env"
+        env.write_bytes(b"original\n")  # Same initial blob as the public tracked file.
+        self.initial()
+        before = create_checkpoint(self.repo, THREAD)
+        env.write_bytes(b"replacement\n")
+        self.file.write_bytes(b"public working edit\n")
+        row = create_checkpoint(self.repo, THREAD)
+        self.assertEqual(self.git("show", row["tree"] + ":tracked"), "public working edit")
+        self.assertEqual(snapshot_tree(self.repo), row["tree"])
+        undo = restore_checkpoint(self.repo, THREAD, before["seq"])["pre_restore"]
+        self.assertEqual(self.file.read_bytes(), b"original\n")
+        restore_checkpoint(self.repo, THREAD, undo["seq"])
+        self.assertEqual(self.file.read_bytes(), b"public working edit\n")
+        self.assertEqual(env.read_bytes(), b"replacement\n")
+
+    def test_committed_ancestor_precedes_newer_unborn_checkpoint(self):
+        env = self.repo / ".env"
+        env.write_bytes(b"API_KEY=ancestor-fixture\n")
+        self.initial()
+        before = create_checkpoint(self.repo, THREAD)
+        self.git("mv", ".env", "settings.ini")
+        self.git("commit", "-m", "move on original lineage")
+        tip = self.git("rev-parse", "HEAD")
+        self.git("switch", "--orphan", "other-lineage")
+        env.write_bytes(b"API_KEY=unrelated-fixture\n")
+        self.git("add", ".env")
+        create_checkpoint(self.repo, "other-thread")
+        self.git("switch", "--detach", "--discard-changes", tip)
+        (self.repo / "settings.ini").write_bytes(b"API_KEY=ancestor-fixture\nDEBUG=1\n")
+        view = self._diff_reader().workspace_diff(self.repo, "settings.ini")
+        self.assertEqual((view["redacted"], view["diff"]), (True, ""))
+        self.assertEqual(snapshot_tree(self.repo), before["tree"])
 
     def test_pruned_index_only_history_does_not_block_public_changes(self):
         self.initial()

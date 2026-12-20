@@ -1,5 +1,13 @@
 """Content evidence for removed restricted blobs, independent of Git's rename slots.
 
+Plan A threat model: this zero-dependency policy covers Git structural identity
+(exact OIDs, binary content, displaced (path, oid) pairs and Git renames) and
+deterministic edits to the same config (JSON pretty-printing, INI/env spacing,
+credential URLs and same-key credentials). It is not a free-text secret scanner.
+Arbitrary cross-format re-embedding into YAML/JSON strings with unquoted comment
+delimiters (" # " or " ; ") and artificial diff.renameLimit=1 multi-file rename
+tie-break parity between checkpoint stats and diffs are outside this contract.
+
 Both Git packages ship standalone. Keep this small policy identical in each
 package (checked by the git-ops suite); neither imports its sibling at runtime.
 """
@@ -18,8 +26,8 @@ _FIELD = re.compile(r"""^(?:export\s+)?["']?([\w.-]+)["']?\s*[:=]\s*(.+)$""", re
 _SECRET = ("key", "token", "secret", "password", "passwd", "pwd", "passphrase",
            "authorization", "credential", "cookie", "signing", "private", "cert", "certificate")
 _SCHEMA_KEYS = ("sortkey", "primarykey", "foreignkey", "cachekey", "partitionkey", "groupkey", "orderkey", "indexkey")
-_GENERIC = {"true", "false", "none", "null", "undefined", "enabled", "disabled", "default", "name", "type", "value",
-            "placeholder", "changeme", "change_me", "replace_me", "redacted", "password"}
+_GENERIC = {"true", "false", "on", "off", "none", "null", "undefined", "enabled", "disabled", "default",
+            "name", "type", "value", "example", "placeholder", "changeme", "change_me", "replace_me", "redacted", "password"}
 CHECKPOINT_PREFIX = "refs/hyperade/checkpoints/"
 CHECKPOINT_KINDS = ("before", "after", "pre_restore")
 OID = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
@@ -44,15 +52,19 @@ def recent_checkpoint(root, head, run):
                 and isinstance(meta.get("ts"), str) and OID.fullmatch(tree.decode("ascii"))):
             rows.append((tree.decode("ascii"), meta))
     checked = set()
+    unborn = None
     for tree, meta in sorted(rows, key=lambda r: r[1]["ts"], reverse=True):
         prior = meta.get("head")
         if prior == head:
             return tree, meta
+        # An unborn capture can bridge the first commit, but cannot outrank ancestry.
+        if unborn is None and "head" in meta and prior is None and (meta.get("staged") or meta.get("removed")):
+            unborn = tree, meta
         if head and isinstance(prior, str) and OID.fullmatch(prior) and prior not in checked:
             if run(("merge-base", head, prior), (0, 1, 128)).strip() == prior.encode():
                 return tree, meta
             checked.add(prior)
-    return None, {}
+    return unborn or (None, {})
 
 
 def index_entries(raw):
@@ -66,13 +78,12 @@ def index_entries(raw):
 
 
 def inherited_sources(previous, present, run):
-    # A staged-only blob becomes evidence once the path disappears. A proven
-    # removal survives later commits until that same identity is restored.
-    candidates = {(p, oid) for p, oid in previous.get("staged", {}).items() if p not in present}
-    candidates.update((p, oid) for p, oid in previous.get("removed", ()) if present.get(p) != oid)
+    # Only restoring the same (path, oid) retires either kind of evidence.
+    candidates = set(previous.get("staged", {}).items())
+    candidates.update((p, oid) for p, oid in previous.get("removed", ()))
     # A metadata OID is not a GC root. Drop pruned hints, never confuse them
     # with a live blob whose content exceeded the evidence limit.
-    for path, oid in candidates:
+    for path, oid in candidates.difference(present.items()):
         if OID.fullmatch(oid) and run(("cat-file", "-t", oid), (0, 128)).strip() == b"blob":
             yield path, oid
 
@@ -123,19 +134,19 @@ def _facts(data):
     if b"\0" in data:
         return Counter()
     text = data.decode("utf-8-sig", "surrogateescape").strip()
-    return Counter((k, v) for k, v in _records(text) if v)
+    return Counter((key, value) for key, raw in _records(text) if (value := raw.strip()))
 
 
-def _substantive(value):
-    # A switch, port or placeholder is neither a credential nor evidence of
-    # common ancestry, even when its field name ends with "password" or "key".
-    value = value.strip()
-    return (len(value) >= 4 and value.casefold() not in _GENERIC
-            and not (value.startswith("${") and value.endswith("}"))
-            and not re.fullmatch(r"[+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?", value))
+def _template(value):
+    return value.casefold() in _GENERIC or (value.startswith("${") and value.endswith("}"))
 
 
-def _credential(key, value):
+def _secret_field(key):
+    return (key.endswith(_SECRET) or key.startswith("secret_")
+            or key == "pass" or key.endswith(("_pass", "-pass", ".pass")))
+
+
+def _credential(value):
     # Compare the authenticated authority, not a public host or mutable URL options.
     if "://" in value:
         authority = re.split(r"[/?#]", value.partition("://")[2], maxsplit=1)[0]
@@ -144,9 +155,26 @@ def _credential(key, value):
             return authority
     if value.startswith("-----BEGIN ") and "PRIVATE KEY-----" in value:
         return value
-    if key.endswith(_SECRET) or key.startswith("secret_"):
-        if not key.replace("_", "").replace("-", "").endswith(_SCHEMA_KEYS):
-            return value
+
+
+def _evidence(facts):
+    """Filter the numerator only. Short and numeric credentials need the same key."""
+    body, secrets = Counter(), set()
+    for pair, count in facts.items():
+        key, value = pair
+        if _template(value):
+            continue
+        option = (key.replace("_", "").replace("-", "").replace(".", "").endswith(_SCHEMA_KEYS)
+                  or key.startswith(("enable_", "require_", "use_")))
+        explicit = not option and _secret_field(key)
+        portable = len(value) >= 4 and not re.fullmatch(r"[+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?", value)
+        if portable:
+            token = _credential(value)
+            if token or explicit:
+                secrets.add(token or value)
+        if explicit or (portable and not option):
+            body[pair] = count
+    return body, secrets
 
 
 class Origins:
@@ -166,9 +194,8 @@ class Origins:
                 self.profiles[oid] = None
             else:
                 facts = _facts(raw)
-                body = Counter({pair: n for pair, n in facts.items() if _substantive(pair[1])})
-                secrets = {token for k, v in body if (token := _credential(k, v))}
-                self.profiles[oid] = raw, body, secrets, facts.total()
+                body, secrets = _evidence(facts)
+                self.profiles[oid] = raw, facts, body, secrets, facts.total()
         return self.profiles[oid]
 
     def match(self, oid=None, *, load=None):
@@ -182,21 +209,29 @@ class Origins:
         if data is None or len(data) > CONTENT_LIMIT:
             return True, None
         target = _facts(data)
-        values = {_credential("", v) or v for _, v in target}
+        values = {_credential(v) or v for _, v in target if not _template(v)}
         hits = set()
         for source, names in self.names.items():
             profile = self._profile(source)
             if profile is None:
                 return True, None
-            raw, body, secrets, total = profile
+            raw, facts, body, secrets, total = profile
             if raw and (raw == data or b"\0" in raw and raw in data):
                 hits.update(names)
                 continue
-            # Rotation of one field cannot cancel the independent body signal.
-            # A partial match can justify hiding bytes without claiming a rename.
-            common = (body & target).total()
-            if 2 * common > total:
+            # Complete canonical equality can identify a single-field config,
+            # but never infer a move from a template or schema alone.
+            if body and facts == target:
                 hits.update(names)
-            elif 2 * common > body.total() or not secrets.isdisjoint(values):
+                continue
+            shared = body & target
+            common = shared.total()
+            credential = not secrets.isdisjoint(values) or any(_secret_field(key) for key, _ in shared)
+            opaque = any(not key for key, _ in shared) and (common > 1 or total == 1 and raw.strip() in data)
+            # Partial overlap needs a majority of ALL source records. A credential
+            # alone protects the content without necessarily claiming a rename.
+            if 2 * common > total and (len(shared) >= 2 or credential or opaque):
+                hits.update(names)
+            elif credential:
                 return True, None
         return bool(hits), next(iter(hits)) if len(hits) == 1 else None

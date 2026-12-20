@@ -626,6 +626,88 @@ class GitDiffTests(unittest.TestCase):
             self.assertNotIn("fixture", str(view))
         self.assertIn("columns", self.diff("fields.json")["diff"])
 
+    def test_staged_replacement_displaces_only_the_old_blob(self):
+        self.init()
+        self.write(".env", "TOKEN=previous-fixture\n")
+        self.snapshot()
+        self.write(".env", "TOKEN=current-fixture\n")
+        self.write("settings.ini", "TOKEN = previous-fixture\n")
+        self.write("guide.ini", "TOKEN = current-fixture\n")
+        self.git("add", "-A")
+        for view in (self.summary(), self.diff(scope="staged"), self.diff()):
+            flags = {f["path"]: f["redacted"] for f in view["files"]}
+            self.assertEqual(flags, {".env": True, "settings.ini": True, "guide.ini": False})
+            self.assertNotIn("previous-fixture", str(view))
+
+    def test_numeric_credentials_need_the_same_field_not_a_body_majority(self):
+        self.init()
+        self.write(".env", "API_TOKEN=123456\nTENANT=example-west\nBUCKET=export-data\n"
+                           "REQUIRE_PASSWORD=true\nENABLE_KEY=1\nACCESS_TOKEN=80\n")
+        self.snapshot()
+        (self.root / ".env").unlink()
+        self.write("settings.ini", 'API_TOKEN = "123456"\n')
+        self.write("public.json", '{"count": 123456, "enabled": true, "limit": 1, "port": 80}\n')
+        self.git("add", "-A")
+        for view in (self.summary(), self.diff(scope="staged")):
+            flags = {f["path"]: f["redacted"] for f in view["files"]}
+            self.assertEqual(flags, {".env": True, "settings.ini": True, "public.json": False})
+        self.assertNotIn("API_TOKEN", self.diff()["diff"])
+
+    def test_template_values_do_not_match_even_on_identical_credential_keys(self):
+        self.init()
+        cases = [("API_KEY", v) for v in ("${API_KEY}", "changeme", "none", "null", "example")]
+        cases += [("TOKEN", "off"), ("SORT_KEY", "created_at")]
+        for i, (key, value) in enumerate(cases):
+            self.write(f".env.{i}", f"{key}={value}\n")
+        self.snapshot()
+        for i, (key, value) in enumerate(cases):
+            (self.root / f".env.{i}").unlink()
+            self.write(f"{i}/config.example.json", json.dumps({key.lower(): value}))
+            self.write(f"{i}/settings.ini", f'{key} = "{value}"\n')
+        self.git("add", "-A")
+        for view in (self.summary(), self.diff(scope="staged")):
+            flags = {f["path"]: f["redacted"] for f in view["files"]}
+            for i, (_, value) in enumerate(cases):
+                with self.subTest(value=value):
+                    self.assertFalse(flags[f"{i}/config.example.json"])
+                    self.assertFalse(flags[f"{i}/settings.ini"])
+
+    def test_pass_is_a_credential_component_not_a_substring(self):
+        self.init()
+        self.write(".env", "DB_PASS=fixture-db\nPASS=fixture-auth\nBYPASS=direct\nCOMPASS=north\n")
+        self.snapshot()
+        (self.root / ".env").unlink()
+        self.write("db.ini", "DB_PASS = fixture-db\nDEBUG=1\n")
+        self.write("auth.txt", "fixture-auth\n")
+        self.write("public.ini", "BYPASS=direct\nCOMPASS=north\n")
+        self.git("add", "-A")
+        diff = self.diff(scope="staged")
+        self.assertEqual({f["path"]: f["redacted"] for f in diff["files"]},
+                         {".env": True, "db.ini": True, "auth.txt": True, "public.ini": False})
+        self.assertNotIn("fixture", diff["diff"])
+        self.assertIn("+COMPASS=north", diff["diff"])
+
+    def test_reverse_formatted_move_hides_the_public_deletion(self):
+        self.init()
+        self.write("settings.ini", "DB_PASSWORD=reverse-fixture\n")
+        self.write("obsolete", "unrelated deletion\n")
+        self.snapshot()
+        self.git("mv", "settings.ini", ".env")
+        self.write(".env", 'DB_PASSWORD = "reverse-fixture"\n')
+        self.git("rm", "obsolete")
+        self.git("add", ".env")
+        for view in (self.summary(), self.diff(scope="staged"), self.diff()):
+            rows = {f["path"]: f for f in view["files"]}
+            self.assertTrue(rows[".env"]["redacted"])
+            self.assertFalse(rows["obsolete"]["redacted"])
+            self.assertNotIn("reverse-fixture", str(view))
+            if "settings.ini" in rows:
+                self.assertTrue(rows["settings.ini"]["redacted"])
+            else:
+                self.assertEqual(rows[".env"]["orig_path"], "settings.ini")
+        direct = self.diff("settings.ini", scope="staged")
+        self.assertEqual((direct["redacted"], direct["diff"], direct["deletions"]), (True, "", 0))
+
     def test_untracked_evidence_extends_beyond_patch_preview(self):
         self.init()
         self.write(".env", "API_KEY=fixture\n")

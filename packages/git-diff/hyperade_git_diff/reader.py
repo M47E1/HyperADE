@@ -353,6 +353,15 @@ def _restricted(path, change):
             or any(mode in (b"120000", b"160000") for mode in (change.old_mode, change.new_mode)))
 
 
+def _restricted_changes(changes, *, incoming=False):
+    """Only changed blob identities on the requested side; gitlinks name commits."""
+    for path, change in changes.items():
+        mode, oid = (change.new_mode, change.new_oid) if incoming else (change.old_mode, change.old_oid)
+        if (mode in (b"100644", b"100755", b"120000") and change.old_oid != change.new_oid
+                and (mode == b"120000" or is_sensitive_path(path))):
+            yield path, oid
+
+
 def _checkpoint_sources(git, removed):
     # No history scan: use the last capture on this checkout's lineage.
     def run(args, codes=(0,)):
@@ -361,15 +370,13 @@ def _checkpoint_sources(git, removed):
     _, previous = recent_checkpoint(git.root, git.head, run)
     prior = previous.get("head")
     if prior and prior != git.head:
-        # A move committed since that capture no longer has a HEAD deletion.
-        for path, change in git.changes_for(("--cached", prior)).items():
-            if change.status == b"D" and _restricted(path, change):
-                yield path, change.old_oid
+        yield from _restricted_changes(git.changes_for(("--cached", prior)))
     known = set(previous.get("staged", ())) | {path for path, _ in previous.get("removed", ())}
     if known:
         indexed = index_entries(run(("ls-files", "--stage", "-z")))
         present = {p: oid for p, (mode, oid) in indexed
-                   if p in known and p not in removed and (mode == "120000" or is_sensitive_path(p))}
+                   if p in known and p not in removed and mode in ("100644", "100755", "120000")
+                   and (mode == "120000" or is_sensitive_path(p))}
         for path, oid in inherited_sources(previous, present, run):
             yield path, oid.encode("ascii")
 
@@ -381,14 +388,12 @@ class _Workspace:
         self.git = git
         self.staged = git.changes_for(("--cached",))
         self.working = git.changes_for(())
-        layers = self.staged, self.working
-        removed = {p for layer in layers for p, c in layer.items()
-                   if c.status == b"D" and _restricted(p, c)}
-        # An edited index entry can disappear from disk. Keep both its HEAD
-        # and its indexed bytes, including on an unborn branch.
-        sources = [(p, layer[p].old_oid) for p in removed for layer in layers
-                   if p in layer and layer[p].old_mode in (b"100644", b"100755", b"120000")]
-        sources.extend(_checkpoint_sources(git, removed))
+        # A working M displaces the indexed bytes just like D. Its new OID is
+        # unknown: use only the old handle, never read the protected checkout.
+        displaced = {p: c for p, c in self.working.items() if c.status in (b"D", b"M")}
+        sources = list(_restricted_changes(self.staged))
+        sources.extend(_restricted_changes(displaced))
+        sources.extend(_checkpoint_sources(git, displaced))
 
         def stored(oid):
             try:
@@ -397,6 +402,7 @@ class _Workspace:
                 return None
 
         self.origins = Origins(sources, stored)
+        self.incoming = Origins(_restricted_changes(self.staged, incoming=True), stored)
         self.index_hits = {}
         if sources:
             for path, change in self.staged.items():
@@ -410,9 +416,10 @@ class _Workspace:
         if path in self.index_hits:
             return True, self.index_hits[path]
         change = change or self.staged.get(path) or self.working.get(path)
-        if (change and change.old_mode.startswith(b"100") and change.old_oid.strip(b"0")
-                and self.origins.match(change.old_oid)[0]):
-            return True, None  # The old side can disclose a retained value too.
+        if change and change.old_mode.startswith(b"100") and change.old_oid.strip(b"0"):
+            if self.origins.match(change.old_oid)[0] or (
+                    change.status == b"D" and self.incoming.match(change.old_oid)[0]):
+                return True, None  # Protect minus hunks before public rename pairing.
         if working:
             return self.origins.match(load=lambda: _regular_file(self.git, path, limit=CONTENT_LIMIT))
         return False, None
@@ -455,16 +462,17 @@ def _find_moves(git, rev, changes, unsafe, directories, allowed, private):
     return moves
 
 
-def _candidates(git, rev, *, safe=None, private=None, removed_sources=None):
+def _candidates(git, rev, *, safe=None, private=None, removed_sources=None, projected_adds=()):
     """Classify both endpoints before similarity, selection, stats or patch reads."""
     changes = git.changes_for(rev)
     # Even omitted names matter: a literal pathspec includes descendants.
     names = sorted(changes)
     if removed_sources is not None:
-        # Comparing raw HEAD to a filtered snapshot produces synthetic D rows.
-        # Even an exact OID match must not pair one with a public addition.
+        # Comparing raw and filtered trees can synthesize D or A rows. Neither
+        # is a move, even when the opposite public side has the exact same OID.
         changes = {p: c for p, c in changes.items()
-                   if not (c.status == b"D" and _restricted(p, c) and (p, c.old_oid) not in removed_sources)}
+                   if not (_restricted(p, c) and ((c.status == b"D" and (p, c.old_oid) not in removed_sources)
+                                                  or (c.status == b"A" and p in projected_adds)))}
     unsafe = {p for p, c in changes.items() if _restricted(p, c) or safe is not None and not safe(p)}
     if private is None:
         private = {}
