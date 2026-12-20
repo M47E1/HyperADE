@@ -5,6 +5,19 @@ from collections import Counter
 from hyperade_adapter_base.blocks import MAX_BLOCKS_BYTES, TurnBlocks, output_text
 
 _TOOLS = ("commandExecution", "mcpToolCall", "dynamicToolCall")
+_FAILED = ("aborted", "failed", "interrupted", "cancelled", "canceled")
+
+
+def _unfinished(row):
+    # Never forward a native error object or arbitrary status text to history.
+    for status in (row.get("turn_status"), row.get("status")):
+        if isinstance(status, dict):
+            status = status.get("type")
+        if status in _FAILED or status == "inProgress":
+            return status
+    if row.get("error"):
+        return "failed"
+    return next((key for key in _FAILED if row.get(key) is True), None)
 
 
 def visible_action(item, started):
@@ -73,8 +86,9 @@ def _change(blocks, change):
 
 
 class Items:
-    def __init__(self, *stream):
+    def __init__(self, *stream, turn_status=None):
         self.blocks = TurnBlocks(*stream)
+        self.turn_status = turn_status
         self.streamed = set()
         self.completed = set()
         self.outputs = {}
@@ -109,12 +123,15 @@ class Items:
         if not isinstance(item, dict):
             return
         kind, key = item.get("type"), item.get("id")
+        if not started and kind == "agentMessage" and self.turn_status is None:
+            if (status := _unfinished(item)) in _FAILED:
+                self.turn_status = status
         if key and not started and item.get("status") != "inProgress":
             if key in self.completed:
                 return
             self.completed.add(key)
         if kind in _TOOLS:
-            failed = (item.get("status") in ("failed", "declined", "cancelled") or item.get("exitCode")
+            failed = (item.get("status") in (*_FAILED, "declined") or item.get("exitCode")
                       or item.get("error") or item.get("success") is False)
             status = "running" if started or item.get("status") == "inProgress" else "error" if failed else "ok"
             partial = None if started else self.outputs.pop(key, None)
@@ -145,6 +162,8 @@ class Items:
 
     def reply(self, text=""):
         message = self.blocks.message(text)
+        if self.turn_status:
+            message["turn_status"] = self.turn_status
         if not text:
             counts = Counter(b["kind"] for b in message["blocks"])
             message["text"] = " · ".join(f"{kind.replace('_', ' ')} × {count}" for kind, count in counts.items())
@@ -152,14 +171,21 @@ class Items:
 
 
 def messages(turn, *, room=False):
-    items, answer = Items(), []
-    for item in turn.get("items", []):
+    # A single native turn can yield several assistant rows, including tool-only tails.
+    native = turn.get("items", [])
+    status = _unfinished(turn)
+    if not status and isinstance(native, (list, tuple)):
+        # A terminal agent item may be empty and never yield a row itself.
+        status = next((s for item in native if isinstance(item, dict) and item.get("type") == "agentMessage"
+                       and (s := _unfinished(item)) in _FAILED), None)
+    items, answer = Items(turn_status=status), []
+    for item in native:
         if not isinstance(item, dict):
             continue
         if item.get("type") == "userMessage":
             if items.blocks or answer:
                 yield items.reply("".join(answer))
-                items, answer = Items(), []
+                items, answer = Items(turn_status=status), []
             text = "\n".join(part["text"] for part in item["content"] if part["type"] == "text")
             yield {"role": "user", "text": text}
         else:
@@ -170,6 +196,6 @@ def messages(turn, *, room=False):
                         answer.append(text)
                 elif item.get("text") or items.blocks:
                     yield items.reply(item.get("text") or "")
-                    items = Items()
+                    items = Items(turn_status=status)
     if items.blocks or answer:
         yield items.reply("".join(answer))

@@ -23,7 +23,7 @@ from hyperade_adapter_dsh import DshAdapter
 from hyperade_adapter_pi_rpc import PiRpcAdapter
 from hyperade_loopback_auth.fs import write_private
 from hyperade_node_agent import NodeApp
-from hyperade_node_agent.agents import _has_probe
+from hyperade_node_agent.agents import _has_probe, read_agent_config
 from hyperade_node_agent.discovery import acp_presets
 from probe_fixture import cli
 
@@ -266,6 +266,52 @@ class AgentProbeTests(unittest.TestCase):
             self.assertEqual(error.exception.code, "adapter_busy")
             self.assertEqual([call.args for call in app._save_agents.call_args_list],
                              [({"dsh": str(candidate)}, []), ({}, [])])
+
+    @unittest.skipUnless(os.name == "posix", "POSIX CLI symlinks")
+    def test_manual_symlink_is_pinned_on_load_without_rewriting_preferences(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            target, _ = cli(root, "approved", "ready")
+            alias = root / "dsh"
+            alias.symlink_to(target.name)
+            config = root / "agent-config.json"
+            raw = json.dumps(dict(adapter_paths={"dsh": str(alias), "codex": str(root / "missing")},
+                                  custom_acp=[])).encode()
+            write_private(config, raw)
+            paths, custom, conflicts = read_agent_config(config)
+            self.assertEqual(paths, {"dsh": str(target), "codex": str(root / "missing")})
+            self.assertFalse(custom or conflicts)
+            self.assertEqual(config.read_bytes(), raw)
+            alias.unlink()
+            alias.symlink_to("missing")
+            with closing(DshAdapter(cli_path=paths["dsh"], data_dir=root)) as adapter:
+                self.assertEqual(adapter.probe()["probe_status"], READY)
+            self.assertEqual(config.read_bytes(), raw)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX CLI symlinks")
+    def test_manual_symlinks_reject_unsafe_missing_and_non_executable_targets(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            protected = root / ".ssh"
+            protected.mkdir()
+            target = protected / "fixture"
+            target.touch(mode=0o700)
+            inactive = root / "inactive"
+            inactive.touch(mode=0o600)
+            good, _ = cli(root, "approved", "ready")
+            alias, config = root / "dsh", root / "agent-config.json"
+            for dest in (target, inactive, root / "missing", root, alias, protected / ".." / good.name):
+                with self.subTest(target=dest.name):
+                    alias.symlink_to(dest)
+                    write_private(config, json.dumps(dict(adapter_paths={"dsh": str(alias)}, custom_acp=[])).encode())
+                    with self.assertRaises(ValueError):
+                        read_agent_config(config)
+                    alias.unlink()
+            alias.symlink_to(good)
+            for value in ("dsh", str(root / "child" / ".." / "dsh"), str(protected / ".." / "dsh")):
+                with self.subTest(value=value), self.assertRaises(ValueError):
+                    write_private(config, json.dumps(dict(adapter_paths={"dsh": value}, custom_acp=[])).encode())
+                    read_agent_config(config)
 
     @unittest.skipUnless(os.name == "posix", "POSIX CLI symlinks")
     def test_save_symlink_persists_and_probes_regular_target(self):

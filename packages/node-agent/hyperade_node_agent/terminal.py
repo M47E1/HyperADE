@@ -25,11 +25,15 @@ CAPACITY = 256 * 1024
 CHUNK = 16 * 1024
 MAX_PENDING = 16
 MAX_TERMINALS = 4
+CLAIM_TIMEOUT = 15
 
 
 def _registered(adapter):
     # Built-ins bind register_workspace to a WorkspaceCatalog (including
     # adapters with hashed IDs). Do not rediscover projects from CLI history.
+    if configured := getattr(type(adapter), "configured_workspaces", None):
+        yield from configured(adapter)
+        return
     catalog = getattr(getattr(adapter, "register_workspace", None), "__self__", None)
     if not isinstance(catalog, WorkspaceCatalog):
         rows = adapter.list_workspaces()
@@ -48,13 +52,17 @@ def _registered(adapter):
             yield from map(path_workspace, configured)
 
 
+def _safe_workspace(path):
+    return path.is_absolute() and ".." not in path.parts and not any(p.casefold() in _SENSITIVE for p in path.parts)
+
+
 def registered_workspace(adapters, workspace_id):
     # IDs are scoped to an adapter. A collision must not select an arbitrary cwd.
     paths = {Path(row["path"]) for adapter in adapters for row in _registered(adapter)
              if isinstance(row, dict) and row.get("id") == workspace_id and isinstance(row.get("path"), str)}
     if len(paths) == 1:
         path = paths.pop()
-        if path.is_absolute() and not any(p.casefold() in _SENSITIVE for p in path.parts):
+        if _safe_workspace(path):
             return path
     raise AdapterError(404, "not_found", "Unknown workspace")
 
@@ -128,7 +136,16 @@ class TerminalManager:
                 raise AdapterError(413, "payload_too_large", "Terminal request too large")
             args = json_body(body)
             if not tid and not action and not args.keys() - {"workspace_id", "cols", "rows"}:
-                return json_reply(201, self.create(args.get("workspace_id"), args.get("cols", 80), args.get("rows", 24)))
+                created = self.create(args.get("workspace_id"), args.get("cols", 80), args.get("rows", 24))
+                try:
+                    if stopped and stopped():
+                        raise AdapterError(410, "terminal_exited", "Terminal creation cancelled")
+                    return json_reply(201, created)
+                except BaseException:
+                    with self._cv:
+                        if session := self._sessions.get(created["terminal_id"]):
+                            session.stop.set()
+                    raise
             if tid and action == "input" and args.keys() == {"data_b64"}:
                 self.get(tid).send(_input(args["data_b64"]))
             elif tid and action == "resize" and args.keys() == {"cols", "rows"}:
@@ -165,7 +182,7 @@ class TerminalManager:
             except (OSError, ValueError):
                 raise AdapterError(404, "not_found", "Unknown workspace") from None
             with directory:
-                if any(p.casefold() in _SENSITIVE for p in directory.path.parts):
+                if not _safe_workspace(directory.path):
                     raise AdapterError(404, "not_found", "Unknown workspace")
                 result = dict(terminal_id=tid, cwd_name=directory.path.name, cols=cols, rows=rows, created_at=utc_now())
                 session = _Terminal(directory, cols, rows, self.idle_timeout, self.clock)
@@ -223,7 +240,7 @@ def _frame(kind, **fields):
 
 class _Terminal:
     def __init__(self, directory, cols, rows, idle_timeout, clock):
-        self.clock, self.idle_timeout, self.last = clock, idle_timeout, clock()
+        self.clock, self.idle_timeout = clock, idle_timeout
         self.ring, self._pending = ByteRing(), deque()
         self._cv, self._control = Condition(), Lock()
         self.stop, self.done, self.code = Event(), Event(), None
@@ -232,6 +249,9 @@ class _Terminal:
         self._writer = Thread(target=self._write, daemon=True)
         self.backend = _spawn(directory, cols, rows)
         try:
+            # A 201 can disappear after serialization. Only client activity
+            # proves delivery, never shell output or a manager lookup.
+            self.deadline = clock() + min(idle_timeout, CLAIM_TIMEOUT)
             self._reader.start()
             self._writer.start()
             Thread(target=self._watch, daemon=True).start()
@@ -274,7 +294,7 @@ class _Terminal:
                 if self.backend.exited():
                     break
                 with self._cv:
-                    if self.clock() - self.last >= self.idle_timeout:
+                    if self.clock() >= self.deadline:
                         self.stop.set()
         finally:
             self._finish()
@@ -325,13 +345,16 @@ class _Terminal:
         if self.stop.is_set() or self.backend.exited():
             raise AdapterError(410, "terminal_exited", "Terminal has exited")
 
+    def _touch(self):
+        self.deadline = self.clock() + self.idle_timeout
+
     def send(self, data):
         with self._cv:
             self._check()
             if len(self._pending) >= MAX_PENDING:
                 raise AdapterError(409, "terminal_busy", "Input queue is full")
             self._pending.append(data)
-            self.last = self.clock()
+            self._touch()
             self._cv.notify_all()
 
     def resize(self, cols, rows):
@@ -339,12 +362,14 @@ class _Terminal:
             self._check()
             self.backend.resize(cols, rows)
             with self._cv:
-                self.last = self.clock()
+                self._touch()
 
     def stream(self, since, stopped):
         # A subscriber has only a cursor and one snapshot. No per-client queue.
+        if stopped():
+            return
         with self._cv:
-            self.last = self.clock()
+            self._touch()
         while not stopped():
             with self._cv:
                 if since == self.ring.end_offset and not self.done.is_set():

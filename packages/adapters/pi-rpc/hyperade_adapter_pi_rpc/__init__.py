@@ -83,13 +83,14 @@ class _Rpc:
             if self.dead: return
             self.dead, pending, self.pending = True, self.pending, {}
             self.queue.put(None)
-        stop = close_process_tree if isinstance(self.proc, subprocess.Popen) else terminate_process
-        try: stop(self.proc, 1)
-        except OSError: pass
-        finally:
-            error = AdapterError(503, "disconnected", "Pi RPC connection lost")
+        error = AdapterError(503, "disconnected", "Pi RPC connection lost")
+        try:
             for _, future in pending.values(): future.set_exception(error)
             self.lost(self, error)
+        finally:
+            stop = close_process_tree if isinstance(self.proc, subprocess.Popen) else terminate_process
+            try: stop(self.proc, 1)
+            except OSError: pass
 
 def _resumable(path): return path and Path(path).suffix == ".jsonl" and is_plain_local(Path(path), file=True)
 def _same_path(a, b): return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
@@ -189,6 +190,7 @@ class PiRpcAdapter(LocalAdapter):
             switched = rpc.call("switch_session", sessionPath=path) if path else rpc.call("new_session")
             if switched.get("cancelled"): raise AdapterError(409, "cancelled", "Pi refused to change sessions")
             state, models = rpc.call("get_state"), rpc.call("get_available_models").get("models", [])
+            if not isinstance(state, dict): raise AdapterError(502, "rpc_error", "Invalid Pi state")
             if path and (not isinstance(actual := state.get("sessionFile"), str) or not Path(actual).is_absolute() or not _resumable(actual) or not _same_path(actual, path)):
                 raise AdapterError(409, "session_mismatch", "Pi switched to a different session")
             rows = [model_row(key, m.get("name") or key, LEVELS if m.get("reasoning") else (),
@@ -222,7 +224,7 @@ class PiRpcAdapter(LocalAdapter):
                     if self.closed: raise AdapterError(503, "offline", "Pi is closed")
                     fields = {"images": images} if images else {}
                     ack = rpc.send("prompt", request=True, message=prompt, **fields)
-                    run, receipt = self._begin(tid, row, req.prompt, rpc=rpc, approvals={}, ending=False)
+                    run, receipt = self._begin(tid, row, req.prompt, rpc=rpc, approvals={})
                     self._pinned = None
                     if req.request_id: self.ledger.put(req.request_id, receipt)
             except Exception:
@@ -244,7 +246,7 @@ class PiRpcAdapter(LocalAdapter):
             with self.lock:
                 if self.active.get(tid) is not run: return
                 self._cancel(tid, run)
-                self._finish(tid, run, exc)
+                self._finish(tid, run, run.get("terminal_error", exc))
                 if fresh:
                     if self.sessions.get(tid) is run["rpc"]: del self.sessions[tid]
                     stale = [run["rpc"], *self._sweep()]
@@ -268,7 +270,7 @@ class PiRpcAdapter(LocalAdapter):
     def _event(self, tid, rpc, msg):
         with self.lock:
             run, kind = self.active.get(tid), msg.get("type")
-            current = run and run["rpc"] is rpc and not run["ending"]
+            current = run and run["rpc"] is rpc and "terminal_error" not in run
             if kind == "extension_ui_request" and isinstance(peer := msg.get("id"), str):
                 method = msg.get("method")
                 if method == "confirm" and current and not run["stopping"] and not self.closed:
@@ -285,23 +287,22 @@ class PiRpcAdapter(LocalAdapter):
                 if update.get("type") == "text_delta" and isinstance(delta := update.get("delta"), str):
                     self._delta(tid, run, delta)
             elif current and kind == "agent_end":
-                run["ending"] = True
-                self._cancel(tid, run)
                 last = next((m for m in reversed(msg.get("messages") or [])
                              if isinstance(m, dict) and m.get("role") == "assistant"), {})
-                error = (AdapterError(502, "agent_error", str(last.get("errorMessage") or "Pi turn failed")[:2048])
-                         if last.get("stopReason") == "error" else None)
-                run["terminal_error"] = error
-                Thread(target=self._settle, args=(tid, run, error), daemon=True).start()
+                run["terminal_error"] = (AdapterError(502, "agent_error", str(last.get("errorMessage") or "Pi turn failed")[:2048])
+                                         if last.get("stopReason") == "error" else None)
+                self._cancel(tid, run)
+                Thread(target=self._settle, args=(tid, run), daemon=True).start()
 
-    def _settle(self, tid, run, error):
+    def _settle(self, tid, run):
+        # agent_end is authoritative. A broken optional snapshot must not strand the turn.
         try: path = run["rpc"].call("get_state").get("sessionFile")
-        except AdapterError: path = None
+        except Exception: path = None
         with self.lock:
             if self.active.get(tid) is not run: return
-            row = self.rows[tid]
-            if saved := (path if isinstance(path, str) and Path(path).is_absolute() else None): row["native"] = saved
-            self._finish(tid, run, error)
+            saved = path if isinstance(path, str) and "\0" not in path and Path(path).is_absolute() else None
+            if saved: self.rows[tid]["native"] = saved
+            self._finish(tid, run, run["terminal_error"])
             stale = self._mark_idle(tid, run["rpc"], confirmed=True, path=saved)
         for old in stale: old.close()
 
@@ -310,14 +311,14 @@ class PiRpcAdapter(LocalAdapter):
             if self.sessions.get(tid) is rpc: del self.sessions[tid]
             if (run := self.active.get(tid)) and run["rpc"] is rpc:
                 self._cancel(tid, run, send=False)
-                self._finish(tid, run, run.get("terminal_error") if run["ending"] else error)
+                self._finish(tid, run, run.get("terminal_error", error))
 
     def steer_or_stop(self, thread_id, action, text=""):
         if action not in ("steer", "stop") or (action == "steer" and (not isinstance(text, str) or not text.strip())):
             raise AdapterError(400, "invalid_request", "Expected stop or steer with text")
         with self.lock:
             run = self.active.get(thread_id)
-            if not run or run["ending"] or run["stopping"]:
+            if not run or "terminal_error" in run or run["stopping"]:
                 raise AdapterError(404, "not_found", "No active Pi prompt")
             rpc = run["rpc"]
             if action == "stop":

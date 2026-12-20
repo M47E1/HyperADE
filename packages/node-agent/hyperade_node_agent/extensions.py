@@ -1,18 +1,21 @@
 """Opt-in node routes and asynchronously refreshed extension telemetry."""
 
 import math
+from os import lstat
 from copy import deepcopy
 from threading import TIMEOUT_MAX, Event, Lock, Thread
 
 from hyperade_artifact_sandbox._fs import checked_read, normalize_path
 from hyperade_drop import is_plain_local
 from hyperade_drop.fs import Directory
-from hyperade_protocol import ExtensionTelemetryOversized, validate_ext_telemetry
+from hyperade_protocol import ExtensionTelemetryOversized, decode_json, validate_ext_telemetry
 from hyperade_protocol._extension_runtime import ExtensionContext, ExtensionRegistry, resolve_ext_dirs
+
+_CONFIG_LIMIT = 64 << 10
 
 
 def _read(path, limit):
-    if not is_plain_local(path, file=True):
+    if not is_plain_local(path, file=True) or (info := lstat(path)).st_nlink != 1 or info.st_size > limit:
         raise OSError("Unsafe extension file")
     path = normalize_path(path)
     return checked_read(path, limit, expected=checked_read(path, limit))
@@ -22,7 +25,17 @@ class NodeExtensionContext(ExtensionContext):
     def __init__(self, ext_id, ext_dir, data_dir, app, extensions):
         super().__init__(ext_id, ext_dir, data_dir)
         self.node_id = app.node_id
+        self._config_path = self.data_dir / "config.json"
         self._closed, self._extensions, self._collector = extensions.closed, extensions, None
+
+    def get_config(self):
+        # A fresh decode gives each caller its own nested values. Never look
+        # in the plugin source tree, other extensions, or the node's config.
+        try:
+            config = decode_json(_read(self._config_path, _CONFIG_LIMIT), max_bytes=_CONFIG_LIMIT)
+        except (OSError, ValueError, RecursionError):
+            return {}
+        return config if isinstance(config, dict) else {}
 
     def register_telemetry(self, collector, interval=5.0):
         self._check_registration()

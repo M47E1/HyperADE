@@ -136,6 +136,78 @@ class TerminalTests(unittest.TestCase):
         self.spawn.assert_not_called()
         self.adapter.list_workspaces.assert_not_called()
 
+    def test_claude_default_uses_its_own_id_without_history_discovery(self):
+        from hyperade_adapter_claude_code import ClaudeCodeAdapter
+
+        claude = ClaudeCodeAdapter(default_cwd=self.root, cli_path=self.root / "missing",
+                                   projects_dir=self.root / "fixture-projects")
+        self.addCleanup(claude.close)
+        self.app._adapters = {"claude-code": claude}
+        with patch.object(claude._disk, "read", return_value={}) as read:
+            default, = claude.list_workspaces()
+            read.side_effect = AssertionError("must not scan CLI history")
+            tid = self.manager.create(default["id"])["terminal_id"]
+            self.assertEqual(self.spawn.call_args.args[0].path, self.root)
+            self.manager.get(tid).close()
+            self.check_error(404, self.manager.create, default["id"] + "/..")
+            self.app._adapters["other"] = SimpleNamespace(list_workspaces=lambda: [
+                dict(id=default["id"], path=str(self.root.parent))])
+            self.check_error(404, self.manager.create, default["id"])
+            read.assert_called_once()
+        self.spawn.assert_called_once()
+
+    def test_configured_paths_cannot_bypass_sensitive_and_traversal_checks(self):
+        for path in (self.root / ".." / self.root.name, self.root / ".ssh", Path("relative")):
+            with self.subTest(path=path):
+                class Configured:
+                    def configured_workspaces(self):
+                        return [dict(id="default", path=str(path))]
+                self.check_error(404, term.registered_workspace, [Configured()], "default")
+        self.spawn.assert_not_called()
+
+    def test_lost_creation_receipts_release_all_slots_without_a_subscriber(self):
+        self.manager.idle_timeout = 1800
+        sessions = []
+        for _ in range(term.MAX_TERMINALS):
+            status, _, raw = self.manager.request("POST", None, None, {}, b'{"workspace_id":"fixture"}')
+            self.assertEqual(status, 201)
+            sessions.append(self.manager.get(json.loads(raw)["terminal_id"]))
+        self.check_error(409, self.create)
+        self.assertEqual(list(sessions[0].stream(0, lambda: True)), [])
+        sessions[1].ring.append(b"shell banner")
+        self.now = term.CLAIM_TIMEOUT
+        for session in sessions:
+            self.assertTrue(session.done.wait(2) and session.reclaimed)
+        self.assertEqual(len({self.create() for _ in sessions}), term.MAX_TERMINALS)
+
+    def test_failed_creation_response_reaps_immediately_without_aging_peers(self):
+        peer = self.manager.get(self.create())
+        args = ("POST", None, None, {}, b'{"workspace_id":"fixture"}')
+        with patch.object(term, "json_reply", side_effect=TimeoutError), self.assertRaises(TimeoutError):
+            self.manager.request(*args)
+        self.check_error(410, self.manager.request, *args, lambda: True)
+        for session in self.manager._sessions.values():
+            if session is not peer:
+                self.assertTrue(session.done.wait(2) and session.reclaimed)
+        self.assertFalse(peer.stop.is_set())
+
+    def test_stream_input_and_resize_each_claim_only_their_own_terminal(self):
+        self.manager.idle_timeout = 1800
+        stream, writer, resized, lost = [self.manager.get(self.create()) for _ in range(4)]
+        self.now = 1
+        stream.ring.append(b"ready")
+        self.assertEqual(unpack(next(stream.stream(0, lambda: False)))[0], "data")
+        writer.send(b"ok")
+        resized.backend.resize = Mock()
+        resized.resize(80, 24)
+        self.now = term.CLAIM_TIMEOUT + 1
+        self.assertTrue(lost.done.wait(2))
+        for session in (stream, writer, resized):
+            self.assertFalse(session.stop.is_set())
+        self.now = 1801
+        for session in (stream, writer, resized):
+            self.assertTrue(session.done.wait(2))
+
     def test_schema_and_input_limits(self):
         request = self.manager.request
         for args in ({"cols": 19}, {"cols": 301}, {"rows": 4}, {"rows": 101}, {"rows": 7.0},

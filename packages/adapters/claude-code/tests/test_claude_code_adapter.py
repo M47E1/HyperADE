@@ -8,6 +8,7 @@ import subprocess
 from itertools import islice
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
+from time import monotonic, sleep
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -42,13 +43,16 @@ class MockProcess:
 
     HOLD_AFTER_EOF = object()
 
-    def __init__(self, session, *, frames=None, hold=False, stubborn=False, code=0, noise=b""):
+    def __init__(self, session, *, frames=None, hold=False, stubborn=False, code=0, noise=b"", inherit=()):
         read_in, write_in = os.pipe()
         read_out, write_out = os.pipe()
         read_err, write_err = os.pipe()
         self.stdin = os.fdopen(write_in, "wb")
         self.stdout = os.fdopen(read_out, "rb")
         self.stderr = os.fdopen(read_err, "rb")
+        # Duplicate only writer ends: CLI exit no longer implies EOF.
+        self.inherited = [os.fdopen(os.dup(fd), "wb") for name, fd in (("stdout", write_out), ("stderr", write_err))
+                          if name in inherit]
         self.exited, self.release = Event(), Event()
         self.returncode = None
         self.terminated = self.killed = False
@@ -1001,6 +1005,50 @@ class TestClaudeCodeAdapter(AdapterContractMixin, unittest.TestCase):
         self.assertEqual([e.payload["block"]["status"] for e in events if e.type == "turn.block"], ["running", "error"])
         adapter.start_turn(TurnRequest("retry", thread_id=initial))
         self.assertEqual(calls[1][0][-2:], ["--resume", canonical])
+
+    def test_exit_with_inherited_pipes_drains_results_and_releases_room_once(self):
+        for inherit in (("stdout",), ("stderr",), ("stdout", "stderr")):
+            with self.subTest(inherit=inherit):
+                launch = self.room_launch()
+                token = "rmtok-" + "4" * 64
+                text = "雪 " + token + " final"
+                adapter, _, calls = self.make_fixture(
+                    remap_session=True, exit_timeout=.2, inherit=inherit, noise=b"x" * (128 << 10),
+                    frames=lambda sid: [assistant(sid, "msg", text), dict(result(sid), result=text)])
+                tid = adapter.start_turn(TurnRequest("go", room_mcp=launch))["thread_id"]
+                _, options, child = calls[0]
+                try:
+                    self.assertTrue(child.exited.wait(2))
+                    events = self.events_through(adapter, "turn.completed")
+                    detail = adapter.get_thread(tid)
+                    self.assertEqual(events[-1].payload["text"], "雪 [REDACTED] final")
+                    self.assertEqual(detail["messages"][-1]["text"], events[-1].payload["text"])
+                    self.assertFalse(detail["running"] or adapter._active)
+                    self.assertFalse(Path(options["env"]["CLAUDE_CONFIG_DIR"]).exists())
+                    self.assertNotIn(token, repr((detail, events)))
+                    deadline = monotonic() + 2
+                    while not child.stderr.closed and monotonic() < deadline:
+                        sleep(.01)
+                    self.assertTrue(child.stdout.closed and child.stderr.closed)
+                    self.assertEqual([e.type for e in events if e.type in ("turn.failed", "turn.completed")],
+                                     ["turn.completed"])
+                finally:
+                    for pipe in child.inherited:
+                        pipe.close()
+
+    def test_inherited_pipes_do_not_turn_nonzero_exit_into_success(self):
+        adapter, _, calls = self.make_fixture(inherit=("stdout", "stderr"), code=9, exit_timeout=.2,
+                                              frames=lambda sid: [assistant(sid, "msg", "draft")])
+        tid = adapter.start_turn(TurnRequest("go"))["thread_id"]
+        child = calls[0][2]
+        try:
+            events = self.events_through(adapter, "turn.failed")
+            self.assertIn("status 9", events[-1].payload["error"])
+            self.assertFalse(adapter.get_thread(tid)["running"])
+            self.assertNotIn("turn.completed", [e.type for e in events])
+        finally:
+            for pipe in child.inherited:
+                pipe.close()
 
     def test_stdout_eof_terminates_live_child_and_releases_remapped_session(self):
         def frames(sid):

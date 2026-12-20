@@ -32,6 +32,70 @@ class NodeExtensionsTest(unittest.TestCase):
             finally:
                 app.close()
 
+    def test_get_config_is_scoped_fresh_and_never_persisted_or_published(self):
+        with TemporaryDirectory() as tmp:
+            root, state = Path(tmp) / "plugins", Path(tmp) / "node"
+            source = """
+def register_node(ctx):
+    def read(req):
+        copy = ctx.get_config()
+        if copy:
+            copy["settings"]["names"].append("changed")
+            copy["other"] = True
+        return ctx.get_config()
+    ctx.route("GET", "read", read)
+"""
+            for name in ("one", "two"):
+                folder = fixture(root, "plugin-" + name, source, ext_id=name)
+                (folder / "config.json").write_bytes(b'{"wrong":"source"}')
+            app = NodeApp(data_dir=state, adapters={}, drop_enabled=False, ext_dirs=(root,))
+            try:
+                def read(name):
+                    status, _, raw = app.request("GET", f"/node/v1/ext/{name}/read", {}, None)
+                    self.assertEqual(status, 200)
+                    return decode_json(raw)
+
+                path = state / "ext" / "one" / "config.json"
+                self.assertEqual(read("one"), {})
+                self.assertFalse(path.exists())
+                for value in ("private-one", "updated-one"):
+                    config = dict(settings=dict(names=[value], enabled=False, count=0))
+                    saved = encode_json(config)
+                    path.write_bytes(saved)
+                    self.assertEqual(read("one"), config)
+                    self.assertEqual(read("two"), {})
+                    self.assertEqual(path.read_bytes(), saved)
+                    self.assertNotIn(value, repr((app.extensions.listing(), app.health())))
+            finally:
+                app.close()
+
+    def test_get_config_rejects_malformed_oversized_and_linked_files(self):
+        with TemporaryDirectory() as tmp:
+            root, state = Path(tmp) / "plugins", Path(tmp) / "node"
+            fixture(root, "fixture", 'def register_node(ctx): ctx.route("GET", "read", lambda req: ctx.get_config())')
+            app = NodeApp(data_dir=state, adapters={}, drop_enabled=False, ext_dirs=(root,))
+            try:
+                path = state / "ext" / "fixture" / "config.json"
+
+                def check():
+                    status, _, raw = app.request("GET", "/node/v1/ext/fixture/read", {}, None)
+                    self.assertEqual((status, decode_json(raw)), (200, {}))
+
+                for raw in (b"[]", b"null", b"{", b"\xff", b'{"key":"' + b"x" * (64 << 10) + b'"}'):
+                    path.write_bytes(raw)
+                    check()
+                path.unlink()
+                outside = state / "other.json"
+                outside.write_bytes(b'{"wrong":"outside"}')
+                os.link(outside, path)
+                check()
+                if os.name == "posix":
+                    path.unlink()
+                    path.symlink_to(outside)
+                    check()
+            finally:
+                app.close()
+
     def test_isolated_loading_routes_telemetry_and_close(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp) / "plugins"

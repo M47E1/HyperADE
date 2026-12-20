@@ -27,6 +27,7 @@ _OPTIONAL = frozenset(("target_node_id", "focus"))
 _FLAGS = frozenset(("include_diff", "confirm_sensitive", "confirm_target"))
 _ALLOWED = _REQUIRED | _OPTIONAL | _FLAGS
 _COMPLETED_STATUSES = ("completed", "done", "succeeded", "end_turn")
+_FAILED_STATUSES = ("failed", "cancelled", "canceled", "interrupted", "aborted")
 _BAD_TID = re.compile(r"[%\\\x00-\x1f\x7f]")
 _HUNK_RE = re.compile(r"@@ -[0-9]+(?:,([0-9]+))? \+[0-9]+(?:,([0-9]+))? @@")
 _MODE_RE = re.compile(r"(?:(?:new file|deleted file|old|new) mode\b|index\s+\S+(?=\s))\s*(.*)")
@@ -132,7 +133,7 @@ def _completion(row: dict) -> bool | None:
     statuses = [row[key] for key in ("status", "turn_status") if key in row]
     if (any(status not in _COMPLETED_STATUSES for status in statuses)
             or row.get("final") is False or row.get("completed") is False
-            or any(row.get(key) is True for key in ("running", "streaming", "failed", "cancelled", "canceled"))):
+            or any(row.get(key) is True for key in ("running", "streaming", *_FAILED_STATUSES))):
         return False
     if statuses or row.get("final") is True or row.get("completed") is True:
         return True
@@ -165,8 +166,8 @@ def extract_latest_reply(detail: dict) -> str:
         state = _completion(message)
         # A draft row can precede a final answer. A failed turn cannot.
         if state is False and (message.get("role") != "assistant" or "turn_status" in message
-                               or message.get("status") in ("failed", "cancelled", "canceled", "interrupted", "aborted")
-                               or any(message.get(key) is True for key in ("failed", "cancelled", "canceled"))):
+                               or message.get("status") in _FAILED_STATUSES
+                               or any(message.get(key) is True for key in _FAILED_STATUSES)):
             blocked = True
         if message.get("role") == "assistant":
             text = _reply_text(message) if state is not False else ""

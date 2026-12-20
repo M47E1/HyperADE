@@ -2,6 +2,7 @@
 
 import json
 import unittest
+from unittest.mock import MagicMock
 
 from hyperade_adapter_base import AdapterError
 from hyperade_ops_dx.second_look import (
@@ -15,6 +16,7 @@ from hyperade_ops_dx.second_look import (
     decode_thread_id,
     extract_latest_reply,
     prepare_second_look_diff,
+    run_second_look,
     skip_permissions_enabled,
 )
 
@@ -148,6 +150,25 @@ class SecondLookUnitTests(unittest.TestCase):
         ]}), "answer")
         self.assertEqual(extract_latest_reply({"running": False, "messages": rows + [dict(last, text="")]}), "previous")
 
+    def test_codex_failed_drafts_never_replace_a_previous_answer(self):
+        from hyperade_adapter_codex._projection import messages
+
+        rows = [dict(role="assistant", text="last good")]
+        items = [dict(type="userMessage", content=[dict(type="text", text="next")]),
+                 dict(type="agentMessage", text="partial"), dict(type="agentMessage", text=" draft")]
+        for room in (False, True):
+            for state in ("failed", "interrupted", "aborted"):
+                with self.subTest(room=room, state=state):
+                    draft = list(messages(dict(items=items, status=state), room=room))
+                    self.assertEqual(extract_latest_reply(dict(messages=rows + draft, running=False)), "last good")
+                    self.assertEqual(extract_latest_reply(dict(messages=draft, running=False)), "")
+                    flagged = [draft[0], dict(role="assistant", text="bad", **{state: True}),
+                               dict(role="assistant", text="tail", final=True)]
+                    self.assertEqual(extract_latest_reply(dict(messages=rows + flagged, running=False)), "last good")
+            done = list(messages(dict(items=items, status="completed"), room=room))
+            self.assertEqual(extract_latest_reply(dict(messages=rows + done, running=False)),
+                             "partial draft" if room else " draft")
+
     def test_extract_latest_reply_uses_only_plain_text(self):
         tool = {"kind": "tool_call", "summary": "run private/path", "output": "private output"}
         blocks = [{"kind": "text", "text": "from "}, tool, {"kind": "thinking", "text": "private thought"},
@@ -234,6 +255,30 @@ class SecondLookUnitTests(unittest.TestCase):
         _, _, c_warns, c_flag = prepare_second_look_diff(clean_new)
         self.assertFalse(c_flag)
         self.assertEqual(c_warns, [])
+
+    def test_review_scrubs_options_before_dispatch_and_warns_without_rewriting_diff(self):
+        from hyperade_hub_gateway.local import EmbeddedNode
+
+        hub = MagicMock()
+        node = MagicMock(spec=EmbeddedNode)
+        node.adapters = {"codex": {}, "claude-code": {}}
+        hub._node.return_value = node
+        hub.read_agent.return_value = ((200, {}, b""), dict(running=False, messages=[
+            dict(role="assistant", text=r"cc -I/clientX\ data/headers --check /api/users/42")]))
+        hub.task_request.return_value = (201, {}, b'{"thread_id":"review"}')
+        args = dict(target_adapter_id="claude-code", confirm_target=True,
+                    focus='inspect --config="/clientX dir/a" --verbose')
+        status, _, raw = run_second_look(hub, "local", "codex", "source", json.dumps(args).encode())
+        self.assertEqual(status, 201)
+        prompt = json.loads(hub.task_request.call_args.args[5])["prompt"]
+        self.assertIn("cc -I<path> --check /api/users/42", prompt)
+        self.assertIn('inspect --config="<path>" --verbose', prompt)
+        self.assertNotRegex(str((prompt, raw)), "clientX|headers")
+        diff = SAFE_DIFF.replace("x = 2", "cc -I/clientX")
+        clean, truncated, warnings, sensitive = prepare_second_look_diff(diff)
+        self.assertEqual((clean, truncated, sensitive), (diff, False, True))
+        self.assertNotIn("clientX", str(warnings))
+        self.assertTrue(any("unchanged" in w for w in warnings))
 
     def test_prepare_diff_truncates_and_prompt_uses_safe_fence(self):
         big = "diff --git a/big.py b/big.py\n--- a/big.py\n+++ b/big.py\n@@ -1 +1 @@\n-a\n+" + ("z" * (MAX_DIFF_BYTES + 100)) + "\n"

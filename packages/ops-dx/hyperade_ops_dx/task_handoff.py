@@ -43,8 +43,9 @@ _COMMAND_TOOLS = frozenset((
 _VERIFICATION_NOTE = "tool_call status=ok does not prove test assertions passed"
 _HOME_TAIL = re.compile(r"""(?:"~[/\\][^"\r\n]*"|'~[/\\][^'\r\n]*'|~[/\\][^\s"'<>|;,)\]}]*)""")
 _OPTION_PATH = re.compile(
-    r"""(?<![\w./\\-])(--?[A-Za-z][\w.-]*?[:=]?|/[A-Za-z][\w.-]*?(?:[:=]|(?=["'`]?(?:[A-Za-z]:|\\))))"""
-    r"""["'`]?(?:[A-Za-z]:)?[/\\][^\s"'`<>|;]*"""
+    r"""(?<![\w./\\-])(?P<outer>["'`]?)"""
+    r"""(?:--?[A-Za-z][\w.-]*?(?<!\.)[:=]?|/[A-Za-z][\w.-]*?(?:[:=]|(?=["'`]?(?:[A-Za-z]:|\\))))"""
+    r"""(?P<inner>["'`]?)(?:[A-Za-z]:|~)?[/\\]"""
 )
 _LISTS = ("done_items", "open_questions", "constraints")
 _NODE_ARTIFACT = re.compile(r"""(?i)(?:https?://[^/\s]+)?/node/v1/artifacts/[^/\s]+/[^\s<>"')\]]+""")
@@ -102,9 +103,30 @@ def _strip_root(text, root):
     return text
 
 
+def _redact_options(text):
+    """Mask attached absolute arguments before route masking or clipping."""
+    parts, start = [], 0
+    while match := _OPTION_PATH.search(text, start):
+        quote = match["inner"] or match["outer"]
+        parts.extend((text[start:match.end("inner")], "<path>"))
+        end = match.end()
+        while end < len(text) and text[end] not in "\r\n":
+            char = text[end]
+            if char in "\\^" and end + 1 < len(text) and text[end + 1] not in "\r\n":
+                end += 2  # An escaped space or delimiter is still part of the argument.
+            elif char == quote or not quote and (char.isspace() or char in "\"'`<>|;"):
+                break
+            else:
+                end += 1
+        start = end
+    parts.append(text[start:])
+    return "".join(parts)
+
+
 def _scrub_tail(part):
     if not part:
         return part
+    part = _redact_options(part)
     part = _FILE_URL.sub("<path>", part)
     part = _UNC_PATH.sub("<path>", part)
     part = _DRIVE_PATH.sub("<path>", part)
@@ -164,6 +186,7 @@ def _clean(text, root=None):
         rf"""(?i)(?<![A-Za-z0-9_~:/\\.-])(?:/(?:api|node/v1|ext)/(?:(?!{sentinel})[^\s"'`<>|;,)\]}}?#])*|/dev/null(?![A-Za-z0-9_./-]))"""
     )
     text = _MASK_URL.sub(mask, text)
+    text = _redact_options(text)
     text = _strip_root(text, root)
     text = _QUOTED_WIN_DQ.sub('"<path>"', text)
     text = _QUOTED_WIN_SQ.sub("'<path>'", text)
@@ -252,11 +275,8 @@ def _project_file(path, root_sha256):
 
 
 def _project_text(value):
-    # Attached paths have no word boundary after options such as -I, -isystem or /Fo.
-    if _OPTION_PATH.search(value):
-        if re.search(r"""["'`]|[\\^][\s"'`<>|;&(),)\]}]""", value):
-            return ""  # A quoted or escaped argument may continue beyond a delimiter.
-        value = _OPTION_PATH.sub(r"\1<path>", value)
+    if _OPTION_PATH.search(value) and re.search(r"""["'`]|[\\^][\s"'`<>|;&(),)\]}]""", value):
+        return ""  # Do not infer shell quoting for command provenance.
     # _clean applies _redact, which can leave a home-relative suffix. Don't export that suffix either.
     return _HOME_TAIL.sub("<path>", _clean(value))[:512]
 
@@ -529,15 +549,17 @@ def _local_file(root, name):
     return None
 
 
-def _diff(git):
+def _diff(git, *paths):
     # Check tracked names before asking Git to print any file contents. No
     # external diff, text conversion, submodule recursion or implicit prefixes.
     args = ("diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-relative", "--no-renames",
             "--submodule=short", "--ignore-submodules=none", "--src-prefix=a/", "--dst-prefix=b/")
-    names = git._exec((*args, "--name-only", "-z", "HEAD", "--"))
+    if paths:
+        args = ("--literal-pathspecs", *args)
+    names = git._exec((*args, "--name-only", "-z", "HEAD", "--", *paths))
     for name in filter(None, names.decode().split("\0")):
         _local_file(git.root, name)
-    return git._exec(("-c", "core.quotePath=false", *args, "HEAD", "--"), limit=MAX_HANDOFF_PATCH_BYTES)
+    return git._exec(("-c", "core.quotePath=false", *args, "HEAD", "--", *paths), limit=MAX_HANDOFF_PATCH_BYTES)
 
 
 def prepare_handoff(app, args, *, include_workspace=False, caller_id="local"):
@@ -589,7 +611,7 @@ def _file_sha256(path):
 
 
 @contextmanager
-def _patch_checkout(git, raw, paths):
+def _patch_checkout(git, raw, paths, *, reuse_warnings=None):
     """Hold a rollback copy of just the touched files until the turn is accepted."""
     if not raw:
         yield
@@ -626,6 +648,18 @@ def _patch_checkout(git, raw, paths):
                         break
                     missing.add(parent)
             copies[name] = backup, _file_sha256(backup)
+        if reuse_warnings is not None:
+            # --check emits numstat only on success. Check the whole patch
+            # before even a forward-applicable insertion can be duplicated.
+            stream.seek(0)
+            present = git._exec((*args, "--reverse", "--check", "--numstat", "-z", "--"),
+                                stdin=stream, codes=(0, 1))
+            # Git only warns on a mode mismatch. Require the exact scoped
+            # export instead of treating a reversible mode swap as proof.
+            if present and (b"\nold mode " not in raw or _diff(git, *paths) == raw):
+                reuse_warnings.append("Patch already applied in this workspace; skipped reapplication.")
+                yield  # No live write: a rejected turn owns nothing to roll back.
+                return
         # Compute expected post-apply digests in a private staging tree so an
         # edit racing immediately after live `git apply` cannot mask itself.
         stream.seek(0)
@@ -707,7 +741,7 @@ def apply_handoff(app, args, *, caller_id="local"):
         if (current["base_commit"] != repo["base_commit"]
                 or sanitize_repo_remote(current["remote"], root) != origin):
             raise HandoffError(409, "repo_ref_mismatch", "Workspace changed during handoff")
-        return _patch_checkout(git, raw, paths)
+        return _patch_checkout(git, raw, paths, reuse_warnings=None if use_worktree else warnings)
 
     try:
         if use_worktree:

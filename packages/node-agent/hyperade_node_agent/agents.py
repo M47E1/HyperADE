@@ -1,6 +1,8 @@
 """Private node-owned executable preferences and bounded probe scheduling."""
 
 from contextlib import nullcontext
+import os
+from pathlib import Path
 from threading import Lock, Thread
 from time import monotonic
 
@@ -9,6 +11,8 @@ from hyperade_adapter_base.discovery import find_cli, local_executable_path, pla
 from hyperade_adapter_base.probe import (
     ERROR, MISSING, PROBE_ERRORS, acquire_probe_lock, missing, probe_cancelled, probe_error, receipt, stop_probe_on,
 )
+from hyperade_adapter_base.workspaces import _SENSITIVE
+from hyperade_artifact_sandbox.policy import sensitive_segment
 from hyperade_loopback_auth.fs import read_private, write_private
 from hyperade_protocol import ADAPTER_IDS, decode_json, encode_json, validate_adapter_id
 from hyperade_protocol.acp import acp_conflict_views, partition_stored_acp, validate_custom_acp
@@ -22,6 +26,33 @@ def _has_probe(adapter):
     return callable(getattr(type(adapter), "probe", None)) or callable(getattr(adapter, "__dict__", {}).get("probe"))
 
 
+def _stored_executable(aid, value):
+    def check(path):
+        if not path.is_absolute() or any(
+                p == ".." or p.casefold() in _SENSITIVE or sensitive_segment(p) for p in path.parts[1:]):
+            raise ValueError("Invalid adapter paths")
+
+    if not isinstance(value, str) or len(value) > 4096 or not local_executable_path(value):
+        raise ValueError("Invalid adapter paths")
+    if os.name != "posix":
+        return value
+    path = Path(value)
+    check(path)
+    if not path.is_symlink():
+        return value  # Preserve missing ordinary paths for repair or clearing.
+    # Check before normalization can erase traversal. Reuse explicit setup's
+    # executable policy and pin its target, never the mutable alias or PATH.
+    try:
+        check(path.parent / path.readlink())
+        target = find_cli(aid, explicit=value)
+    except (OSError, RuntimeError):
+        raise ValueError("Invalid adapter paths") from None
+    if not target or len(target) > 4096 or not local_executable_path(target):
+        raise ValueError("Invalid adapter paths")
+    check(Path(target))
+    return target
+
+
 def read_agent_config(path, initial=()):
     try:
         path.lstat()
@@ -31,11 +62,9 @@ def read_agent_config(path, initial=()):
     if not isinstance(value, dict) or value.keys() - {"custom_acp_conflicts"} != {"adapter_paths", "custom_acp"}:
         raise ValueError("Invalid agent config")
     paths = value["adapter_paths"]
-    if (not isinstance(paths, dict) or len(paths) > 32 or paths.keys() - _PROFILES.keys()
-            or any(not isinstance(p, str) or len(p) > 4096 or not local_executable_path(p) for p in paths.values())):
+    if not isinstance(paths, dict) or len(paths) > 32 or paths.keys() - _PROFILES.keys():
         raise ValueError("Invalid adapter paths")
-    # A previously approved executable can disappear. Discovery revalidates it
-    # before launching; keep the saved preference visible for repair or clearing.
+    paths = {aid: _stored_executable(aid, exe) for aid, exe in paths.items()}
     return paths, *partition_stored_acp(value["custom_acp"], value.get("custom_acp_conflicts", []))
 
 

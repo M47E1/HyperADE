@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 from hyperade_adapter_base import AdapterContractMixin, AdapterError, RoomMcpLaunch, TurnRequest
 from hyperade_adapter_codex import CodexAdapter
+from hyperade_adapter_codex._projection import Items, messages
 
 
 def pipe():
@@ -1016,6 +1017,36 @@ class CodexTests(AdapterContractMixin, unittest.TestCase):
                 release.set()
             self.assertEqual(adapter.start_turn(req), task.result(timeout=5))
         self.assertEqual(sum(m.get("method") == "turn/start" for m in self.fake.received), 1)
+
+    def test_unfinished_turn_marks_every_assistant_row_in_both_projections(self):
+        items = [dict(type="userMessage", content=[dict(type="text", text="go")]),
+                 dict(type="agentMessage", text="first"), dict(type="agentMessage", text=" second"),
+                 dict(type="commandExecution", id="tool", command="check", status="completed")]
+        for room in (False, True):
+            for status in ("aborted", "failed", "interrupted", "inProgress"):
+                with self.subTest(room=room, status=status):
+                    turn = dict(items=items, status=status, error={"message": "private diagnostic"})
+                    user, *rows = messages(turn, room=room)
+                    self.assertEqual(user, dict(role="user", text="go"))
+                    self.assertEqual([m["turn_status"] for m in rows], [status] * (1 if room else 3))
+                    self.assertEqual([m["text"] for m in rows],
+                                     ["first second"] if room else ["first", " second", "tool call × 1"])
+                    self.assertNotIn("private diagnostic", repr(rows))
+            self.assertEqual(list(messages(dict(items=items, status="completed"), room=room)),
+                             list(messages(dict(items=items), room=room)))
+
+    def test_agent_failure_and_interrupted_tool_are_not_interchangeable(self):
+        for status in ("aborted", "interrupted", "failed"):
+            with self.subTest(status=status):
+                projected = Items()
+                projected.project(dict(type="commandExecution", id="tool", command="check", status=status))
+                self.assertEqual(projected.reply()["blocks"][0]["status"], "error")
+                self.assertNotIn("turn_status", projected.reply())
+                projected.project(dict(type="agentMessage", id="message", text="draft", status=status))
+                self.assertEqual(projected.reply("draft")["turn_status"], status)
+                native = [dict(type="agentMessage", text="draft"),
+                          dict(type="agentMessage", text="", status={"type": status})]
+                self.assertEqual(next(messages(dict(items=native)))["turn_status"], status)
 
     def test_structured_items_and_thread_history(self):
         adapter = self.make_adapter()

@@ -292,6 +292,60 @@ class PiTests(AdapterContractMixin, unittest.TestCase):
         self.assertIsNone(adapter.sessions[tid].session_path)
         self.assertFalse(self.peer.children[0].done.is_set())
 
+    def test_bad_post_turn_state_does_not_strand_or_evict_the_session(self):
+        adapter = self._limited()
+        tid = self._complete(adapter)
+        rpc = adapter.sessions[tid]
+        adapter.max_idle_sessions = 0
+        for bad in (["unexpected"], RuntimeError("private state detail"), {"sessionFile": "/bad\0.jsonl"}):
+            with self.subTest(bad=bad), patch.object(rpc, "call", side_effect=[bad]) as call:
+                self._complete(adapter, tid)
+                call.assert_called_once_with("get_state")
+                self.assertNotIn(tid, adapter.active)
+                self.assertIsNone(adapter.sessions[tid].session_path)
+                detail = adapter.get_thread(tid)
+                self.assertEqual(detail["messages"][-1]["text"], "Reply")
+                self.assertNotIn("private state detail", str(detail))
+        self._complete(adapter, tid)
+        until(self.peer.children[0].done.is_set)
+        self.assertFalse(adapter.sessions)
+
+    def test_post_turn_state_timeout_drops_rpc_without_replaying_prompt(self):
+        adapter = self._limited()
+        tid = self._complete(adapter)
+        before = adapter.events.latest_seq()
+        adapter.sessions[tid].timeout = .5
+        self.peer.defer = "get_state"
+        self._complete(adapter, tid)
+        until(self.peer.children[0].done.is_set)
+        terminal, = self._contract_events(adapter, before, 1, lambda e: e.type in ("turn.completed", "turn.failed"))
+        self.assertEqual(terminal.type, "turn.completed")
+        self.assertFalse(adapter.active or adapter.sessions)
+        self.assertEqual(sum(c["type"] == "prompt" for c in self.peer.calls), 2)
+
+    def test_disconnect_before_and_during_settle_has_one_authoritative_terminal(self):
+        for end, expected in ((None, "turn.failed"), ("stop", "turn.completed"), ("error", "turn.failed")):
+            with self.subTest(end=end):
+                adapter = self._limited()
+                self.peer.hold = self.peer.confirm = True
+                tid = adapter.start_turn(TurnRequest("Confirm"))["thread_id"]
+                until(lambda: adapter.get_thread(tid)["pending_approvals"])
+                rpc = adapter.sessions[tid]
+                with patch.object(adapter, "_finish", wraps=adapter._finish) as finish:
+                    if end:
+                        self.peer.defer = "get_state"
+                        adapter._event(tid, rpc, dict(type="agent_end", messages=[
+                            dict(role="assistant", stopReason=end)]))
+                        until(lambda: sum(c["type"] == "get_state" for c in self.peer.calls) == 2)
+                        adapter._event(tid, rpc, dict(type="agent_end", messages=[]))
+                    rpc.close()
+                    until(lambda: not adapter.get_thread(tid)["running"])
+                    terminal, = self._contract_events(adapter, 0, 1, lambda e: e.type in ("turn.failed", "turn.completed"))
+                    self.assertEqual(terminal.type, expected)
+                    self.assertFalse(adapter.get_thread(tid)["pending_approvals"])
+                    self.assertFalse(adapter.active or adapter.sessions or rpc.pending)
+                    finish.assert_called_once()
+
     def test_resume_rejects_mismatched_session_file(self):
         adapter = self._limited(max_idle_sessions=0)
         wanted = self.root / "wanted.jsonl"

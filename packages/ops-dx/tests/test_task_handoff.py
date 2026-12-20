@@ -89,6 +89,21 @@ class Contract(unittest.TestCase):
         self.assertEqual(sanitize_repo_remote("ssh://git@code.test/team"), "ssh://code.test/team")
         self.assertEqual(sanitize_repo_remote("user@code.test:org/r"), "code.test:org/r")
 
+    def test_attached_paths_are_scrubbed_in_all_relay_fields_but_not_patch_bytes(self):
+        safe = "cc -I./include --config=src/app.toml --verbose /api/users/42 https://example.test/a/b"
+        row = record() | dict(done_items=["cc -I/clientX --config=/api/clientX", safe],
+                              open_questions=[r'cl /FoD:\clientX\build /OUT:"C:\clientX dir\app.exe"'],
+                              constraints=[r"cc -isystem/clientX\ data/header -L/clientX\;more/lib --dir=~/clientX"],
+                              next_step='keep "-I/clientX folder/x" --config=\'/clientX dir/a\' --check')
+        diff = "--- a/build\n+++ b/build\n@@ -1 +1 @@\n-before\n+cc -I/clientX\n"
+        clean, saved, warnings = redact_handoff(row, diff)
+        self.assertEqual(saved, diff)
+        self.assertEqual(clean["done_items"], ["cc -I<path> --config=<path>", safe])
+        self.assertEqual(clean["next_step"], 'keep "-I<path>" --config=\'<path>\' --check')
+        self.assertNotRegex(str((build_relay_prompt(clean), warnings)), "clientX|folder|header|more/lib|app.exe")
+        self.assertTrue(any("Patch is unchanged" in w for w in warnings))
+        self.assertEqual(redact_handoff(clean)[0], clean)
+
     def test_remote_allowlist_matches_schema(self):
         pattern = self.schema["properties"]["repo_ref"]["properties"]["remote"]["pattern"]
         row = record()
@@ -639,6 +654,64 @@ class TaskRelay(HubHTTP, unittest.TestCase):
         with patch.object(target, "start_turn", reject), self.assertLogs("hyperade_ops_dx.task_handoff", "WARNING"):
             self.assertEqual(self.call("apply", args, 409)["error"], "turn_rejected")
         self.assertEqual((Path(target.extra()[0]["path"]) / "user.txt").read_bytes(), b"keep")
+
+    def test_same_workspace_already_applied_skips_write_but_starts_turn(self):
+        target = self.target._adapter("target")
+        path = self.dst / self.name
+        path.write_bytes(b"already here\n")
+        prepared = self.target.request("POST", "/node/v1/handoff/prepare", {},
+                                       encode_json(PREPARE | dict(adapter_id="target", next_step="review")))
+        self.assertEqual(prepared[0], 200)
+        data = json.loads(prepared[2])
+        args = TARGET | dict(handoff=data["handoff"], patch=data["patch"], use_worktree=False)
+        other = self.dst / "unrelated"
+        other.write_bytes(b"user edit")
+        write = Git._write
+
+        def check_only(git, argv, *a, **kw):
+            if argv[0] == "apply":
+                self.assertTrue("--numstat" in argv or "--check" in argv)
+            return write(git, argv, *a, **kw)
+
+        with patch.object(Git, "_write", check_only):
+            result = self.call("apply", args)
+        self.assertTrue(any("already applied" in w for w in result["warnings"]))
+        self.assertEqual(len(target.turns), 1)
+        self.assertEqual((path.read_bytes(), other.read_bytes()), (b"already here\n", b"user edit"))
+
+    def test_skip_never_owns_rollback_or_accepts_a_partial_patch(self):
+        args = self.prepare()
+        path = self.dst / self.name
+        path.write_bytes((self.src / self.name).read_bytes())
+
+        def reject(req):
+            path.write_bytes(b"my later edit\n")
+            return {"accepted": False}
+
+        with patch.object(self.target._adapter("target"), "start_turn", reject):
+            self.assertEqual(self.call("apply", args, 409, in_place=True)["error"], "turn_rejected")
+        self.assertEqual(path.read_bytes(), b"my later edit\n")
+        path.write_bytes((self.src / self.name).read_bytes())
+        text = args["patch"] + "diff --git a/new b/new\nnew file mode 100644\n--- /dev/null\n+++ b/new\n@@ -0,0 +1 @@\n+x\n"
+        args["handoff"].update(patch_bytes=len(text.encode()), patch_sha256=sha256(text.encode()).hexdigest())
+        self.call("apply", args | dict(patch=text), 409, in_place=True)
+        self.assertFalse((self.dst / "new").exists() or self.target._adapter("target").turns)
+        self.assertEqual(path.read_bytes(), (self.src / self.name).read_bytes())
+
+    @unittest.skipUnless(os.name == "posix", "Git executable bit")
+    def test_reverse_check_alone_cannot_prove_a_mode_change(self):
+        source = self.src / self.name
+        source.write_bytes(b"before\n")
+        source.chmod(0o755)
+        diff = self.prepare()["patch"]
+        if not diff:
+            self.skipTest("Git file mode tracking unavailable")
+        git, warnings = Git(self.dst), []
+        with _patch_checkout(git, diff.encode(), [self.name], reuse_warnings=warnings):
+            self.assertTrue((self.dst / self.name).stat().st_mode & 0o100)
+        self.assertEqual(warnings, [])
+        with _patch_checkout(git, diff.encode(), [self.name], reuse_warnings=warnings):
+            self.assertTrue(any("already applied" in w for w in warnings))
 
     def test_concurrent_edit_right_after_apply_survives_rollback(self):
         args = self.prepare()
