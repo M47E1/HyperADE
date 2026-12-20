@@ -19,22 +19,37 @@ const deps = {
 const nodes = v => Array.isArray(v) ? v.flatMap(nodes) : v?.props ? [v, ...nodes(v.props.children)] : [];
 const find = (v, type) => nodes(v).filter(n => n.type === type).map(n => n.props);
 const flush = () => act(async () => { await setImmediate(); });
+const fixtures = new WeakMap();
+function fixture(ctx) {
+  if (!fixtures.has(ctx)) {
+    const mounted = new Set(), restore = [];
+    fixtures.set(ctx, { mounted, restore });
+    // node:test runs after hooks in registration order. All roots need the same DOM until unmount.
+    ctx.after(() => {
+      try { for (const paint of mounted) paint.close(); }
+      finally { for (const reset of restore.reverse()) reset(); }
+    });
+  }
+  return fixtures.get(ctx);
+}
 function mount(ctx, fn) {
   if (!globalThis.document) globals(ctx, { document: new EventTarget() });
+  const { mounted } = fixture(ctx);
   const root = {};
   let tree;
   function Probe() { tree = fn(); return null; }
   const paint = () => { act(() => render(h(Probe), root)); return tree; };
-  paint.close = () => act(() => render(null, root));
-  ctx.after(paint.close);
+  paint.close = () => { if (mounted.delete(paint)) act(() => render(null, root)); };
+  mounted.add(paint);
   paint();
   return paint;
 }
 function globals(ctx, values) {
+  const { restore } = fixture(ctx);
   for (const [key, value] of Object.entries(values)) {
     const old = Object.getOwnPropertyDescriptor(globalThis, key);
     Object.defineProperty(globalThis, key, { configurable: true, value });
-    ctx.after(() => old ? Object.defineProperty(globalThis, key, old) : delete globalThis[key]);
+    restore.push(() => old ? Object.defineProperty(globalThis, key, old) : delete globalThis[key]);
   }
 }
 
@@ -239,15 +254,23 @@ test('two inboxes share one listener, one latest read and one write; stale MCP c
   assert.equal(getEventListeners(window, 'inbox.updated').length, 0);
 });
 
-test('approval failure rolls back only the same request confirmed pending, never a newer turn, epoch or resolution', async () => {
+test('approval rollback republishes pending cards at the refreshed detail version, never a newer turn, epoch or resolution', async () => {
   for (const scenario of ['pending', 'negative', 'settled', 'newer', 'epoch', 'turn', 'success']) {
     const request = { request_id: 'a' }, other = { request_id: 'b' };
     const initial = { node_instance_id: 'n1', turn_seq: 2 };
     const state = { epoch: 1, recovery: 0 };
     let live = { detail: initial, approvals: [request, other], dismissed: [], version: 1 };
-    let saved = 0, dismissed = 0;
+    let dismissed = 0;
+    const readAt = 3, notifications = [];
+    const onChange = () => notifications.push(live.approvals.map(row => row.request_id));
+    function saveDetail(_, detail, version) {
+      if (version < (live.detailVersion ?? 0)) return;
+      const approvals = detail.pending_approvals.filter(row => !live.dismissed.includes(row.request_id));
+      live = { ...live, detail, detailVersion: version, approvals };
+      onChange();
+    }
     const decide = ui.bind({
-      getState: () => state, threadKey: () => 'thread', getThreadState: () => live, eventVersion: () => 3,
+      getState: () => state, threadKey: () => 'thread', getThreadState: () => live, eventVersion: () => readAt,
       async answerApproval() {
         if (scenario === 'success') return;
         live = { ...live, approvals: [], dismissed: ['a', 'b'] };
@@ -258,17 +281,20 @@ test('approval failure rolls back only the same request confirmed pending, never
         if (scenario === 'epoch') state.epoch++;
         const detail = { ...initial, turn_seq: scenario === 'turn' ? 3 : 2,
           pending_approvals: scenario === 'settled' ? [other] : [request, other] };
-        live = { ...live, detail, version: scenario === 'newer' ? 4 : 2 };
+        live = { ...live, version: scenario === 'newer' ? readAt + 1 : 2 };
+        // refreshThread performs its own versioned save while both IDs are still dismissed.
+        saveDetail('thread', detail, readAt + 1);
         return detail;
       },
       dismissApproval(_, id) { assert.equal(id, 'a'); dismissed++; },
-      saveDetail(_, detail) { saved++; live.approvals = detail.pending_approvals.filter(a => !live.dismissed.includes(a.request_id)); },
+      saveDetail,
     });
     const result = decide({}, 'thread', 1, request, 'decline');
     if (scenario === 'success') { await result; assert.equal(dismissed, 1); continue; }
     await assert.rejects(result, scenario === 'negative' ? /not confirmed/ : /rejected/);
     const restore = scenario === 'pending' || scenario === 'negative';
-    assert.equal(saved, restore ? 1 : 0);
+    assert.equal(live.detailVersion, readAt + 1);
+    assert.deepEqual(notifications, restore ? [[], ['a']] : [[]], scenario);
     assert.deepEqual(live.dismissed, restore ? ['b'] : ['a', 'b']);
     assert.deepEqual(live.approvals, restore ? [request] : []);
   }

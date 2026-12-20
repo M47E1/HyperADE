@@ -167,7 +167,7 @@ export default {
   "inputTokens": "{n} input tokens",
   "outputTokens": "{n} output tokens",
   "turnDiff": "Turn Diff",
-  "snapshotHistory": "Checkpoints",
+  "snapshotHistory": "Past diff",
   "checkpointTitle": "Checkpoint #{seq}",
   "snapshotBefore": "Before turn",
   "snapshotGuard": "Pre-restore",

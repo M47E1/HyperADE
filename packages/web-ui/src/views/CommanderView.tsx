@@ -285,7 +285,7 @@ async function submitApproval(target: AgentTarget, thread: string, epoch: number
           && detail.node_instance_id === before.detail?.node_instance_id && detail.turn_seq === (before.detail?.turn_seq ?? before.turnSeq)
           && detail.pending_approvals?.some(row => row.request_id === id)) {
         live.dismissed = live.dismissed.filter(value => value !== id);
-        saveDetail(key, detail, readAt, epoch);
+        saveDetail(key, detail, live.detailVersion ?? readAt, epoch);
       }
     }
     throw error;
