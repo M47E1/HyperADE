@@ -21,24 +21,18 @@ def _reasoning(parts):
     return parts
 
 
-def _scan_history(items, guard):
+def _history_channels(items):
     # Native adjacency is not visibility. Preserve the two output channels
     # through skipped items and tool upserts, without moving tool positions.
     channels = {"agentMessage": [], "reasoning": []}
-
-    def flush():
-        for parts in channels.values():
-            safe = guard.fragments(text for _, _, text in parts)
-            for (item, field, _), text in zip(parts, safe):
-                item[field] = text
-            parts.clear()
 
     for item in items:
         if not isinstance(item, dict):
             continue
         kind = item.get("type")
         if kind == "userMessage":
-            flush()
+            yield from channels.values()
+            channels = {"agentMessage": [], "reasoning": []}
         elif kind in ("agentMessage", "reasoning"):
             field, text = "text", item.get("text")
             if kind == "reasoning":
@@ -48,11 +42,12 @@ def _scan_history(items, guard):
                 content = item.pop("content", None)
                 text = _reasoning(item.get(field) or content)
             if isinstance(text, str):
-                channels[kind].append((item, field, text))
-    flush()
+                item[field] = text
+                channels[kind].append((item, field))
+    yield from channels.values()
 
 
-def join_room_history(method, result, guard):
+def room_history_channels(method, result):
     """Prepare the owned RPC reply for string projection, before TurnBlocks' byte caps."""
     if not isinstance(result, dict):
         return
@@ -65,7 +60,7 @@ def join_room_history(method, result, guard):
     if isinstance(turns, list):
         for turn in turns:
             if isinstance(turn, dict) and isinstance(turn.get("items"), list):
-                _scan_history(turn["items"], guard)
+                yield from _history_channels(turn["items"])
 
 
 def _change(blocks, change):

@@ -40,18 +40,22 @@ class RoomLink:
     def _event(self, method, **params):
         return dict(method=method, params=dict(threadId=self.thread, turnId=self.turn, **params))
 
-    def _content(self, updates):
-        for kind, key, value in updates:
-            pieces = self.guard.content() if kind == "item" else self.guard.content(kind, key, value)
-            for (block, owner), piece in pieces:
-                if block == "text":
-                    self._parts.append(piece)
-                    method = "item/agentMessage/delta"
-                else:
-                    method = "item/reasoning/textDelta"
-                yield self._event(method, itemId=owner, delta=piece)
+    def visible(self, value):
+        # TurnBlocks can split a single channel at a tool. Project its visible
+        # fragments together, but never across messages or into reasoning.
+        channels = ([(b, "text") for b in message.get("blocks", ()) if b["kind"] == kind]
+                    for message in value.get("messages", (value,)) for kind in ("text", "thinking"))
+        return self.guard.message(value, channels=channels)[0]
+
+    def _content(self, updates, *, final=False):
+        for kind, key, value in self.guard.ordered(updates, final=final):
             if kind == "item":
                 yield value
+            elif kind == "text":
+                self._parts.append(value)
+                yield self._event("item/agentMessage/delta", itemId=key, delta=value)
+            elif kind == "thinking":
+                yield self._event("item/reasoning/textDelta", itemId=key, delta=value)
 
     def _part(self, kind, key, text, *, snapshot=False):
         if isinstance(text, str) and (text or key is not None):
@@ -129,7 +133,7 @@ class RoomLink:
                     order.append(identity)
                     if identity[0] == "text" and isinstance(text := item.get("text"), str) and text:
                         snapshot.append(text)
-        yield from self._content(self.source.boundary(order))
+        yield from self._content(self.source.boundary(order), final=True)
         # The wire is append-only, but the final answer is an independent
         # ordered projection, not a replay of native arrival order.
         self.answer = self.guard.final_text("".join(snapshot or self._parts))

@@ -87,12 +87,28 @@ class IndexedContent(OrderedContent):
         self._previous = []
         self._seen = set()
 
-    def _texts(self):
-        return [(key, block) for (kind, key), block in self._blocks.items() if kind == "text"]
+    @staticmethod
+    def _separator(previous, key):
+        return "" if previous in (None, key) else "\n"
+
+    def _texts(self, *, include_empty=True):
+        # The ordered queue retains the leading prefix and every intervening
+        # tool, thinking block or gap. Text indices alone lose those boundaries.
+        texts, previous = [], None
+        for kind, key, block in self._queue:
+            if kind == "text":
+                if include_empty or block.size:
+                    texts.append((key, block, self._separator(previous, key)))
+                    previous = key
+            elif kind != "thinking" or block.size:
+                previous = None
+        return texts
 
     def begin(self, identity):
         # Retain native block boundaries for whole-turn result comparison only.
-        self._previous.extend(block.value() for _, block in self._texts() if block.size)
+        blocks = [(sep, block.value()) for _, block, sep in self._texts(include_empty=False)]
+        if blocks:
+            self._previous.append(blocks)
         yield from self.boundary()
         if self.message_id:
             self._seen.add(self.message_id)
@@ -107,22 +123,16 @@ class IndexedContent(OrderedContent):
             yield from self.event(None, None, "")
         self.index = index
 
-    def project(self, updates, guard):
+    def project(self, updates, guard, *, final=False):
+        if guard:
+            updates = guard.ordered(updates, final=final)
         for kind, key, value in updates:
-            tool = kind == "tool"
-            if guard:
-                pieces = guard.content() if tool else guard.content(kind, key, value)
+            if kind == "text":
+                value = self._separator(self._display, key) + value
+                self._display = key
             else:
-                pieces = [((kind, key), value)] if kind and not tool else ()
-            for (name, owner), piece in pieces:
-                if name == "text":
-                    if self._display not in (None, owner):
-                        piece = "\n" + piece
-                    self._display = owner
-                yield name, piece
-            if kind != "text":
                 self._display = None
-            if tool:
+            if kind:
                 yield kind, value
 
     @staticmethod
@@ -131,18 +141,19 @@ class IndexedContent(OrderedContent):
         # from the original prefixes, never by splitting prose at every newline.
         if len(blocks) < 2:
             return [text] if text else []
-        offsets = [0]
+        parts, offset = [], 0
         pos = blocks[0][1].size
-        for i, (_, block) in enumerate(blocks[1:], 1):
-            start = text.find("\n" + block.value(), pos)
+        for i, (_, block, sep) in enumerate(blocks[1:], 1):
+            start = text.find(sep + block.value(), pos)
             if start < 0:
-                if not any(b.size for _, b in blocks[i:]):
+                if not any(b.size for _, b, _ in blocks[i:]):
                     break  # Empty reservations need not appear in a scalar result.
                 return []
-            offsets.append(start + 1)
-            pos = start + 1 + block.size
-        offsets.append(len(text) + 1)
-        return [text[a:b - 1] for a, b in zip(offsets, offsets[1:])]
+            parts.append(text[offset:start])
+            offset = start + len(sep)
+            pos = offset + block.size
+        parts.append(text[offset:])
+        return parts
 
     @staticmethod
     def _result_parts(result):
@@ -155,31 +166,42 @@ class IndexedContent(OrderedContent):
                 if isinstance(part, str):
                     yield part
 
+    def _candidates(self, texts):
+        # History is only a possible offset. The remainder must still account
+        # for every current prefix before we commit to a whole-turn snapshot.
+        if self._previous:
+            blocks = [text for message in self._previous for _, text in message]
+            if len(texts) == 1:
+                # Prefer the displayed layout, then the native uniform joins.
+                messages = ["".join(sep + text for sep, text in message) for message in self._previous]
+                prefixes = ("".join(messages), "\n".join(messages), "\n".join(blocks), "".join(blocks))
+                for prior in dict.fromkeys(prefixes):
+                    if prior and texts[0].startswith(prior):
+                        tail = texts[0][len(prior):]
+                        if tail.startswith("\n"):
+                            yield [tail[1:]]
+                        yield [tail]
+            elif texts[:len(blocks)] == blocks:
+                yield texts[len(blocks):]
+        yield texts
+
     def result(self, result):
-        # One string (possibly wrapped) may encode a whole turn. For native
-        # multi-block results, keep owners intact all the way through project().
-        blocks = self._texts()
-        texts = list(self._result_parts(result))
-        if len(texts) == 1:
-            text = texts[0]
-            for sep in ("\n", ""):
-                prior = sep.join(self._previous)
-                if prior and text.startswith(prior):
-                    text = text[len(prior):].removeprefix(sep)
-                    break
-            texts = [text]
-        elif self._previous and texts[:len(self._previous)] == self._previous:
-            texts = texts[len(self._previous):]
-        # Starts reserve order, not mandatory result fields. A result starting
-        # with the first real prefix can omit empty reservations altogether.
-        first = next((i for i, (_, block) in enumerate(blocks) if block.size), 0)
-        if first and texts and texts[0].startswith(blocks[first][1].value()):
-            blocks = blocks[first:]
-        if len(texts) == 1:
-            texts = self._split_scalar(texts[0], blocks)
-        if all(text.startswith(block.value()) for text, (_, block) in zip(texts, blocks)):
-            next_key = 1 + max((key for key, _ in blocks), default=-1)
+        # Starts reserve order. A scalar anchored at the first real prefix
+        # follows visible blocks; only structured results have explicit slots.
+        current = self._texts()
+        first = next((i for i, (_, block, _) in enumerate(current) if block.size), None)
+        for texts in self._candidates(list(self._result_parts(result))):
+            blocks = current
+            if first is not None and texts and texts[0].startswith(current[first][1].value()):
+                blocks = self._texts(include_empty=False) if len(texts) == 1 else current[first:]
+            if len(texts) == 1:
+                texts = self._split_scalar(texts[0], blocks)
+            if any(block.size and (i >= len(texts) or not texts[i].startswith(block.value()))
+                   for i, (_, block, _) in enumerate(blocks)):
+                continue
+            next_key = 1 + max((key for key, _, _ in blocks), default=-1)
             for i, text in enumerate(texts):
                 key = blocks[i][0] if i < len(blocks) else next_key + i - len(blocks)
                 yield from self.part("text", key, text, snapshot=True)
+            break
         yield from self.boundary()

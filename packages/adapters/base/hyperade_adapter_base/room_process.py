@@ -87,38 +87,67 @@ def _transcript(home, tid):
                             return Path(e.path).relative_to(home), src.read(8 << 20)
 
 
+def _tool_reply(row):
+    message = row.get("message")
+    content = (message if isinstance(message, dict) else row).get("content")
+    return isinstance(content, list) and bool(content) and all(
+        isinstance(part, dict) and part.get("type") == "tool_result" for part in content)
+
+
 def _safe_transcript(data, guard):
     """JSON syntax is not a content boundary. Rewrite only records with changed text."""
     lines = data.decode("utf-8").splitlines(keepends=True)
-    rows, changed = {}, set()
-    channels = {}
+    rows, channels = {}, {}
+    turn = 0
 
-    def collect(obj):
+    def collect(obj, sender=None):
+        nonlocal turn
+        if isinstance(obj, list):
+            for part in obj:
+                collect(part, sender)
+            return
+        if not isinstance(obj, dict):
+            return
         kind = obj.get("type")
-        for field in ("text", "thinking", "summary", "content"):
+        # Establish the sender and turn before visiting nested message blocks.
+        # Claude wraps tool returns in user messages within the same turn.
+        if kind == "tool_result":
+            sender = kind
+        elif sender is None:
+            role = obj.get("role")
+            if kind in ("user_message", "userMessage", "user") or role == "user":
+                sender = "user"
+                if not _tool_reply(obj):
+                    turn += 1
+            elif isinstance(role, str):
+                sender = role
+            elif kind == "assistant":
+                sender = kind
+        for field in ("text", "thinking", "summary", "content", "message"):
             value = obj.get(field)
             if not isinstance(value, (str, list)):
                 continue
-            # Unrelated records cannot break the continuity of a native channel.
-            channel = channels.setdefault(kind if isinstance(kind, str) else field, [])
+            key = kind if isinstance(kind, str) else field
+            groups = channels.setdefault((sender, key, field == "message"), {})
+            channel = groups.setdefault(turn, [])
             if isinstance(value, str):
-                channel.append((index, obj, field))
+                channel.append((obj, field))
             else:
-                channel.extend((index, value, i) for i, part in enumerate(value) if isinstance(part, str))
-        return obj
+                channel.extend((value, i) for i, part in enumerate(value) if isinstance(part, str))
+        for child in obj.values():
+            if isinstance(child, (dict, list)):
+                collect(child, sender)
 
     for index, line in enumerate(lines):
         if line.lstrip().startswith(("{", "[")):
-            rows[index] = json.loads(line, object_hook=collect)
-    for slots in channels.values():
-        safe = guard.fragments(obj[key] for _, obj, key in slots)
-        for (index, obj, key), text in zip(slots, safe):
-            if obj[key] != text:
-                obj[key] = text
-                changed.add(index)
-    for index in changed:
-        lines[index] = json.dumps(rows[index], separators=(",", ":")) + "\n"
-    return guard.final_text("".join(lines)).encode()
+            rows[index] = json.loads(line)
+            collect(rows[index])
+        else:
+            lines[index] = guard.final_text(line)
+    for index, row in guard.transcript(rows, channels.values()).items():
+        if row != rows[index]:
+            lines[index] = json.dumps(row, separators=(",", ":")) + "\n"
+    return "".join(lines).encode()
 
 
 class RoomProcess:

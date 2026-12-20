@@ -414,7 +414,7 @@ class CodexAdapter:
             ])
         # TurnBlocks may merge across invisible items. The final visible strings,
         # not the native RPC item boundaries, are the authority at egress.
-        return conn.room.guard.message(detail)[0] if conn.room else deepcopy(detail)
+        return conn.room.visible(detail) if conn.room else deepcopy(detail)
 
     def start_turn(self, req):
         req = normalize_turn_request(req)
@@ -672,7 +672,7 @@ class CodexAdapter:
                 if text:
                     payload = dict(payload, text=text)
                 if text or items.blocks:
-                    row["messages"].append(conn.room.guard.message(items.reply(text))[0])
+                    row["messages"].append(conn.room.visible(items.reply(text)))
                 row.update(running=False, preview=text[:240] or row["preview"])
                 if len(self._room_threads) > 128:
                     for old in list(self._room_threads):

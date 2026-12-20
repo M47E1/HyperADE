@@ -176,8 +176,8 @@ class ClaudeCodeAdapter:
         self._recent[key] = self._recent.pop(old)
         run.thread["id"] = run.blocks.thread_id = key
         self._emit(run, "thread.updated")
-    def _content(self, run, updates):
-        for name, piece in run.source.project(updates, run.room and run.room.guard):
+    def _content(self, run, updates, *, final=False):
+        for name, piece in run.source.project(updates, run.room and run.room.guard, final=final):
             if name == "tool":
                 run.blocks.tool_part(*piece)
                 continue
@@ -265,7 +265,7 @@ class ClaudeCodeAdapter:
             if self._active.get(key) is not run or run.cancelled != cancelled:
                 return
             self._active.pop(key)
-            self._content(run, run.source.boundary())
+            self._content(run, run.source.boundary(), final=True)
             if run.room:
                 self._homes.release(run.room, key)
             run.blocks.finish()

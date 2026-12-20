@@ -247,6 +247,108 @@ class TestClaudeCodeAdapter(AdapterContractMixin, unittest.TestCase):
                          [("text", "user"), ("tool_call", None), ("text", "answer")])
         self.assertEqual(events[-1].payload["text"], "useranswer")
 
+    def test_same_prefix_after_tool_reconciles_current_and_cumulative_results(self):
+        prefix = "Running tests..."
+        answer = prefix + " failed"
+        for room in (False, True):
+            for final in (answer, prefix + "\n" + answer, prefix + answer, [answer], [prefix, answer]):
+                with self.subTest(room=room, final=final):
+                    def frames(sid):
+                        return [assistant(sid, "before", prefix),
+                                dict(type="tool_use", id="t", name="Read"),
+                                dict(type="tool_result", tool_use_id="t", content="ok"),
+                                stream(sid, "message_start", message=dict(id="after")),
+                                stream(sid, "content_block_start", index=0, content_block=dict(type="text", text="")),
+                                stream(sid, "content_block_delta", index=0, delta=dict(type="text_delta", text=prefix)),
+                                dict(result(sid), result=final)]
+
+                    adapter, _, _ = self.make_fixture(frames=frames)
+                    tid = adapter.start_turn(TurnRequest("go", room_mcp=self.room_launch() if room else None))["thread_id"]
+                    events = self.events_through(adapter, "turn.completed")
+                    reply = adapter.get_thread(tid)["messages"][-1]
+                    self.assertEqual([b["text"] for b in reply["blocks"] if b["kind"] == "text"], [prefix, answer])
+                    self.assertEqual("".join(e.payload["text"] for e in events if e.type == "turn.delta"), prefix + answer)
+                    self.assertEqual(events[-1].payload["text"], prefix + answer)
+                    self.assertEqual(reply["text"], prefix + answer)
+
+    def test_result_preserves_distinct_message_and_block_separators(self):
+        prefix = "Running tests..."
+        answer = prefix + " failed"
+        expected = "AB\n" + prefix + answer
+        for room in (False, True):
+            for final in (answer, expected, "A\nB\n" + prefix + "\n" + answer):
+                with self.subTest(room=room, final=final):
+                    def frames(sid):
+                        middle = assistant(sid, "m2", "B")
+                        middle["message"]["content"].append(dict(type="text", text=prefix))
+                        return [assistant(sid, "m1", "A"), dict(type="tool_use", id="t1", name="Read"),
+                                middle, dict(type="tool_use", id="t2", name="Read"),
+                                stream(sid, "message_start", message=dict(id="m3")),
+                                stream(sid, "content_block_delta", index=0, delta=dict(type="text_delta", text=prefix)),
+                                dict(result(sid), result=final)]
+
+                    adapter, _, _ = self.make_fixture(frames=frames)
+                    tid = adapter.start_turn(TurnRequest("go", room_mcp=self.room_launch() if room else None))["thread_id"]
+                    events = self.events_through(adapter, "turn.completed")
+                    reply = adapter.get_thread(tid)["messages"][-1]
+                    self.assertEqual("".join(e.payload["text"] for e in events if e.type == "turn.delta"), expected)
+                    self.assertEqual(events[-1].payload["text"], expected)
+                    self.assertEqual(reply["text"], expected)
+                    self.assertEqual([b["text"] for b in reply["blocks"] if b["kind"] == "text"],
+                                     ["A", "B\n" + prefix, answer])
+
+    def test_scalar_result_reuses_block_separators_on_both_sides_of_a_tool(self):
+        prefix = "Running tests..."
+        for room in (False, True):
+            for followup, empty in ((False, False), (True, False), (False, True)):
+                with self.subTest(room=room, followup=followup, empty=empty):
+                    expected = "AB\n" + prefix + (prefix if followup else "") + " failed"
+
+                    def frames(sid):
+                        row = assistant(sid, "m1", "A")
+                        content = row["message"]["content"]
+                        content.extend([dict(type="tool_use", id="t", name="Read"), dict(type="text", text="B")])
+                        if empty:
+                            content.append(dict(type="text", text=""))
+                        content.append(dict(type="text", text=prefix))
+                        rows = [row]
+                        if followup:
+                            rows.extend([dict(type="tool_result", tool_use_id="t", content="ok"),
+                                         assistant(sid, "m2", prefix)])
+                        return [*rows, dict(result(sid), result=expected)]
+
+                    adapter, _, _ = self.make_fixture(frames=frames)
+                    tid = adapter.start_turn(TurnRequest("go", room_mcp=self.room_launch() if room else None))["thread_id"]
+                    events = self.events_through(adapter, "turn.completed")
+                    reply = adapter.get_thread(tid)["messages"][-1]
+                    self.assertEqual("".join(e.payload["text"] for e in events if e.type == "turn.delta"), expected)
+                    self.assertEqual("".join(e.payload["block"]["text"] for e in events
+                                             if e.type == "turn.block" and e.payload["block"]["kind"] == "text"), expected)
+                    self.assertEqual(events[-1].payload["text"], expected)
+                    self.assertEqual(reply["text"], expected)
+                    self.assertEqual([(b["kind"], b.get("text")) for b in reply["blocks"]],
+                                     [("text", "A"), ("tool_call", None), ("text", expected[1:])])
+
+    def test_room_tools_preserve_path_lookahead_and_block_order(self):
+        url = "https://example.org/docs/.hyperade-private"
+        for left, right, expected in (("x.", "hyperade-private", "x.[REDACTED]"),
+                                      ("b" * 32 + ".to", "ken", "[REDACTED]"),
+                                      (url, "-guide?q=answer", url + "-guide?q=answer")):
+            with self.subTest(left=left):
+                adapter, _, _ = self.make_fixture(frames=lambda sid: [
+                    assistant(sid, "m1", left), dict(type="tool_use", id="t", name="Read"),
+                    dict(type="tool_result", tool_use_id="t", content="ok"),
+                    assistant(sid, "m2", right), dict(result(sid), result=right)])
+                tid = adapter.start_turn(TurnRequest("go", room_mcp=self.room_launch()))["thread_id"]
+                events = self.events_through(adapter, "turn.completed")
+                reply = adapter.get_thread(tid)["messages"][-1]
+                self.assertEqual("".join(e.payload["text"] for e in events if e.type == "turn.delta"), expected)
+                self.assertEqual(events[-1].payload["text"], expected)
+                self.assertEqual(reply["text"], expected)
+                if left == url:
+                    self.assertEqual([(b["kind"], b.get("text")) for b in reply["blocks"]],
+                                     [("text", left), ("tool_call", None), ("text", right)])
+
     def test_room_result_extends_original_prefix_before_redaction(self):
         token = "rmtok-" + "ca" * 32
         adapter, _, _ = self.make_fixture(frames=lambda sid: [

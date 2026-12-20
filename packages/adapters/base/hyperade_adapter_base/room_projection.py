@@ -10,9 +10,15 @@ from .protocol import AdapterError
 
 _MASK = "[REDACTED]"
 _STEM = "rmtok-"
+_HEX = "0123456789abcdef"
 _PRIVATE = ".hyperade-private"
-_ROOM_PATH = re.compile(r"\.hyperade-private(?![\w.-])|(?<![\w-])[a-f0-9]{32}\.token\b", re.I | re.ASCII)
-_END_PATH = re.compile(r"""(?<=\.token)|[\s"'<>|,;!?#&()\[\]{}]""", re.I)
+_SEAT_HEX = 32
+_EXT = ".token"
+_ROOM_PATH = re.compile(
+    rf"(?:{re.escape(_PRIVATE)}|(?:(?<![\w.-])|%2f|%5c)[a-f0-9]{{{_SEAT_HEX}}}{re.escape(_EXT)})(?!\.?[\w-])",
+    re.I | re.ASCII,
+)
+_END_PATH = re.compile(r"""[\s"'<>|,;!?#&()\[\]{}=]""")
 _IDS = {"id", "method", "threadId", "thread_id", "turnId", "turn_id", "request_id", "itemId", "session_id"}
 
 
@@ -28,48 +34,108 @@ def _forms(path):
             yield spell(value), len(spell(value[:private]))
 
 
-def _private_spans(text, roots):
-    """Recognize the reserved namespace, not a growing list of retired capabilities."""
-    pos = 0
-    while match := _ROOM_PATH.search(text, pos):
-        start, end = match.span()
-        if match[0].casefold() == _PRIVATE:
-            # Prefer the actual parent (including spaces); a transcript may
-            # also originate in a different private directory.
-            for root in roots:
-                if end - pos >= len(root) and text[end - len(root):end].casefold() == root.casefold():
-                    start = end - len(root)
-                    break
-            else:
-                while start > pos and not _END_PATH.match(text, start - 1) and text[start - 1] != "=":
-                    start -= 1
-            # A following item may begin immediately after the filename.
-            stop = _END_PATH.search(text, end)
-            end = stop.start() if stop else len(text)
-        yield start, end
-        pos = end
+def _space_key(word):
+    # A retired seat may have a different parent but the same private filename.
+    word = word.casefold()
+    return word[max(0, word.find(_PRIVATE)):]
 
 
-def _project_paths(parts, roots, mask):
-    """Map each match to its first owner, consuming continuations even across empty items."""
-    text = "".join(parts)
-    spans = _private_spans(text, roots)
-    span = next(spans, None)
-    if span is None:
-        return parts
-    offset = 0
-    for i, part in enumerate(parts):
-        end, pos, chunks = offset + len(part), offset, []
-        while span and span[0] < end:
-            if span[0] >= offset:
-                chunks.extend((text[pos:span[0]], mask))
-            pos = span[1]
-            if pos > end:
-                break
-            span = next(spans, None)
-        parts[i] = "".join(chunks) + text[pos:end]
-        offset = end
-    return parts
+class _Paths:
+    """Hold a drive letter or hex stem, then scan a path once at its endpoint.
+
+    Native IDs only assign ownership. Neither a delta nor a snapshot fragment is
+    an endpoint. Each path is joined once, never once per incoming character.
+    """
+
+    def __init__(self, spaces, mask):
+        self.spaces, self.mask = spaces, mask
+        self.chars, self.owners = [], []
+        self.left = self.suffix = ""
+        self.path = self.private = False
+        self.component = 0
+
+    def __bool__(self):
+        return bool(self.chars or self.left)
+
+    def flush(self, *, left=""):
+        if self.chars:
+            text = "".join(self.chars)
+            # A sentence-final period isn't a file extension. Return punctuation
+            # to its original owner rather than swallowing it in the mask.
+            hidden = 0
+            if self.path and _ROOM_PATH.search(self.left + text):
+                yield self.owners[0][0], self.mask
+                hidden = len(text.rstrip("."))
+            for i, (owner, start) in enumerate(self.owners):
+                stop = self.owners[i + 1][1] if i + 1 < len(self.owners) else len(text)
+                if stop > hidden:
+                    yield owner, text[max(start, hidden):stop]
+            self.chars.clear()
+            self.owners.clear()
+        # One published filename character is lookbehind, never owned twice.
+        self.left = self.suffix = left
+        self.path = self.private = False
+        self.component = 0
+
+    def _space(self):
+        return self.path and _space_key("".join(self.chars[self.component:])) in self.spaces
+
+    def before(self, c):
+        if not self.chars or self.path or c == ".":
+            return
+        # A drive letter or scheme cannot start inside a published word.
+        if not self.left and (c in ":%" or
+                              len(self.chars) < 5 and "https".startswith("".join(self.chars).casefold() + c)):
+            return
+        if c in _HEX and self.chars[0].casefold() in _HEX:
+            return
+        yield from self.flush(left=self.chars[-1])
+
+    def scan(self, pieces):
+        for owner, piece in pieces:
+            for c in piece:
+                if _END_PATH.match(c) and not (c == " " and self._space()):
+                    yield from self.flush()
+                    yield owner, c
+                    continue
+                char = c.casefold()
+                # Only a real next character (or flush at EOF) can close a
+                # segment. A tool, owner change or chunk end supplies none.
+                if not (c.isascii() and (c.isalnum() or c in "_.-")):
+                    if self.suffix == _PRIVATE and c in "/\\%":
+                        self.private = True
+                    elif self.suffix.endswith((_PRIVATE, _EXT)):
+                        yield from self.flush()
+                if not self.path:
+                    yield from self.before(char)
+                    if c == "." and self.chars and len(self.chars) != _SEAT_HEX:
+                        # Publish prose punctuation immediately, but still recognize
+                        # a following private namespace without repeating the dot.
+                        yield from self.flush(left=c)
+                        yield owner, c
+                        continue
+                    self.path = (c in "/\\%." or (c == ":" and bool(self.chars))
+                                 or (self.suffix == "." and char == _PRIVATE[1]))
+                    if not self.path:
+                        self.suffix = ""
+                        if not c.isascii() or not c.isalnum():
+                            self.left = c if c in "_-" else ""
+                            yield owner, c
+                            continue
+                if not self.owners or self.owners[-1][0] != owner:
+                    self.owners.append((owner, len(self.chars)))
+                self.chars.append(c)
+                if c == " ":
+                    self.component = len(self.chars)
+                if self.path:
+                    self.suffix = (self.suffix + char)[-len(_PRIVATE):]
+                    # A confirmed private directory is already sensitive,
+                    # independently of the spelling after its seat file.
+                    if self.private and self.suffix.endswith(_EXT):
+                        yield from self.flush()
+                elif len(self.chars) > _SEAT_HEX:
+                    # A longer hex word is not a seat filename.
+                    self.path = True
 
 
 class _Literal:
@@ -95,11 +161,17 @@ class _Stream:
     def __init__(self, guard, mask=_MASK):
         self.leads, self.starts = guard.leads, guard.starts
         self.mask = mask
+        self.paths = _Paths(guard.spaces, mask)
         self.lengths = {}
         self.token = 0
         self.tail = deque()
 
     def scan(self, owner, chunk):
+        yield from self.paths.scan(self._literals(owner, chunk))
+        if self.tail:
+            yield from self.paths.before(self.tail[0][1].casefold())
+
+    def _literals(self, owner, chunk):
         pos = 0
         while pos < len(chunk):
             if not self.token and not self.lengths:
@@ -115,7 +187,7 @@ class _Stream:
             pos += 1
             # The token stem has no internal 'r', and the suffix is exactly 64 hex digits.
             n = self.token
-            if n and (char == _STEM[n] if n < len(_STEM) else char in "0123456789abcdef"):
+            if n and (char == _STEM[n] if n < len(_STEM) else char in _HEX):
                 self.token += 1
             else:
                 self.token = int(char == _STEM[0])
@@ -139,17 +211,28 @@ class _Stream:
                 self.lengths.clear()
                 self.token = 0
 
-    def boundary(self):
-        # Emit ordinary suffixes before a different kind of block. Keep recognition
-        # state across the break, so concatenating text on either side stays safe.
+    def first_owner(self):
+        # Paths consume the output of the literal scanner, so their held
+        # characters precede any unfinished literal.
+        pending = self.paths.owners or self.tail
+        return pending[0][0] if pending else None
+
+    def finish(self):
         if self.token < len(_STEM) and all(n < literal.private for literal, n in self.lengths.items()):
-            yield from self.tail
-        self.tail.clear()
+            yield from self.paths.scan(self.tail)
+        yield from self.paths.flush()
 
 
 def _coalesce(parts):
     for owner, pieces in groupby(parts, key=lambda p: p[0]):
         yield owner, "".join(piece for _, piece in pieces)
+
+
+class _Slot:
+    """A position in the visible stream, distinct even when a native ID is reused."""
+
+    def __init__(self, kind, key):
+        self.kind, self.key, self.pieces = kind, key, []
 
 
 class RoomRedactor:
@@ -158,24 +241,21 @@ class RoomRedactor:
     def __init__(self, launch=None, *private_paths, root=None):
         paths = (launch.token_file, launch.hub_token_file, *private_paths) if launch else private_paths
         forms = dict(form for path in paths if path for form in _forms(str(path)))
-        roots = {s[:private] for s, private in forms.items() if _PRIVATE in s.casefold()}
-        if root:
-            roots.update(s for s, _ in _forms(str(root)))
-        self.roots = sorted(roots, key=len, reverse=True)
+        roots = [s for s, _ in _forms(str(root))] if root else []
+        self.spaces = {_space_key(word) for value in (*forms, *roots) for word in value.split(" ")[:-1]}
         self.literals = [_Literal(s, private) for s, private in forms.items()]
         self.starts = {}
         for literal in self.literals:
             self.starts.setdefault(literal.folded[0], []).append(literal)
         self.leads = re.compile("[" + re.escape(_STEM[0] + "".join(self.starts)) + "]", re.I)
         self.pending = {}
-        self.kind = None
+        self.queue = deque()
 
     def final_text(self, text, mask=_MASK):
         # Independent snapshots must not consume or reset a live stream's carry.
         stream = _Stream(self, mask)
-        safe = ("".join(piece for _, piece in stream.scan(None, text))
-                + "".join(piece for _, piece in stream.boundary()))
-        return _project_paths([safe], self.roots, mask)[0]
+        return ("".join(piece for _, piece in stream.scan(None, text))
+                + "".join(piece for _, piece in stream.finish()))
 
     def fragments(self, texts):
         """Scan a snapshot channel before clipping, retaining the owner of each visible span."""
@@ -185,14 +265,14 @@ class RoomRedactor:
             out.append([])
             for owner, piece in _coalesce(stream.scan(index, text)):
                 out[owner].append(piece)
-        for owner, piece in _coalesce(stream.boundary()):
+        for owner, piece in _coalesce(stream.finish()):
             out[owner].append(piece)
-        return _project_paths(["".join(parts) for parts in out], self.roots, _MASK)
+        return ["".join(parts) for parts in out]
 
     def _push(self, channel, owner, chunk):
         stream = self.pending.get(channel) or _Stream(self)
         yield from stream.scan(owner, chunk)
-        if stream.token or stream.lengths:
+        if stream.token or stream.lengths or stream.paths:
             self.pending[channel] = stream
         else:
             self.pending.pop(channel, None)
@@ -202,36 +282,104 @@ class RoomRedactor:
 
     def content(self, kind=None, key=None, text=""):
         """Keep a single text stream across native IDs, but emit each tail under its original ID."""
-        if self.kind != kind:
-            previous = self.pending.get((self.kind, None))
-            if previous:
-                yield from _coalesce(previous.boundary())
-            self.kind = kind
         if text:
             yield from _coalesce(self._push((kind, None), (kind, key), text))
+
+    def ordered(self, updates, *, final=False):
+        """Delay a tool behind an undecided text suffix, never force an EOF for it."""
+        for kind, key, value in updates:
+            slot = _Slot(kind, key)
+            self.queue.append(slot)
+            if kind in ("text", "thinking"):
+                for (_, owner), piece in self.content(kind, slot, value):
+                    owner.pieces.append(piece)
+            else:
+                slot.pieces.append(value)
+            yield from self._ready()
+        if final:
+            for (_, owner), piece in self.finish((("text", None), ("thinking", None))):
+                owner.pieces.append(piece)
+            yield from self._ready()
+
+    def _ready(self):
+        while self.queue:
+            slot = self.queue[0]
+            if slot.kind in ("text", "thinking"):
+                if slot.pieces:
+                    yield slot.kind, slot.key, "".join(slot.pieces)
+                    slot.pieces.clear()
+                stream = self.pending.get((slot.kind, None))
+                if stream and stream.first_owner() == (slot.kind, slot):
+                    return
+            else:
+                yield slot.kind, slot.key, slot.pieces[0]
+            self.queue.popleft()
 
     def finish(self, channels=None):
         for channel in list(self.pending) if channels is None else channels:
             if stream := self.pending.pop(channel, None):
-                yield from _coalesce(stream.boundary())
+                yield from _coalesce(stream.finish())
 
-    def message(self, value):
-        """Project each string independently. Never rewrite routing identities."""
+    def message(self, value, *, channels=()):
+        """Project wire fields without rewriting routing identities."""
+        return self._project(value, channels, wire=True)
+
+    def transcript(self, rows, channels):
+        records = (parts for groups in channels for parts in self._records(groups.values()))
+        return self._project(rows, records, wire=False)[0]
+
+    def _records(self, groups):
+        # User messages end a path. Only a verified match spanning that exact
+        # cut may keep fragments together, even in a multi-record credential.
+        if len(groups) == 1:
+            yield from groups
+            return
+        chunks = ["".join(obj[key] for obj, key in slots) for slots in groups]
+        paths = _ROOM_PATH.finditer("".join(chunks))
+        match = next(paths, None)
+        literals = _Stream(self, mask=None)
+        joined, offset = set(), 0
+        for i, text in enumerate(chunks):
+            while match and match.end() <= offset:
+                match = next(paths, None)
+            if match and match.start() < offset:
+                joined.add(i)
+            for start, part in literals._literals(i, text):
+                if part is None:
+                    joined.update(range(start + 1, i + 1))
+            offset += len(text)
+        current = []
+        for i, slots in enumerate(groups):
+            if current and i not in joined:
+                yield current
+                current = []
+            current.extend(slots)
+        yield current
+
+    def _project(self, value, channels, *, wire):
+        # A native string can end inside a benign URL or a secret. Only a whole
+        # channel has an EOF. Bind its projection to the exact slots of this tree,
+        # never to a string value shared by unrelated metadata.
+        projected = {}
+        for slots in channels:
+            safe = self.fragments(obj[key] for obj, key in slots)
+            for (obj, key), text in zip(slots, safe):
+                projected[id(obj), key] = text
         changed = False
 
-        def visit(item, key=None):
+        def visit(item, key=None, slot=None):
             nonlocal changed
             if isinstance(item, str):
-                safe = self.final_text(item)
+                safe = projected[slot] if slot in projected else self.final_text(item)
                 if safe != item:
-                    if key in _IDS:
+                    if wire and key in _IDS:
                         raise AdapterError(502, "protocol_error", "Unsafe Room identifier")
                     changed = True
                 return safe
             if isinstance(item, dict):
-                return {visit(k, "id"): visit(v, k) for k, v in item.items()}
+                return {visit(k, "id"): visit(v, k, (id(item), k)) for k, v in item.items()}
             if isinstance(item, (list, tuple)):
-                return [visit(v, key) for v in item]
+                return [visit(v, key, (id(item), i)) for i, v in enumerate(item)]
             return item
 
         return visit(value), changed

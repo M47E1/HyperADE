@@ -3,7 +3,7 @@
 from dataclasses import FrozenInstanceError, replace
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import subprocess
 import tempfile
 import unittest
@@ -11,7 +11,7 @@ from unittest.mock import patch
 from urllib.parse import quote, quote_plus
 
 from hyperade_adapter_base import AdapterError, RoomMcpLaunch, TurnRequest, normalize_turn_request
-from hyperade_adapter_base.room_process import RoomHomes
+from hyperade_adapter_base.room_process import RoomHomes, _safe_transcript
 from hyperade_adapter_base.room_projection import RoomRedactor
 
 
@@ -208,6 +208,174 @@ class RoomTests(unittest.TestCase):
         self.assertEqual([row["text"] for row in saved[3:]], [plain, "[REDACTED]", "[REDACTED]"])
         self.assertNotIn(".hyperade-private\\", repr(saved).casefold())
         self.assertNotIn("a" * 32, repr(saved).casefold())
+
+    def test_private_namespace_has_one_policy_at_every_live_and_snapshot_cut(self):
+        root = self.root / "Other Store"
+        guard = RoomRedactor(self.launch, root=root)
+        name = "aB" * 16 + ".ToKeN"
+        relative = ".HYPERADE-private/Room/" + name
+        old = str(self.root / "retired" / relative)
+        seat = str(root / "room" / name)
+        for value in (old, quote_plus(old), json.dumps(old)[1:-1], relative, seat, quote_plus(seat), name):
+            with self.subTest(value=value):
+                self.assertEqual(guard.final_text(value), "[REDACTED]")
+                for cut in range(1, len(value)):
+                    self.assertEqual(guard.feed("live", "user " + value[:cut]), "user ")
+                    self.assertEqual(guard.fragments([value[:cut], "", value[cut:]]), ["[REDACTED]", "", ""])
+                    self.assertEqual(guard.feed("live", value[cut:] + " answer!"), "[REDACTED] answer!")
+                parts = [part for i, char in enumerate(value) for part in guard.content("text", i, char)]
+                parts.extend(guard.finish())
+                self.assertEqual(parts, [(("text", 0), "[REDACTED]")])
+        plain = ("user\nanswer https://example.org/.hyperade-private-guide?q=answer&next=/ src/answer.token "
+                 + "a" * 33 + ".token")
+        self.assertEqual(guard.final_text(plain), plain)
+        live = "".join(guard.feed("live", c) for c in plain)
+        self.assertEqual(live + "".join(t for _, t in guard.finish()), plain)
+
+    def test_private_marker_cannot_reassemble_across_a_tool(self):
+        for value in (".hyperade-private", "b" * 32 + ".token"):
+            for cut in range(1, len(value)):
+                guard = RoomRedactor()
+                pieces = list(guard.content("text", "before", value[:cut]))
+                pieces.extend(guard.content())
+                pieces.extend(guard.content("text", "after", value[cut:]))
+                pieces.extend(guard.content())
+                self.assertNotIn(value, "".join(piece for _, piece in pieces))
+                pieces.extend(guard.finish())
+                self.assertEqual(pieces, [(("text", "before"), "[REDACTED]")])
+
+    def test_tools_do_not_end_a_path_or_forget_its_prefix(self):
+        url = "https://example.org/docs/.hyperade-private"
+        for before, after, expected in (
+                ("x.", "hyperade-private", "x.[REDACTED]"),
+                ("x.", "hyperade-private.", "x.[REDACTED]."),
+                (".hyperade-", "private", "[REDACTED]"),
+                ("aB" * 16 + ".to", "ken", "[REDACTED]"),
+                (url, "-guide?q=answer", url + "-guide?q=answer"),
+                (".hyperade-private", "/room/file", "[REDACTED]"),
+                (".hyperade-private", "", "[REDACTED]")):
+            with self.subTest(before=before, after=after):
+                guard = RoomRedactor()
+                parts = list(guard.content("text", "left", before))
+                parts.extend(guard.content())
+                parts.extend(guard.content())
+                self.assertNotIn("[REDACTED]", "".join(t for _, t in parts))
+                parts.extend(guard.content("text", "right", after))
+                parts.extend(guard.finish())
+                self.assertEqual("".join(t for _, t in parts), expected)
+                self.assertEqual("".join(guard.fragments([before, after])), expected)
+
+    def test_seat_filename_requires_a_real_right_boundary(self):
+        name = "aB" * 16 + ".ToKeN"
+        for left in (name, "https://example.org/assets/" + name):
+            continuations = ("s.json", "_info", "-guide", ".json", "2")
+            for suffix in (*continuations, "", '"', " ", ")", ".", ": answer"):
+                with self.subTest(left=left, suffix=suffix):
+                    guard = RoomRedactor()
+                    expected = (left if suffix in continuations else "[REDACTED]") + suffix
+                    self.assertEqual(guard.final_text(left + suffix), expected)
+                    self.assertEqual("".join(guard.fragments([left, suffix])), expected)
+                    self.assertEqual("".join(guard.feed("live", c) for c in left), "")
+                    live = guard.feed("live", suffix) + "".join(t for _, t in guard.finish())
+                    self.assertEqual(live, expected)
+
+    def assert_path_projection(self, text, expected):
+        guard = RoomRedactor(self.launch)
+        self.assertEqual(guard.final_text(text), expected)
+        self.assertEqual("".join(guard.fragments(list(text))), expected)
+        updates = (("text", i, c) for i, c in enumerate(text))
+        self.assertEqual("".join(t for _, _, t in guard.ordered(updates, final=True)), expected)
+        records = [dict(type="event_msg", payload=dict(type="agent_message", message=t))
+                   for t in (text[:-2], text[-2:])]
+        data = b"\n".join(json.dumps(row).encode() for row in records)
+        saved = _safe_transcript(data, guard)
+        self.assertEqual("".join(json.loads(line)["payload"]["message"] for line in saved.splitlines()), expected)
+
+    def test_private_paths_preserve_adjacent_unicode_and_mask_unicode_parents(self):
+        name = "a" * 32 + ".token"
+        windows = str(PureWindowsPath("C:/", "Users", "张三", ".hyperade-private", "room", name))
+        self.assert_path_projection("路径是/tmp/.hyperade-private目录", "路径是[REDACTED]目录")
+        self.assert_path_projection("文件" + name + "吗", "文件[REDACTED]吗")
+        self.assert_path_projection("检查" + windows + "完成", "检查[REDACTED]完成")
+
+    def test_seat_filename_requires_a_real_left_boundary(self):
+        name = "a" * 32 + ".token"
+        self.assert_path_projection(name, "[REDACTED]")
+        self.assert_path_projection('("/tmp/' + name + '")', '("[REDACTED]")')
+        for separator in ("/", "%2F", "%5c"):
+            self.assert_path_projection("file" + separator + name, "file[REDACTED]")
+        for prefix in ("https://example.org/assets/report-", "report-", "file_", "v", "x.", "7"):
+            with self.subTest(prefix=prefix):
+                self.assert_path_projection(prefix + name, prefix + name)
+
+    def test_jsonl_only_real_user_messages_separate_assistant_fragments(self):
+        def record(role, *blocks):
+            return json.dumps(dict(type=role, message=dict(role=role, content=blocks))).encode() + b"\r\n"
+
+        tool = dict(type="tool_result", tool_use_id="t", content="ok")
+        url = "https://example.org/assets/"
+        for left, right in ((url + "a" * 32 + ".token", "s.json"), (url + ".hyperade-private", "-guide?q=answer")):
+            with self.subTest(left=left):
+                data = (record("assistant", dict(type="text", text=left)) + record("user", tool)
+                        + record("assistant", dict(type="text", text=right)))
+                self.assertEqual(_safe_transcript(data, RoomRedactor(self.launch)), data)
+
+        before = record("assistant", dict(type="text", text="Check /src/user.py"))
+        private = dict(type="text", text="/old/.hyperade-private/room/" + "b" * 32 + ".token answer")
+        for tail in (record("user", private),
+                     record("user", tool, dict(type="text", text="next")) + record("assistant", private)):
+            with self.subTest(tail=tail):
+                saved = _safe_transcript(before + tail, RoomRedactor(self.launch))
+                self.assertTrue(saved.startswith(before))
+                last = json.loads(saved.splitlines()[-1])
+                self.assertEqual(last["message"]["content"][0]["text"], "[REDACTED] answer")
+
+    def test_jsonl_flat_roles_do_not_share_a_path(self):
+        user = json.dumps(dict(role="user", content="Check /src/user.py")).encode() + b"\r\n"
+        reply = dict(role="assistant", content="/old/.hyperade-private/room/" + "c" * 32 + ".token answer")
+        saved = _safe_transcript(user + json.dumps(reply).encode(), RoomRedactor(self.launch))
+        self.assertTrue(saved.startswith(user))
+        self.assertEqual(json.loads(saved.splitlines()[-1])["content"], "[REDACTED] answer")
+
+    def test_jsonl_user_message_isolates_unrelated_paths(self):
+        def record(text, kind="agent_message"):
+            return json.dumps(dict(type="event_msg", payload=dict(type=kind, message=text))).encode() + b"\r\n"
+
+        prior = record("Check /src/user.py") + record("go", "user_message")
+        old = str(self.root / ".hyperade-private" / "room" / ("f" * 32 + ".token"))
+        saved = _safe_transcript(prior + record(old + " answer"), RoomRedactor(self.launch))
+        self.assertTrue(saved.startswith(prior))
+        self.assertEqual(json.loads(saved.splitlines()[-1])["payload"]["message"], "[REDACTED] answer")
+        line = "Check /src/user.py "
+        self.assertEqual(RoomRedactor(self.launch).final_text(line + old), line + "[REDACTED]")
+
+    def test_jsonl_event_messages_scan_across_records_and_preserve_plain_lines(self):
+        guard = RoomRedactor(self.launch)
+
+        def record(text, kind="agent_message"):
+            payload = dict(type=kind, message=text, summary="separate metadata")
+            return json.dumps(dict(type="event_msg", payload=payload)).encode() + b"\r\n"
+
+        plain = (record("user") + record("answer /src/user.py https://example.org/docs/.hyperade-private")
+                 + record("-guide?q=answer"))
+        self.assertEqual(_safe_transcript(plain, guard), plain)
+        other = record("other", "user_message")
+        for value in (self.token.swapcase(), self.launch.token_file, ".hyperade-private/room/" + "3" * 32 + ".token"):
+            with self.subTest(value=value):
+                cut = len(value) // 2
+                data = record("user " + value[:cut]) + other + record(value[cut:] + " answer") + plain
+                saved = _safe_transcript(data, guard)
+                self.assertTrue(saved.endswith(plain))
+                self.assertIn(other, saved)
+                messages = [json.loads(line)["payload"]["message"] for line in saved.splitlines()]
+                self.assertEqual(messages[:3], ["user [REDACTED]", "other", " answer"])
+                data = other.join((record("user " + value[:cut]), record(value[cut:-2]), record(value[-2:] + " answer")))
+                saved = _safe_transcript(data, guard)
+                self.assertEqual([json.loads(line)["payload"]["message"] for line in saved.splitlines()],
+                                 ["user [REDACTED]", "other", "", "other", " answer"])
+        metadata = dict(type="event_msg", payload=dict(type="agent_message", message="answer", misc=[self.token]))
+        saved = _safe_transcript(json.dumps(metadata).encode(), guard)
+        self.assertEqual(json.loads(saved)["payload"]["misc"], ["[REDACTED]"])
 
     def test_unconfirmed_exit_pins_private_state_without_harvesting(self):
         homes = RoomHomes()

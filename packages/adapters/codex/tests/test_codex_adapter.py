@@ -390,6 +390,26 @@ class CodexTests(AdapterContractMixin, unittest.TestCase):
             self.assertEqual("".join(e.payload["delta"] for e in events
                                      if e.type == "turn.delta" and e.payload.get("itemId") == key), expected)
 
+    def test_room_tool_does_not_terminate_a_url_in_live_events_or_cache(self):
+        delta = "item/agentMessage/delta"
+        tool = dict(type="commandExecution", id="cmd", command="pwd", status="completed")
+        for left, right in (("https://example.org/docs/.hyperade-private", "-guide?q=answer"),
+                            ("https://example.org/assets/" + "a" * 32 + ".token", "s.json")):
+            with self.subTest(left=left):
+                detail, events = self.room_reply([
+                    (delta, dict(itemId="one", delta=left)),
+                    ("item/completed", dict(item=tool)),
+                    (delta, dict(itemId="two", delta=right)),
+                ])
+                reply = detail["messages"][-1]
+                self.assertEqual(reply["text"], left + right)
+                self.assertEqual([(b["kind"], b.get("text")) for b in reply["blocks"]],
+                                 [("text", left), ("tool_call", None), ("text", right)])
+                self.assertEqual("".join(e.payload["delta"] for e in events if e.type == "turn.delta"), left + right)
+                self.assertEqual("".join(e.payload["block"]["text"] for e in events
+                                         if e.type == "turn.block" and e.payload["block"]["kind"] == "text"),
+                                 left + right)
+
     def test_room_immediate_receipt_and_stream_to_final_share_one_scanner(self):
         launch = self.room_launch()
         adapter = self.make_adapter()
@@ -552,6 +572,57 @@ class CodexTests(AdapterContractMixin, unittest.TestCase):
                         self.assertEqual(detail["preview"], "[REDACTED]")
                         self.assertNotIn(".hyperade-private", repr(detail))
                         self.assertNotIn(Path(path).name, repr(detail))
+
+    def test_room_live_third_turn_masks_retired_and_relative_paths_before_terminal(self):
+        adapter = self.make_adapter()
+        first = self.room_launch()
+        tid = adapter.start_turn(TurnRequest("first", room_mcp=first))["thread_id"]
+        adapter.start_turn(TurnRequest("second", thread_id=tid, room_mcp=self.room_launch()))
+        cursor = adapter.events.latest_seq()
+        relative = ".hyperade-private/room/" + "aB" * 16 + ".token"
+        plain = "user /src/answer.py https://example.org/user?q=answer!"
+        old = first.token_file
+        chunks = ["echo " + old[:5], old[5:-4], old[-4:] + " ", relative[:6], relative[6:-2], relative[-2:] + " " + plain]
+        self.fake.notifications = [("item/agentMessage/delta", dict(itemId="m", delta=t)) for t in chunks]
+        self.fake.hold, self.fake.delta = True, ""
+        adapter.start_turn(TurnRequest("third", thread_id=tid, room_mcp=self.room_launch()))
+        conn, turn = adapter.active[tid]
+        events = list(islice(adapter.stream_events(since_seq=cursor), adapter.events.latest_seq() - cursor))
+        self.assertNotIn("turn.completed", [e.type for e in events])
+        expected = "echo [REDACTED] [REDACTED] " + plain
+        self.assertEqual("".join(e.payload["delta"] for e in events if e.type == "turn.delta"), expected)
+        self.assertEqual("".join(e.payload["block"]["text"] for e in events if e.type == "turn.block"), expected)
+        adapter._message(conn, dict(method="turn/completed", params=dict(
+            threadId=tid, turn=dict(id=turn, status="completed"))))
+        self.assertEqual(adapter.get_thread(tid)["messages"][-1]["text"], expected)
+
+    def test_room_history_does_not_rescan_the_end_of_a_url_fragment(self):
+        adapter = self.make_adapter()
+        self.fake.hold, self.fake.delta = True, ""
+        tid = adapter.start_turn(TurnRequest("go", room_mcp=self.room_launch()))["thread_id"]
+        conn, turn = adapter.active[tid]
+        left, right = "user https://example.org/docs/.hyperade-private", "-guide?q=answer"
+        self.fake.history = [dict(type="agentMessage", id="a", text=left), dict(type="agentMessage", id="b", text=right)]
+        self.fake.threads[tid].update(turns=[dict(items=self.fake.history)])
+        call = conn.call
+
+        def fallback(method, params, **options):
+            if method == "thread/turns/list":
+                raise AdapterError(400, "unsupported", "legacy")
+            return call(method, params, **options)
+
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy), patch.object(conn, "call", side_effect=fallback if legacy else call):
+                reply = next(m for m in adapter.get_thread(tid)["messages"] if m["role"] == "assistant")
+                self.assertEqual(reply["text"], left + right + ("" if legacy else "Hi"))
+        self.fake.history.insert(1, dict(type="commandExecution", id="cmd", command="pwd", status="completed"))
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy), patch.object(conn, "call", side_effect=fallback if legacy else call):
+                reply = next(m for m in adapter.get_thread(tid)["messages"] if m["role"] == "assistant")
+                self.assertEqual([b["text"] for b in reply["blocks"] if b["kind"] == "text"],
+                                 [left, right + ("" if legacy else "Hi")])
+        adapter._message(conn, dict(method="turn/completed", params=dict(
+            threadId=tid, turn=dict(id=turn, status="completed"))))
 
     def test_room_final_snapshot_inserts_missing_middle_before_cache_and_terminal(self):
         for parts, expected in ((["do ", "not ", "ship"], "do not ship"),

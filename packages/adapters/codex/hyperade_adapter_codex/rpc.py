@@ -13,7 +13,7 @@ from hyperade_adapter_base import AdapterError, strict_json_loads
 from hyperade_adapter_base.probe import wait_probe
 from hyperade_adapter_base.process import start_process_group, terminate_process, windows_command
 
-from ._projection import join_room_history
+from ._projection import room_history_channels
 
 MAX_LINE = 4 << 20
 FLAGS = ("--enable", "default_mode_request_user_input",
@@ -141,8 +141,8 @@ class RpcConnection:
         if self.room:
             if method == "turn/start" and "result" in reply:
                 return self.room.turn_fields(reply["result"])
-            join_room_history(method, reply.get("result"), self.room.guard)
-            reply, _ = self.room.guard.message(reply)
+            channels = room_history_channels(method, reply.get("result"))
+            reply, _ = self.room.guard.message(reply, channels=channels)
         if "error" not in reply:
             return reply["result"]
         error = reply["error"]
