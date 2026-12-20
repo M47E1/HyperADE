@@ -202,7 +202,7 @@ class SetupOnboardingTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 store.save(invalid)
         conflicts = [dict(CUSTOM, id=aid, command="legacy-" + aid, args=["--acp", aid])
-                     for aid in ("goose", "auggie", "cline", "copilot")]
+                     for aid in ("goose", "auggie", "cline", "copilot", "claude-acp")]
         public = [dict(id=r["id"], display_name="Extra", command=r["command"], source="setup") for r in conflicts]
         raw = json.dumps(dict(custom_acp=[*conflicts, CUSTOM], host_node={"port": 19090})).encode()
         write_private(store.legacy_path, raw)

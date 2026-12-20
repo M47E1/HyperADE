@@ -191,6 +191,7 @@ GOLDENS = {
         "room": (ROOM, dict(ROOM, title="Review", mode="independent", status="deleted", lead_seat_id="s",
                             phase="synthesizing", epoch=2, max_turns=60, updated_at=3.5, deleted_at=3.5)),
         "roomSeat": (SEAT, dict(SEAT, worktree_branch="hyperade/test", worktree_task_id="t", thread_id="th",
+                                execution_policy="read_only", policy_enforcement="enforced",
                                 permission_tier="plan", status="busy", is_starter=True, last_activity_at=2.5)),
         "roomTask": (TASK, dict(TASK, description="Check", kind="review", status="done", owner_seat_id="s",
                                 needs=["prev"], result_summary="OK", updated_at=3)),

@@ -16,6 +16,7 @@ from time import time
 
 from . import inbox
 from .artifacts import strip_artifacts
+from .tasks import EXECUTION_POLICIES, POLICY_ENFORCEMENTS
 
 NICKNAMES = (
     "atlas", "beacon", "cedar", "delta", "ember", "flint", "grove", "harbor", "iris",
@@ -115,6 +116,13 @@ def permission_enforcement(adapter_capabilities_or_id, tier):
             or meta.get("is_remote") or meta.get("is_local_embedded") is False
             or (meta.get("id", meta.get("adapter_id")) == "agy-acp" and caps.get("approvals") is False)):
         return "prompt_only"
+    support = meta.get("policy_support", caps.get("policy_support", _UNCHANGED))
+    if support is not _UNCHANGED:
+        if not isinstance(support, dict):
+            return "prompt_only"
+        policy = {"plan": "read_only", "auto_edit": "workspace_auto", "ask": "default"}.get(tier, tier)
+        level = support.get(tier, support.get(policy))
+        return level if level in POLICY_ENFORCEMENTS else "prompt_only"
     if meta.get(f"{tier}_mode") == "enforced" or caps.get(f"{tier}_enforced") is True:
         return "enforced"
     return "prompt_only"
@@ -283,20 +291,32 @@ def list_seats(db, room_id):
     return [_seat(row) for row in db.execute("SELECT * FROM room_seats WHERE room_id=? ORDER BY rowid", (room_id,))]
 
 
+def _seat_policy(policy, enforcement, local, owner):
+    if policy is not None and policy not in EXECUTION_POLICIES:
+        raise InvalidRoomInput("Invalid execution policy")
+    if enforcement is not None and enforcement not in POLICY_ENFORCEMENTS:
+        raise InvalidRoomInput("Invalid policy enforcement")
+    if policy == "full_access":
+        require_permission_allowed(policy, is_local_embedded=local, is_loopback_owner=owner)
+    return dict(execution_policy=policy or "default", policy_enforcement=enforcement or "prompt_only")
+
+
 def add_seat(db, room_id, *, node_id, adapter_id, workspace_id, nickname=None, permission_tier="ask",
+             execution_policy=None, policy_enforcement=None,
              is_starter=False, thread_id=None, now=None, is_local_embedded=False, is_loopback_owner=False):
     _write_room(db, room_id)
     require_permission_allowed(permission_tier, is_local_embedded=is_local_embedded, is_loopback_owner=is_loopback_owner)
     if type(is_starter) is not bool:
         raise InvalidRoomInput("Invalid starter flag")
+    audit = _seat_policy(execution_policy, policy_enforcement, is_local_embedded, is_loopback_owner)
     now = _now(now)
     seat_id = secrets.token_hex(12)
     db.execute("""INSERT INTO room_seats(id, room_id, nickname, node_id, adapter_id, workspace_id,
-                    permission_tier, is_starter, thread_id, last_activity_at)
-                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    permission_tier, is_starter, thread_id, last_activity_at, execution_policy, policy_enforcement)
+                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                (seat_id, room_id, _nickname(db, room_id, nickname), _identity(node_id, _NODE_ID),
                 _identity(adapter_id, _NODE_ID), _identity(workspace_id), permission_tier, is_starter,
-                _optional_id(thread_id), now))
+                _optional_id(thread_id), now, audit["execution_policy"], audit["policy_enforcement"]))
     db.execute("UPDATE rooms SET lead_seat_id=coalesce(lead_seat_id, ?), updated_at=? WHERE id=?",
                (seat_id, now, room_id))
     return get_seat(db, room_id, seat_id)
@@ -396,18 +416,24 @@ def seat_remove(db, room_id, seat_id, *, expected_seat_epoch=None, now=None, can
 
 def seat_rebind(db, room_id, seat_id, *, node_id, adapter_id, workspace_id, thread_id=None,
                 worktree_branch=None, worktree_task_id=None, expected_seat_epoch=None, now=None,
+                execution_policy=None, policy_enforcement=None,
                 permission_tier=None, is_local_embedded=False, is_loopback_owner=False, cancelled_decision_ids=None):
     """Check both the old privilege and the requested tier against the destination; never inherit either."""
     seat = _write_seat(db, room_id, seat_id, expected_seat_epoch)
     for tier in (seat["permission_tier"], permission_tier):
         if tier is not None:
             require_permission_allowed(tier, is_local_embedded=is_local_embedded, is_loopback_owner=is_loopback_owner)
+    if execution_policy == "full_access":
+        raise InvalidRoomInput("Rebinding resets the permission tier to ask")
+    if execution_policy is None:
+        policy_enforcement = None
     return _retire_binding(
         db, seat, now, cancelled_decision_ids,
         node_id=_identity(node_id, _NODE_ID), adapter_id=_identity(adapter_id, _NODE_ID),
         workspace_id=_identity(workspace_id), thread_id=_optional_id(thread_id),
         worktree_branch=_optional_id(worktree_branch), worktree_task_id=_optional_id(worktree_task_id),
         permission_tier="ask", status="dormant" if seat["status"] == "dormant" else "idle",
+        **_seat_policy(execution_policy, policy_enforcement, is_local_embedded, is_loopback_owner),
     )
 
 
@@ -420,10 +446,12 @@ def seat_afresh(db, room_id, seat_id, *, expected_seat_epoch=None, now=None,
 
 
 def seat_set_permission(db, room_id, seat_id, permission_tier, *, expected_seat_epoch=None, now=None,
+                        execution_policy=None, policy_enforcement=None,
                         is_local_embedded=False, is_loopback_owner=False):
     seat = _write_seat(db, room_id, seat_id, expected_seat_epoch)
     require_permission_allowed(permission_tier, is_local_embedded=is_local_embedded, is_loopback_owner=is_loopback_owner)
-    return _change_seat(db, seat, now, permission_tier=permission_tier)
+    return _change_seat(db, seat, now, permission_tier=permission_tier,
+                        **_seat_policy(execution_policy, policy_enforcement, is_local_embedded, is_loopback_owner))
 
 
 def seat_touch_activity(db, room_id, seat_id, *, status=_UNCHANGED, thread_id=_UNCHANGED,

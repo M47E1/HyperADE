@@ -1,5 +1,6 @@
 import json
-from pathlib import PurePosixPath, PureWindowsPath
+import os
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import stat
 import threading
 import unittest
@@ -11,9 +12,11 @@ from unittest.mock import patch
 
 from hyperade_adapter_base import (
     CAPABILITY_KEYS, AdapterContractMixin, AdapterError, EventHub,
+    EXECUTION_POLICIES, POLICY_ENFORCEMENTS, WORKTREE_ENV_KEYS,
     IdempotencyLedger, TurnRequest, normalize_turn_request, strict_json_loads,
 )
 from hyperade_adapter_base.blocks import TurnBlocks, redact
+from hyperade_adapter_base.process import launch_turn
 from hyperade_adapter_base import workspaces
 
 
@@ -471,6 +474,50 @@ class LedgerTests(unittest.TestCase):
 
 
 class JsonAndRequestTests(unittest.TestCase):
+    def test_execution_policy_contract(self):
+        fixtures = Path(__file__).resolve().parents[3] / "protocol" / "fixtures"
+        spec = json.loads((fixtures / "execution_policy.json").read_bytes())
+        runtime = json.loads((fixtures / "worktree_runtime.json").read_bytes())
+        self.assertEqual(tuple(spec["policies"]), EXECUTION_POLICIES)
+        self.assertEqual(tuple(spec["enforcement_levels"]), POLICY_ENFORCEMENTS)
+        self.assertEqual(tuple(runtime["env_vars"]), WORKTREE_ENV_KEYS)
+        self.assertEqual(normalize_turn_request({"prompt": "go"}).execution_policy, "default")
+        for policy in EXECUTION_POLICIES:
+            req = normalize_turn_request(dict(prompt="go", execution_policy=policy))
+            self.assertEqual(req.execution_policy, policy)
+        for value in (None, "", "plan", False, []):
+            with self.assertRaises(AdapterError) as error:
+                normalize_turn_request(dict(prompt="go", execution_policy=value))
+            self.assertEqual((error.exception.status, error.exception.code, str(error.exception)),
+                             (400, "unsupported_policy", "Unsupported execution policy"))
+
+    def test_local_worktree_environment(self):
+        key = WORKTREE_ENV_KEYS[0]
+        env = ((key, "task"),)
+        req = normalize_turn_request({"prompt": "go"}, worktree_env=env)
+        self.assertEqual(normalize_turn_request(req).worktree_env, env)
+        self.assertNotIn("worktree_env", repr(req))
+        for value in (None, (), env):
+            with self.assertRaises(AdapterError):
+                normalize_turn_request(dict(prompt="go", worktree_env=value))
+        for invalid in (env + env, (("PATH", "x"),), ((key,),), ((key, ""),), ((key, "a\n"),), ((key, 1),)):
+            with self.assertRaises(AdapterError):
+                TurnRequest("go", worktree_env=invalid)
+        with self.assertRaises(AdapterError):
+            normalize_turn_request(req, worktree_env=env)
+
+    @patch("hyperade_adapter_base.process.start_process_group")
+    def test_launch_extra_env_is_per_child(self, start):
+        key = WORKTREE_ENV_KEYS[2]
+        room = SimpleNamespace(env={"ROOM": "1"}, configure=lambda _: [])
+        with patch.object(os, "environ", {key: "old", "BASE": "1"}):
+            launch_turn(None, ["cli"], ".", extra_env=((key, "19010"),))
+            self.assertEqual(start.call_args.kwargs["env"], {"BASE": "1", key: "19010"})
+            launch_turn(None, ["cli"], ".", room, {key: "19020"})
+            self.assertEqual(start.call_args.kwargs["env"], {"ROOM": "1", key: "19020"})
+            self.assertEqual(room.env, {"ROOM": "1"})
+            self.assertEqual(os.environ[key], "old")
+
     def test_unicode_scalar_values_in_nested_strings_and_keys(self):
         emoji = "\U0001f680"
         value = {"items": [{emoji: emoji}]}

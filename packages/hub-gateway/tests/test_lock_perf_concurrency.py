@@ -586,6 +586,16 @@ class RemoteTests(TransportFixture):
                 self.assertEqual(again["status"], "needs_reconcile")
                 send.assert_called_once()
 
+    def test_remote_policy_errors_preserve_only_the_code(self):
+        from hyperade_protocol import POLICY_ERRORS
+
+        client = self.client()
+        for code, spec in POLICY_ERRORS.items():
+            response = reply({"error": code, "detail": "private"}, spec["status"])
+            with patch("hyperade_node_agent.server.dispatch", return_value=response):
+                result = self.post(client, PREFIX + "/agents/codex/turns", {"prompt": "go"}, spec["status"])
+                self.assertEqual(result, {"error": code})
+
     def test_remote_error_filters_non_boolean_execution_flags(self):
         client = self.client()
         target = PREFIX + "/agents/codex/threads/t/approve"

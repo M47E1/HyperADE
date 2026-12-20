@@ -56,7 +56,9 @@ MEDIA_LIMIT = 25 << 20
 LEGACY_ADAPTERS = {"codex", "agy-acp", "claude-code"}
 # Pairing stored the full built-in list as the discovery default, not a restriction.
 V05_ADAPTERS = LEGACY_ADAPTERS | {"opencode", "gemini-cli", "kimi-code", "qwen-code", "pi-rpc", "dsh"}
+V10_ADAPTERS = V05_ADAPTERS | {"goose", "auggie", "cline", "copilot"}
 _PUBLIC_ERRORS = ("not_found", "auth_required", "conflict", "invalid_request", "unsupported",
+                  "owner_loopback_required", "worktree_required_for_auto", "unsupported_policy",
                   "session_not_found", "thread_not_found", "adapter_retired", "unconfirmed_receipt",
                   "thread_busy", "stale_turn_seq", "git_read_failed", "unsafe_executable", "acp_probe_failed",
                   "agent_config_write_failed", "adapter_busy", "workspace_registry_full",
@@ -87,7 +89,7 @@ def reply(data, status=200):
 
 def adapter_allowlist(adapters):
     configured = set(adapters)
-    return None if configured in (LEGACY_ADAPTERS, V05_ADAPTERS, set(ADAPTER_IDS)) else configured
+    return None if configured in (LEGACY_ADAPTERS, V05_ADAPTERS, V10_ADAPTERS, set(ADAPTER_IDS)) else configured
 
 
 def _bounded(response, limit):

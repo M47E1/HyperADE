@@ -24,8 +24,20 @@ export const ROUTE_PREFIXES = {
 
 export const ADAPTER_IDS = [
   "codex", "agy-acp", "claude-code", "opencode", "gemini-cli", "kimi-code", "qwen-code", "pi-rpc", "dsh",
-  "goose", "auggie", "cline", "copilot"
+  "goose", "auggie", "cline", "copilot", "claude-acp"
 ] as const;
+export const EXECUTION_POLICIES = ["default", "read_only", "workspace_auto", "full_access"] as const;
+export const POLICY_ENFORCEMENTS = ["enforced", "prompt_only", "unsupported"] as const;
+export const POLICY_ERRORS = {
+  "owner_loopback_required": {"status": 403, "code": "owner_loopback_required"},
+  "worktree_required_for_auto": {"status": 400, "code": "worktree_required_for_auto"},
+  "unsupported_policy": {"status": 400, "code": "unsupported_policy"}
+} as const;
+export const WORKTREE_SLOT_MIN = 1;
+export const WORKTREE_SLOT_MAX = 64;
+export const WORKTREE_PORT_BASE = 19000;
+export const WORKTREE_PORT_STRIDE = 10;
+export const WORKTREE_ENV_KEYS = ["HYPERADE_WORKTREE_ID", "HYPERADE_WORKTREE_SLOT", "HYPERADE_PORT_BASE"] as const;
 export const NODE_KINDS = ["host", "ephemeral", "endpoint"] as const;
 export const NODE_TRANSPORTS = ["loopback", "lan", "tailscale", "reverse_tunnel", "ssh"] as const;
 export const SLOT_NODE_KINDS = ["host", "ephemeral", "endpoint", "all"] as const;
@@ -68,6 +80,9 @@ export const MAX_TOOL_OUTPUT_BYTES = 65_536;
 export const MAX_BLOCKS_BYTES = 262_144;
 
 export type BuiltinAdapterId = typeof ADAPTER_IDS[number];
+export type ExecutionPolicy = typeof EXECUTION_POLICIES[number];
+export type PolicyEnforcement = typeof POLICY_ENFORCEMENTS[number];
+export type PolicySupport = Record<ExecutionPolicy, PolicyEnforcement>;
 export type AdapterId = string;
 export type EventType = typeof EVENT_TYPES[number];
 export type IngressMode = "tailscale-direct" | "cloudflare-access";
@@ -135,6 +150,7 @@ export type NodeConfig = {
 export type NodesRegistry = { schema: 1; hub: HubConfig; nodes: NodeConfig[] };
 export type TurnRequest = {
   prompt: string;
+  execution_policy?: ExecutionPolicy;
   thread_id?: string;
   workspace_id?: string;
   model?: string;

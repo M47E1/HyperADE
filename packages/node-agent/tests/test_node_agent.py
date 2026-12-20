@@ -91,6 +91,22 @@ class DummyAdapter:
 
 
 class NodeAgentTest(unittest.TestCase):
+    def test_policy_gate_precedes_checkpoint(self):
+        self.adapter.policy_support = {"read_only": "enforced", "workspace_auto": "prompt_only",
+                                       "full_access": "unsupported"}
+        app = NodeApp(data_dir=self.root, adapters={"codex": self.adapter})
+        self.addCleanup(app.close)
+        request = {"prompt": "go", "execution_policy": "full_access"}
+        with patch.object(app, "_start_checkpoint") as checkpoint:
+            for meta in (app.adapter_metadata("codex"), {}, {"policy_support": {}}, {"policy_support": True}):
+                with patch.object(app, "adapter_metadata", return_value=meta), self.assertRaises(AdapterError) as error:
+                    app.start_turn("codex", request)
+                self.assertEqual((error.exception.status, error.exception.code), (400, "unsupported_policy"))
+            checkpoint.assert_not_called()
+        for policy in ("default", "read_only", "workspace_auto"):
+            app.start_turn("codex", dict(request, execution_policy=policy))
+            self.assertEqual(self.adapter.calls[-1].execution_policy, policy)
+
     def test_owning_server_rejects_duplicate_bind(self):
         with NodeServer(Mock(), "127.0.0.1", 0, owns_app=True) as primary:
             with self.assertRaises(OSError), NodeServer(Mock(), *primary.server_address, owns_app=True):

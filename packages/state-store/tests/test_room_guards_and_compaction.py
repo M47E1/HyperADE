@@ -34,15 +34,21 @@ class SnapshotMigrationTests(unittest.TestCase):
                 self.assertEqual(db.execute("SELECT max(version) FROM schema_version").fetchone()[0], 12)
                 self.assertFalse(db.execute("SELECT 1 FROM sqlite_master WHERE name='room_stream_snapshots'").fetchone())
                 rooms.create_room(db, "Upgrade", "divide", room_id=ROOM)
-                seats = [rooms.add_seat(db, ROOM, **TARGET) for _ in range(2)]
+                db.executemany("""INSERT INTO room_seats(id, room_id, nickname, node_id, adapter_id, workspace_id, thread_id)
+                                  VALUES (?, ?, ?, 'local', 'codex', 'ws', 'shared')""",
+                               [(name, ROOM, name) for name in ("atlas", "beacon")])
+                seats = rooms.list_seats(db, ROOM)
                 room = rooms.get_room(db, ROOM)
-                events.append(db, frame("turn.started", turn_id="one"))
+                db.execute("""INSERT INTO events(ts, node_id, adapter_id, thread_id, type, payload_json)
+                              VALUES (1, 'local', 'codex', 'shared', 'turn.started', ?)""",
+                           (json.dumps(frame("turn.started", turn_id="one")),))
             for first in (True, False):
                 with closing(StateStore(folder)) as store, store.transaction() as db:
                     self.assertEqual([r[0] for r in db.execute("SELECT version FROM schema_version ORDER BY version")],
                                      list(range(1, len(store_db._MIGRATIONS) + 1)))
                     self.assertEqual(rooms.get_room(db, ROOM), room)
-                    self.assertEqual(rooms.list_seats(db, ROOM), seats)
+                    self.assertEqual(rooms.list_seats(db, ROOM), [
+                        dict(s, execution_policy="default", policy_enforcement="prompt_only") for s in seats])
                     if first:
                         for seat in seats:
                             rooms.observe_event(db, seat, frame(turn_id="one", delta="abc"), 2)
@@ -141,6 +147,36 @@ class RoomGuards(unittest.TestCase):
                      {"id": "agy-acp", "capabilities": dict(caps, approvals=False)},
                      {"is_remote": True, "capabilities": caps}):
             self.assertEqual(rooms.permission_enforcement(meta, "read_only"), "prompt_only")
+
+    def test_policy_support_respects_local_guards(self):
+        for tier, policy in (("plan", "read_only"), ("read_only", "read_only"), ("ask", "default"),
+                             ("auto_edit", "workspace_auto"), ("full_access", "full_access")):
+            meta = {"policy_support": {policy: "enforced"}}
+            self.assertEqual(rooms.permission_enforcement(meta, tier), "enforced")
+            self.assertEqual(rooms.permission_enforcement({"capabilities": meta}, tier), "enforced")
+            for flags in (dict(skip_permissions=True), dict(is_remote=True), dict(is_local_embedded=False),
+                          dict(id="agy-acp", capabilities={"approvals": False})):
+                self.assertEqual(rooms.permission_enforcement(meta | flags, tier), "prompt_only")
+        meta = dict(policy_support={"plan": "prompt_only", "read_only": "enforced"}, plan_enforced=True)
+        self.assertEqual(rooms.permission_enforcement(meta, "plan"), "prompt_only")
+        for support in ({}, None, {"plan": True}, {"default": "enforced"}):
+            self.assertEqual(rooms.permission_enforcement(dict(meta, policy_support=support), "plan"), "prompt_only")
+
+    def test_seat_policy_audit(self):
+        audit = dict(execution_policy="read_only", policy_enforcement="enforced")
+        with self.store.transaction() as db:
+            seat = rooms.add_seat(db, ROOM, **TARGET, **audit)
+            self.assertLessEqual(audit.items(), seat.items())
+            changed = rooms.seat_set_permission(db, ROOM, seat["id"], "auto_edit",
+                                                execution_policy="workspace_auto", policy_enforcement="prompt_only")
+            self.assertEqual((changed["execution_policy"], changed["policy_enforcement"]), ("workspace_auto", "prompt_only"))
+            rebound = rooms.seat_rebind(db, ROOM, seat["id"], **TARGET, **audit)
+            self.assertLessEqual(audit.items(), rebound.items())
+            reset = rooms.seat_rebind(db, ROOM, seat["id"], **TARGET, policy_enforcement="enforced")
+            self.assertEqual((reset["execution_policy"], reset["policy_enforcement"]), ("default", "prompt_only"))
+            with self.assertRaises(rooms.InvalidRoomInput):
+                rooms.seat_rebind(db, ROOM, seat["id"], **TARGET, **OWNER, execution_policy="full_access")
+            self.assert_local_only(rooms.add_seat, db, ROOM, **TARGET, execution_policy="full_access")
 
     def test_mandatory_decisions_are_pending_even_at_full_access(self):
         with self.store.transaction() as db:

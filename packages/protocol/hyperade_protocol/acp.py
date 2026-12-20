@@ -7,7 +7,7 @@ from .constants import ADAPTER_IDS
 from .validation import validate_adapter_id
 
 _RESERVED = frozenset(ADAPTER_IDS)
-_NEW_BUILTINS = frozenset(("goose", "auggie", "cline", "copilot"))
+_NEW_BUILTINS = frozenset(("goose", "auggie", "cline", "copilot", "claude-acp"))
 _ARG = re.compile(r"[\w.:/@+\[\]\\=-]+", re.ASCII)
 _COMMAND = re.compile(r"[\w.:/\\+@ -]+", re.ASCII)
 

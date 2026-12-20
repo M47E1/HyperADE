@@ -100,6 +100,7 @@ ZI_POLICY_AND_TEST_GLOBS = (
     "packages/git-diff/tests/test_git_diff.py",
     "packages/node-agent/tests/test_node_agent.py",
     "packages/ops-dx/tests/test_compliance.py",
+    "packages/protocol/fixtures/worktree_runtime.json",
     ".github/workflows/release.yml",
     "scripts/package-win.ps1",
 )

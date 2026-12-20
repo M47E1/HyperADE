@@ -4,7 +4,7 @@ from copy import deepcopy
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 import re
-from typing import Any, Iterator, Literal, Mapping, Protocol, TypedDict
+from typing import Any, Iterator, Literal, Mapping, Protocol, TypedDict, get_args
 
 EVENT_TYPES = (
     "thread.updated", "turn.started", "turn.delta", "turn.approval_required",
@@ -12,6 +12,11 @@ EVENT_TYPES = (
     "turn.block", "turn.metrics", "turn.checkpoint", "drop.clip_added", "drop.outbox_updated",
 )
 CAPABILITY_KEYS = ("steer", "approvals", "media", "models", "workspaces")
+ExecutionPolicy = Literal["default", "read_only", "workspace_auto", "full_access"]
+PolicyEnforcement = Literal["enforced", "prompt_only", "unsupported"]
+EXECUTION_POLICIES = get_args(ExecutionPolicy)
+POLICY_ENFORCEMENTS = get_args(PolicyEnforcement)
+WORKTREE_ENV_KEYS = ("HYPERADE_WORKTREE_ID", "HYPERADE_WORKTREE_SLOT", "HYPERADE_PORT_BASE")
 
 
 # Mirror the wire types without requiring the protocol package in standalone adapters.
@@ -162,9 +167,21 @@ class TurnRequest:
     request_id: str | None = None
     attachments: tuple[dict[str, Any], ...] = ()
     media_ids: tuple[str, ...] = ()
+    execution_policy: ExecutionPolicy = "default"
     room_mcp: RoomMcpLaunch | None = field(default=None, kw_only=True, repr=False)
+    worktree_env: tuple[tuple[str, str], ...] = field(default=(), kw_only=True, repr=False)
 
     def __post_init__(self):
+        if self.execution_policy is None:
+            object.__setattr__(self, "execution_policy", "default")
+        elif self.execution_policy not in EXECUTION_POLICIES:
+            raise AdapterError(400, "unsupported_policy", "Unsupported execution policy")
+        env = self.worktree_env
+        if (not isinstance(env, tuple) or any(
+                not isinstance(pair, tuple) or len(pair) != 2 or pair[0] not in WORKTREE_ENV_KEYS
+                or not isinstance(pair[1], str) or not pair[1] or not pair[1].isprintable()
+                for pair in env) or len(dict(env)) != len(env)):
+            raise AdapterError(400, "invalid_request", "Invalid worktree environment")
         if self.room_mcp is not None and type(self.room_mcp) is not RoomMcpLaunch:
             raise AdapterError(400, "invalid_request", "Invalid Room launch")
         if self.room_mcp and any(isinstance(v, str) and ROOM_TOKEN.search(v)
@@ -172,21 +189,27 @@ class TurnRequest:
             raise AdapterError(400, "invalid_request", "Invalid Room metadata")
 
 
-_TURN_FIELDS = tuple(f.name for f in fields(TurnRequest) if f.name != "room_mcp")
+_TURN_FIELDS = tuple(f.name for f in fields(TurnRequest) if f.name not in ("room_mcp", "worktree_env"))
 
 
-def normalize_turn_request(req: TurnRequest | Mapping[str, Any], *, room_mcp=None) -> TurnRequest:
+def normalize_turn_request(req: TurnRequest | Mapping[str, Any], *, room_mcp=None, worktree_env=None) -> TurnRequest:
     """Validate a request without stripping meaningful prompt whitespace."""
     if isinstance(req, TurnRequest):
         if req.room_mcp is not None:
             if room_mcp is not None:
                 raise AdapterError(400, "invalid_request", "Duplicate Room launch")
             room_mcp = req.room_mcp
+        if req.worktree_env:
+            if worktree_env is not None:
+                raise AdapterError(400, "invalid_request", "Duplicate worktree environment")
+            worktree_env = req.worktree_env
         data = {name: getattr(req, name) for name in _TURN_FIELDS}
     elif not isinstance(req, Mapping):
         raise AdapterError(400, "invalid_request", "Expected a turn request")
     else:
         data = dict(req)
+        if data.get("execution_policy", "default") is None:
+            raise AdapterError(400, "unsupported_policy", "Unsupported execution policy")
     if data.keys() - _TURN_FIELDS:
         raise AdapterError(400, "invalid_request", "Unexpected turn request field")
     prompt = data.get("prompt")
@@ -206,7 +229,7 @@ def normalize_turn_request(req: TurnRequest | Mapping[str, Any], *, room_mcp=Non
                    for item in media)):
         raise AdapterError(400, "invalid_request", "Expected up to eight plain media IDs")
     data["media_ids"] = tuple(media)
-    return TurnRequest(**data, room_mcp=room_mcp)
+    return TurnRequest(**data, room_mcp=room_mcp, worktree_env=() if worktree_env is None else worktree_env)
 
 
 @dataclass(frozen=True)

@@ -107,6 +107,7 @@ class SchemaTests(unittest.TestCase):
                 {"updated_at": float("inf")},
             )),
             ("roomSeat", validation.validate_room_seat, seat, (
+                {"execution_policy": "plan"}, {"policy_enforcement": None},
                 {"nickname": "Atlas"}, {"nickname": "a_b"}, {"permission_tier": "admin"}, {"is_starter": 1},
                 {"node_id": "bad/id"}, {"last_activity_at": False}, {"thread_id": []}, {"epoch": 0},
             )),
@@ -125,7 +126,8 @@ class SchemaTests(unittest.TestCase):
             with self.subTest(record=name):
                 self.assertFalse(shape["additionalProperties"])
                 self.assertEqual(set(shape["required"]), set(value))
-                self.assertEqual(set(shape["properties"]), set(value))
+                optional = {"execution_policy", "policy_enforcement"} if name == "roomSeat" else set()
+                self.assertEqual(set(shape["properties"]), set(value) | optional)
                 self.assertIs(validate(value), value)
                 self.assertEqual(validate(p.decode_json(p.encode_json(value))), value)
                 with self.assertRaises(ValueError):
@@ -161,7 +163,7 @@ class SchemaTests(unittest.TestCase):
         self.assertTrue(all(shape == {"type": "boolean"} for shape in caps["properties"].values()))
         self.assertEqual(p.ADAPTER_IDS, ("codex", "agy-acp", "claude-code", "opencode", "gemini-cli",
                                          "kimi-code", "qwen-code", "pi-rpc", "dsh",
-                                         "goose", "auggie", "cline", "copilot"))
+                                         "goose", "auggie", "cline", "copilot", "claude-acp"))
         self.assertEqual(get_args(p.BuiltinAdapterId), p.ADAPTER_IDS)
         self.assertIs(p.AdapterId, str)
         self.assertEqual(tuple(events["properties"]["type"]["enum"]), p.EVENT_TYPES)
@@ -230,6 +232,35 @@ class SchemaTests(unittest.TestCase):
         for invalid in ("12345", "1234567", "1234ab", "123456\n"):
             self.assertIsNone(re.fullmatch(code, invalid))
 
+    def test_policy_and_worktree_fixtures(self):
+        fixtures = PACKAGE / "fixtures"
+        spec = p.decode_json((fixtures / "execution_policy.json").read_bytes())
+        self.assertEqual(tuple(spec["policies"]), p.EXECUTION_POLICIES)
+        self.assertEqual(tuple(spec["enforcement_levels"]), p.POLICY_ENFORCEMENTS)
+        self.assertEqual(spec["error_codes"], p.POLICY_ERRORS)
+        props = schema("room")["$defs"]["roomSeat"]["properties"]
+        self.assertEqual(props["execution_policy"]["enum"], spec["policies"])
+        self.assertEqual(props["policy_enforcement"]["enum"], spec["enforcement_levels"])
+        adapters = spec["adapters"]
+        for adapter in adapters.values():
+            self.assertEqual(set(adapter["policy_support"]), set(p.EXECUTION_POLICIES))
+            for policy, level in adapter["policy_support"].items():
+                self.assertEqual(p.validate_execution_policy(policy), policy)
+                self.assertEqual(p.validate_policy_enforcement(level), level)
+        for aid in ("claude-acp", "agy-acp"):
+            self.assertIs(adapters[aid]["rpc"]["read_only"]["gateway_deny_writes"], True)
+        self.assertEqual(adapters["agy-acp"]["skip_permissions"]["read_only"], "prompt_only")
+        self.assertEqual(adapters["experimental_acp"]["policy_support"]["full_access"], "unsupported")
+        runtime = p.decode_json((fixtures / "worktree_runtime.json").read_bytes())
+        self.assertEqual(runtime["slot_range"], dict(min=p.WORKTREE_SLOT_MIN, max=p.WORKTREE_SLOT_MAX))
+        self.assertEqual(runtime["port_formula"], dict(base=p.WORKTREE_PORT_BASE, stride=p.WORKTREE_PORT_STRIDE))
+        self.assertEqual(tuple(runtime["env_vars"]), p.WORKTREE_ENV_KEYS)
+        for row in runtime["slot_vectors"]:
+            self.assertEqual(p.worktree_port_base(row["slot_id"]), row["port_base"])
+        for slot in (0, 65, True, 1.0):
+            with self.assertRaises(ValueError):
+                p.worktree_port_base(slot)
+
     def test_python_and_typescript_constants_agree(self):
         source = (PACKAGE / "ts" / "index.ts").read_text(encoding="utf-8")
         for name in (
@@ -237,6 +268,8 @@ class SchemaTests(unittest.TestCase):
             "DEFAULT_ALLOWED_CIDRS", "DEFAULT_ICON", "CHUNK_SIZE", "MAX_CHUNK",
             "MAX_FILE", "HEARTBEAT_INTERVAL", "DEFAULT_MAX_JSON_BYTES", "MAX_TOOL_OUTPUT_BYTES", "MAX_BLOCKS_BYTES",
             "NODE_KINDS", "NODE_TRANSPORTS", "SLOT_NODE_KINDS",
+            "EXECUTION_POLICIES", "POLICY_ENFORCEMENTS", "POLICY_ERRORS", "WORKTREE_ENV_KEYS",
+            "WORKTREE_SLOT_MIN", "WORKTREE_SLOT_MAX", "WORKTREE_PORT_BASE", "WORKTREE_PORT_STRIDE",
         ):
             with self.subTest(constant=name):
                 literal = re.search(rf"^export const {name} = (.*?)(?: as const)?;", source, re.M | re.S)
@@ -296,7 +329,7 @@ class ValidationTests(unittest.TestCase):
             row = dict(preset, id=aid)
             with self.subTest(aid=aid), self.assertRaises(ValueError):
                 validate_custom_acp([row])
-            if aid in ("goose", "auggie", "cline", "copilot"):
+            if aid in ("goose", "auggie", "cline", "copilot", "claude-acp"):
                 self.assertEqual(partition_stored_acp([row, preset], []), ([preset], [row]))
             else:
                 with self.assertRaises(ValueError):
@@ -528,10 +561,13 @@ class ValidationTests(unittest.TestCase):
 
     def test_turn_request_and_protocol_error(self):
         for value in ({"prompt": "Hello"}, {"prompt": "Continue", "thread_id": "thread-1", "expected_turn_seq": 0},
+                      {"prompt": "Review", "execution_policy": "read_only"},
                       {"prompt": "See files", "workspace_id": "ws", "model": "sonnet",
                        "effort": "medium", "request_id": "req", "media_ids": ["upload-test", "abcd"]}):
             self.assertEqual(p.validate_turn_request(value), value)
         for value in ({}, {"prompt": False}, {"prompt": " \t"}, {"prompt": "x", "thread_id": ""},
+                      {"prompt": "x", "execution_policy": "plan"}, {"prompt": "x", "execution_policy": None},
+                      {"prompt": "x", "worktree_env": {}},
                       {"prompt": "x", "extra": 1}, {"prompt": "x", "expected_turn_seq": True}, {"prompt": "x", "model": " "},
                       *({"prompt": "x", "media_ids": value} for value in
                         (["../bad"], ["a/b"], ["a\\b"], ["%2f"], ["a\n"], ["abcd"] * 9, "abcd", [5]))):

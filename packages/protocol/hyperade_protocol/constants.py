@@ -2,7 +2,7 @@
 
 from typing import get_args
 
-from .types import BuiltinAdapterId, ThreadOptionalEventType
+from .types import BuiltinAdapterId, ExecutionPolicy, PolicyEnforcement, ThreadOptionalEventType
 
 HEADERS = {
     "token": "X-HyperADE-Token",
@@ -31,6 +31,18 @@ WORKTREE_DELETE_PATH = r"/agents/[a-z0-9][a-z0-9_-]{0,31}/worktrees/[a-z0-9][a-z
 OUTBOX_DELETE_PATH = r"/drop/outbox/[0-9a-f]{32}"
 
 ADAPTER_IDS = get_args(BuiltinAdapterId)
+EXECUTION_POLICIES = get_args(ExecutionPolicy)
+POLICY_ENFORCEMENTS = get_args(PolicyEnforcement)
+POLICY_ERRORS = {
+    "owner_loopback_required": {"status": 403, "code": "owner_loopback_required"},
+    "worktree_required_for_auto": {"status": 400, "code": "worktree_required_for_auto"},
+    "unsupported_policy": {"status": 400, "code": "unsupported_policy"},
+}
+WORKTREE_SLOT_MIN = 1
+WORKTREE_SLOT_MAX = 64
+WORKTREE_PORT_BASE = 19000
+WORKTREE_PORT_STRIDE = 10
+WORKTREE_ENV_KEYS = ("HYPERADE_WORKTREE_ID", "HYPERADE_WORKTREE_SLOT", "HYPERADE_PORT_BASE")
 NODE_KINDS = ("host", "ephemeral", "endpoint")
 NODE_TRANSPORTS = ("loopback", "lan", "tailscale", "reverse_tunnel", "ssh")
 SLOT_NODE_KINDS = ("host", "ephemeral", "endpoint", "all")
@@ -75,3 +87,9 @@ MAX_CHUNK = 16 << 20
 MAX_FILE = 100 << 30
 HEARTBEAT_INTERVAL = 15
 DEFAULT_MAX_JSON_BYTES = 1 << 20
+
+
+def worktree_port_base(slot_id: int) -> int:
+    if type(slot_id) is not int or not WORKTREE_SLOT_MIN <= slot_id <= WORKTREE_SLOT_MAX:
+        raise ValueError("Invalid worktree slot")
+    return WORKTREE_PORT_BASE + slot_id * WORKTREE_PORT_STRIDE

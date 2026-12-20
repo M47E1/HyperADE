@@ -9,7 +9,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from hyperade_state_store import InvalidTransitionError, StateStore, events, push, tasks
+from hyperade_state_store import InvalidTransitionError, StateStore, events, push, tasks, worktrees
 from hyperade_state_store.db import add_clip, delete_clip, list_clips
 
 
@@ -56,7 +56,7 @@ class StoreTests(unittest.TestCase):
                 for name, value in (("journal_mode", "wal"), ("synchronous", 1), ("foreign_keys", 1),
                                     ("busy_timeout", 5000)):
                     self.assertEqual(db.execute("PRAGMA " + name).fetchone()[0], value)
-                self.assertEqual([row[0] for row in db.execute("SELECT version FROM schema_version")], list(range(1, 16)))
+                self.assertEqual([row[0] for row in db.execute("SELECT version FROM schema_version")], list(range(1, 17)))
             for suffix in ("", "-wal", "-shm"):
                 path = self.root / ("state.db" + suffix)
                 if os.name == "nt":
@@ -64,6 +64,70 @@ class StoreTests(unittest.TestCase):
                 else:
                     self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
             self.restart()
+
+    def test_v15_upgrade_and_policy_audit(self):
+        from contextlib import closing
+        from unittest.mock import patch
+        from hyperade_state_store import db as store_db, rooms
+
+        path = self.root / "v15"
+        with patch.object(store_db, "_MIGRATIONS", store_db._MIGRATIONS[:15]), closing(StateStore(path)) as old:
+            with old.transaction() as db:
+                task_id = tasks.create(db, *KEY)
+                rooms.create_room(db, "Existing", "divide", room_id="r")
+                db.execute("""INSERT INTO room_seats(id, room_id, nickname, node_id, adapter_id, workspace_id)
+                              VALUES ('s', 'r', 'atlas', 'local', 'codex', 'ws')""")
+                seat = rooms.get_seat(db, "r", "s")
+                self.assertNotIn("execution_policy", seat)
+        with closing(StateStore(path)) as store, store.transaction() as db:
+            self.assertEqual(db.execute("SELECT max(version) FROM schema_version").fetchone()[0], 16)
+            self.assertEqual(worktrees.list_slots(db), [])
+            self.assertEqual(rooms.get_seat(db, "r", seat["id"]),
+                             dict(seat, execution_policy="default", policy_enforcement="prompt_only"))
+            task, = tasks.list_tasks(db)
+            self.assertEqual((task["id"], task["execution_policy"], task["policy_enforcement"]),
+                             (task_id, "default", "prompt_only"))
+            tasks.start(db, KEY, dict(execution_policy="workspace_auto", policy_enforcement="enforced"))
+            tasks.observe(db, event("thread.updated", execution_policy=[], policy_enforcement="bad"))
+            task, = tasks.list_tasks(db)
+            self.assertEqual((task["execution_policy"], task["policy_enforcement"]), ("workspace_auto", "enforced"))
+
+    def test_policy_resets_only_for_a_new_turn(self):
+        with self.store.transaction() as db:
+            first = dict(turn_id="one", execution_policy="read_only", policy_enforcement="enforced")
+            tasks.start(db, KEY, first, explicit=True)
+            tasks.start(db, KEY, {"turn_id": "one"}, explicit=True)
+            tasks.observe(db, event("turn.started", turn_id="one"))
+            tasks.observe(db, event("turn.completed", turn_id="one"))
+            task, = tasks.list_tasks(db)
+            self.assertEqual((task["turn_count"], task["execution_policy"], task["policy_enforcement"]),
+                             (1, "read_only", "enforced"))
+            tasks.start(db, KEY, {"turn_id": "two"}, explicit=True)
+            task, = tasks.list_tasks(db)
+            self.assertEqual((task["turn_count"], task["execution_policy"], task["policy_enforcement"]),
+                             (2, "default", "prompt_only"))
+
+    def test_worktree_slots_are_global_and_reusable(self):
+        fixture = Path(__file__).resolve().parents[2] / "protocol" / "fixtures" / "worktree_runtime.json"
+        for vector in json.loads(fixture.read_bytes())["slot_vectors"]:
+            self.assertEqual(worktrees.port_base(vector["slot_id"]), vector["port_base"])
+        with self.store.transaction() as db:
+            first = worktrees.allocate_slot(db, "a", "task", linked_dirs=["target"], now=0)
+            self.assertTrue(db.in_transaction)
+            self.assertEqual((first["slot_id"], first["linked_dirs"], first["created_at"]), (1, ["target"], 0))
+            second = worktrees.allocate_slot(db, "b", "task")
+            self.assertEqual(second["port_base"], 19020)
+            self.assertEqual(worktrees.list_slots(db, "a"), [first])
+            self.assertEqual(worktrees.list_slots(db), [first, second])
+            for slot in range(3, 65):
+                self.assertEqual(worktrees.allocate_slot(db, "a", str(slot))["slot_id"], slot)
+            self.assertEqual(worktrees.allocate_slot(db, "a", "task"), first)
+            with self.assertRaises(worktrees.WorktreeSlotExhausted):
+                worktrees.allocate_slot(db, "c", "task")
+            self.assertTrue(worktrees.release_slot(db, "a", "task"))
+            self.assertFalse(worktrees.release_slot(db, "a", "task"))
+            self.assertIsNone(worktrees.get_slot(db, "a", "task"))
+            self.assertEqual(worktrees.allocate_slot(db, "c", "task")["slot_id"], 1)
 
     def test_v13_upgrade_room_budget_and_wait_edge_lifetime(self):
         from unittest.mock import patch

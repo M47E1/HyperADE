@@ -58,6 +58,8 @@
         "worktree_task_id": {"type": ["string", "null"], "minLength": 1},
         "thread_id": {"type": ["string", "null"], "minLength": 1},
         "permission_tier": {"type": "string", "enum": ["read_only", "plan", "ask", "auto_edit", "full_access"], "default": "ask"},
+        "execution_policy": {"type": "string", "enum": ["default", "read_only", "workspace_auto", "full_access"]},
+        "policy_enforcement": {"type": "string", "enum": ["enforced", "prompt_only", "unsupported"]},
         "status": {"type": "string", "enum": ["idle", "busy", "waiting", "dormant", "removed"]},
         "is_starter": {"type": "boolean"},
         "epoch": {"$ref": "#/$defs/epoch"},

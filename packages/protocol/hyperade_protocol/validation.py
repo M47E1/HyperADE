@@ -10,9 +10,10 @@ from typing import cast
 
 from .constants import (
     DEFAULT_MAX_JSON_BYTES, EVENT_TYPES, MAX_BLOCKS_BYTES, MAX_TOOL_OUTPUT_BYTES, THREAD_OPTIONAL_EVENTS,
+    EXECUTION_POLICIES, POLICY_ENFORCEMENTS,
 )
 from .listeners import TAILSCALE_IPV4
-from .types import AgentEvent, ContentBlock, Message, NodesRegistry, TurnRequest
+from .types import AgentEvent, ContentBlock, ExecutionPolicy, Message, NodesRegistry, PolicyEnforcement, TurnRequest
 
 _NODE_ID = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 _MEDIA_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
@@ -265,8 +266,8 @@ _ROOM_ID = re.compile(r"[a-z0-9_-]+")
 _NICKNAME = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
 
 
-def _room_record(value: object, name: str, required: str) -> dict:
-    row = _record(value, name, required)
+def _room_record(value: object, name: str, required: str, optional: str = "") -> dict:
+    row = _record(value, name, required, optional)
     if name != "roomMessage":
         _text(row["id"], "id", _ROOM_ID)
     if "room_id" in row:
@@ -302,9 +303,26 @@ def validate_room(value: object) -> dict:
     return room
 
 
+def validate_execution_policy(value: object) -> ExecutionPolicy:
+    if value not in EXECUTION_POLICIES:
+        raise ValueError("Unsupported execution policy")
+    return cast(ExecutionPolicy, value)
+
+
+def validate_policy_enforcement(value: object) -> PolicyEnforcement:
+    if value not in POLICY_ENFORCEMENTS:
+        raise ValueError("Invalid policy enforcement")
+    return cast(PolicyEnforcement, value)
+
+
 def validate_room_seat(value: object) -> dict:
     seat = _room_record(value, "roomSeat", "id room_id nickname node_id adapter_id workspace_id "
-                        "worktree_branch worktree_task_id thread_id permission_tier status is_starter epoch last_activity_at")
+                        "worktree_branch worktree_task_id thread_id permission_tier status is_starter epoch last_activity_at",
+                        "execution_policy policy_enforcement")
+    if "execution_policy" in seat:
+        validate_execution_policy(seat["execution_policy"])
+    if "policy_enforcement" in seat:
+        validate_policy_enforcement(seat["policy_enforcement"])
     validate_node_id(seat["node_id"])
     validate_adapter_id(seat["adapter_id"])
     _text(seat["nickname"], "nickname", _NICKNAME)
@@ -448,10 +466,13 @@ def validate_turn_seq(value: object) -> int:
     return value
 
 def validate_turn_request(value: object) -> TurnRequest:
-    turn = _record(value, "turn request", "prompt", "thread_id workspace_id model effort request_id media_ids expected_turn_seq")
+    turn = _record(value, "turn request", "prompt",
+                   "thread_id workspace_id model effort request_id media_ids expected_turn_seq execution_policy")
     for key, val in turn.items():
         if key == "expected_turn_seq":
             validate_turn_seq(val)
+        elif key == "execution_policy":
+            validate_execution_policy(val)
         elif key == "media_ids":
             if not isinstance(val, list) or len(val) > 8:
                 raise ValueError("expected up to eight media IDs")

@@ -1,0 +1,15 @@
+{
+  "slot_range": {"min": 1, "max": 64},
+  "port_formula": {"base": 19000, "stride": 10},
+  "env_vars": ["HYPERADE_WORKTREE_ID", "HYPERADE_WORKTREE_SLOT", "HYPERADE_PORT_BASE"],
+  "slot_vectors": [
+    {"slot_id": 1, "port_base": 19010},
+    {"slot_id": 2, "port_base": 19020},
+    {"slot_id": 64, "port_base": 19640}
+  ],
+  "link_vectors": {
+    "allowed": ["node_modules", ".venv", "target", "packages/web-ui/node_modules"],
+    "rejected": [".git", ".git/objects", ".ssh", ".claude", ".codex", "state_5.sqlite", "state_5.sqlite-wal",
+                 "../outside", "/abs/path", ".env", "sub/auth.json", "foo\\bar"]
+  }
+}

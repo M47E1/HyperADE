@@ -1,0 +1,52 @@
+{
+  "policies": ["default", "read_only", "workspace_auto", "full_access"],
+  "enforcement_levels": ["enforced", "prompt_only", "unsupported"],
+  "error_codes": {
+    "owner_loopback_required": {"status": 403, "code": "owner_loopback_required"},
+    "worktree_required_for_auto": {"status": 400, "code": "worktree_required_for_auto"},
+    "unsupported_policy": {"status": 400, "code": "unsupported_policy"}
+  },
+  "adapters": {
+    "codex": {
+      "policy_support": {"default": "enforced", "read_only": "enforced", "workspace_auto": "enforced", "full_access": "enforced"},
+      "cli_args": {
+        "default": [],
+        "read_only": ["-c", "sandbox_mode=read-only", "-c", "approval_policy=never"],
+        "workspace_auto": ["-c", "sandbox_mode=workspace-write", "-c", "approval_policy=on-request"],
+        "full_access": ["-c", "sandbox_mode=danger-full-access", "-c", "approval_policy=never"]
+      }
+    },
+    "claude-code": {
+      "policy_support": {"default": "enforced", "read_only": "enforced", "workspace_auto": "enforced", "full_access": "enforced"},
+      "cli_args": {
+        "default": [],
+        "read_only": ["--permission-mode", "plan"],
+        "workspace_auto": ["--permission-mode", "acceptEdits"],
+        "full_access": ["--permission-mode", "bypassPermissions"]
+      }
+    },
+    "claude-acp": {
+      "policy_support": {"default": "enforced", "read_only": "enforced", "workspace_auto": "enforced", "full_access": "enforced"},
+      "rpc": {
+        "default": null,
+        "read_only": {"method": "session/set_mode", "mode_role": "plan", "gateway_deny_writes": true},
+        "workspace_auto": {"method": "session/set_mode", "mode_role": "acceptEdits"},
+        "full_access": {"method": "session/set_mode", "mode_role": "bypassPermissions"}
+      }
+    },
+    "agy-acp": {
+      "policy_support": {"default": "enforced", "read_only": "enforced", "workspace_auto": "enforced", "full_access": "enforced"},
+      "rpc": {
+        "default": null,
+        "read_only": {"method": "session/set_mode", "mode_role": "read_only", "gateway_deny_writes": true},
+        "workspace_auto": {"method": "session/set_mode", "mode_role": "workspace_auto"},
+        "full_access": {"method": "session/set_mode", "mode_role": "full_access"}
+      },
+      "skip_permissions": {"read_only": "prompt_only"}
+    },
+    "experimental_acp": {
+      "policy_support": {"default": "enforced", "read_only": "prompt_only", "workspace_auto": "prompt_only", "full_access": "unsupported"},
+      "rpc": {"default": null, "read_only": null, "workspace_auto": null, "full_access": null}
+    }
+  }
+}

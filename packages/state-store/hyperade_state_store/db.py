@@ -310,6 +310,18 @@ _MIGRATIONS = (
         "CREATE INDEX idx_automation_runs_auto_time ON automation_runs(auto_id, started_at)",
         "CREATE INDEX idx_webhook_nonces_exp ON webhook_nonces(expires_at)",
     ),
+    (
+        """CREATE TABLE worktree_slots (
+            repo_hash TEXT NOT NULL, task_id TEXT NOT NULL,
+            slot_id INTEGER NOT NULL UNIQUE CHECK(slot_id BETWEEN 1 AND 64),
+            linked_dirs_json TEXT NOT NULL DEFAULT '[]', created_at REAL NOT NULL,
+            PRIMARY KEY(repo_hash, task_id)
+        )""",
+        "ALTER TABLE tasks ADD COLUMN execution_policy TEXT NOT NULL DEFAULT 'default'",
+        "ALTER TABLE tasks ADD COLUMN policy_enforcement TEXT NOT NULL DEFAULT 'prompt_only'",
+        "ALTER TABLE room_seats ADD COLUMN execution_policy TEXT NOT NULL DEFAULT 'default'",
+        "ALTER TABLE room_seats ADD COLUMN policy_enforcement TEXT NOT NULL DEFAULT 'prompt_only'",
+    ),
 )
 
 

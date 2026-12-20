@@ -8,6 +8,9 @@ from time import time
 
 from .artifacts import strip_artifacts
 
+EXECUTION_POLICIES = ("default", "read_only", "workspace_auto", "full_access")
+POLICY_ENFORCEMENTS = ("enforced", "prompt_only", "unsupported")
+
 _ALLOWED = {
     "IDLE": {"RUNNING"},
     "RUNNING": {"WAITING_APPROVAL", "DONE", "ABORTED"},
@@ -102,6 +105,8 @@ def transition(db, task_id, state, *, new_turn=False, turn_id=None, started_seq=
     now = time()
     starting = not confirming and (previous == "IDLE" or previous in _TERMINAL)
     if starting:
+        db.execute("UPDATE tasks SET execution_policy='default', policy_enforcement='prompt_only' WHERE id=?",
+                   (task_id,))
         db.execute("""INSERT INTO task_runs(task_id, turn_id, started_at, started_seq) VALUES (?, ?, ?, ?)
                       ON CONFLICT(task_id) DO UPDATE SET turn_id=excluded.turn_id,
                       started_at=excluded.started_at, started_seq=excluded.started_seq,
@@ -178,12 +183,14 @@ def _approval_id(payload):
 
 
 def _metadata(db, task_id, payload):
-    fields = [_text(payload, k) for k in ("workspace_id", "worktree_branch", "title")]
-    if any(fields):
-        fields = [strip_artifacts(value) if value else None for value in fields]
-        db.execute("""UPDATE tasks SET workspace_id=coalesce(?, workspace_id),
-                      worktree_branch=coalesce(?, worktree_branch), title=coalesce(?, title) WHERE id=?""",
-                   (*fields, task_id))
+    fields = {k: strip_artifacts(v) for k in ("workspace_id", "worktree_branch", "title")
+              if (v := _text(payload, k))}
+    for field, allowed in (("execution_policy", EXECUTION_POLICIES), ("policy_enforcement", POLICY_ENFORCEMENTS)):
+        if (value := payload.get(field)) in allowed:
+            fields[field] = value
+    if fields:
+        columns = ", ".join(f"{key}=?" for key in fields)
+        db.execute(f"UPDATE tasks SET {columns} WHERE id=?", (*fields.values(), task_id))
 
 
 def _replay(db, key, since, *, completion_only=False, node_generation=None):

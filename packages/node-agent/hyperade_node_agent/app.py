@@ -491,6 +491,11 @@ class NodeApp(AgentManagement):
             health = adapter.health()
             metadata = {"id": aid, "display_name": adapter.display_name,
                         "online": bool(health["online"]), "capabilities": dict(adapter.capabilities)}
+            support = getattr(adapter, "policy_support", None)
+            if not isinstance(support, dict):
+                support = health.get("policy_support")
+            if isinstance(support, dict):
+                metadata["policy_support"] = dict(support)
             if _has_probe(adapter):
                 metadata["probe_status"] = "unverified" if metadata["online"] else "not_installed"
             if health.get("steer_mode") in ("native", "restart"):
@@ -1244,6 +1249,10 @@ class NodeApp(AgentManagement):
             payload = dict(payload)
             expected = wire.validate_turn_seq(payload.pop("expected_turn_seq"))
         req = normalize_turn_request(payload, room_mcp=room_mcp)
+        if req.execution_policy != "default":
+            support = self.adapter_metadata(adapter_id).get("policy_support")
+            if not isinstance(support, dict) or support.get(req.execution_policy) not in ("enforced", "prompt_only"):
+                raise AdapterError(400, "unsupported_policy", "Adapter does not support requested execution policy")
         if req.room_mcp and (adapter_id not in ROOM_ADAPTERS or prepare_workspace):
             raise AdapterError(403, "forbidden", "Room launch requires a local Room adapter")
         if req.attachments:

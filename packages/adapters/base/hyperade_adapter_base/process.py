@@ -62,13 +62,16 @@ class ProcessTurn:
     reply: list[str] = field(default_factory=list)
 
 
-def launch_turn(spawn, argv, cwd, room=None):
+def launch_turn(spawn, argv, cwd, room=None, extra_env=None):
     options = {}
     if room:
         argv.extend(room.configure("claude-code"))
-        options["env"] = room.env
         if any(ROOM_TOKEN.search(v) for v in argv):
             raise AdapterError(400, "invalid_request", "Invalid Room argument")
+    if room or extra_env:
+        env = room.env.copy() if room else os.environ.copy()
+        env.update(extra_env or ())
+        options["env"] = env
     child = start_process_group(spawn, windows_command(argv), cwd=cwd, stdin=subprocess.PIPE,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, **options)
     if room:

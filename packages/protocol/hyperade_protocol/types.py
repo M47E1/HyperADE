@@ -5,8 +5,11 @@ from typing import Literal, TypedDict
 AdapterId = str
 BuiltinAdapterId = Literal[
     "codex", "agy-acp", "claude-code", "opencode", "gemini-cli", "kimi-code", "qwen-code", "pi-rpc", "dsh",
-    "goose", "auggie", "cline", "copilot",
+    "goose", "auggie", "cline", "copilot", "claude-acp",
 ]
+ExecutionPolicy = Literal["default", "read_only", "workspace_auto", "full_access"]
+PolicyEnforcement = Literal["enforced", "prompt_only", "unsupported"]
+PolicySupport = dict[ExecutionPolicy, PolicyEnforcement]
 IngressMode = Literal["tailscale-direct", "cloudflare-access"]
 NodeKind = Literal["host", "ephemeral", "endpoint"]
 NodeTransport = Literal["loopback", "lan", "tailscale", "reverse_tunnel", "ssh"]
@@ -183,6 +186,7 @@ class _OptionalThread(TypedDict, total=False):
 
 
 class _TurnOptions(_OptionalThread, total=False):
+    execution_policy: ExecutionPolicy
     workspace_id: str
     model: str
     effort: str
