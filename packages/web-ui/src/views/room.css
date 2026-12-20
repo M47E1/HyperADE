@@ -44,6 +44,9 @@
 .room-fold > summary .room-count { margin-inline: 6px }
 .room-fold[open] > summary { margin-bottom: 10px }
 .room-tile, .room-receiver { padding: 12px; background: var(--card); border-radius: 10px }
+.room-start { background: var(--room-fill) }
+.room-start ol { list-style: decimal; padding-inline-start: 1.5em; line-height: 1.7 }
+.room-start .primary { background: var(--accent-ink); color: var(--card) }
 .room-tile .room-badge, .room-message .room-badge { background: var(--panel) }
 .room-badge {
   display: inline-flex;

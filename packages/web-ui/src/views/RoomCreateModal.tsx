@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'preact/hooks';
 import { errorText } from '../api';
 import { t } from '../i18n';
-import { isPromptOnly, tiers, type RoomInput, type SeatInput, type Tier } from '../roomApi';
+import { isPromptOnly, tiers, type RoomInput, type RoomSeat, type SeatInput, type Tier } from '../roomApi';
 import { readWorkspaces } from '../routeApi';
 import { getState, useStore } from '../state';
 import { agentDisplay, type MeshState, type Workspace } from '../types';
@@ -25,7 +25,9 @@ function confirmFullAccess(seats: SeatInput[]) {
   return window.confirm(t('roomFullSeatsConfirm', { targets: targets.join('\n') }));
 }
 
-function SeatFields({ seat, change }: { seat: SeatInput; change: (seat: SeatInput) => void }) {
+function SeatFields({ seat, change, bindingOnly }: {
+  seat: SeatInput; change: (seat: SeatInput) => void; bindingOnly?: boolean;
+}) {
   const nodes = useStore(s => s.nodes).filter(node => node.adapters.length);
   const mesh = useStore(s => s.mesh);
   const { node_id: node, adapter_id: adapter, workspace_id } = seat;
@@ -81,12 +83,14 @@ function SeatFields({ seat, change }: { seat: SeatInput; change: (seat: SeatInpu
           </option>)}
         </select>
       </label>
-      <label class="field"><span>{t('roomNickname')}</span>
-        <input value={seat.nickname ?? ''} maxLength={32} pattern="[a-z0-9][a-z0-9\x2d]{0,31}" title={t('roomNicknameHint')}
-          onInput={e => change({ ...seat, nickname: e.currentTarget.value || undefined })}/>
-      </label>
-      <label class="row"><input type="checkbox" checked={!!seat.is_starter}
-        onChange={e => change({ ...seat, is_starter: e.currentTarget.checked })}/>{t('roomStarter')}</label>
+      {!bindingOnly && <>
+        <label class="field"><span>{t('roomNickname')}</span>
+          <input value={seat.nickname ?? ''} maxLength={32} pattern="[a-z0-9][a-z0-9\x2d]{0,31}" title={t('roomNicknameHint')}
+            onInput={e => change({ ...seat, nickname: e.currentTarget.value || undefined })}/>
+        </label>
+        <label class="row"><input type="checkbox" checked={!!seat.is_starter}
+          onChange={e => change({ ...seat, is_starter: e.currentTarget.checked })}/>{t('roomStarter')}</label>
+      </>}
     </div>
     {!nodes.length && <Notice>{t('noAgents')}</Notice>}
     {adapter && error && <Notice error>{error} <button type="button" onClick={() => setRetry(x => x + 1)}>{t('retry')}</button></Notice>}
@@ -97,16 +101,16 @@ function SeatFields({ seat, change }: { seat: SeatInput; change: (seat: SeatInpu
 
 type FormProps<T> = { disabled: boolean; submit: (value: T) => void; close: () => void };
 
-export function AddSeatForm({ disabled, submit, close }: FormProps<SeatInput>) {
-  const [seat, change] = useState(blankSeat);
+export function AddSeatForm({ disabled, submit, close, rebind }: FormProps<SeatInput> & { rebind?: RoomSeat }) {
+  const [seat, change] = useState<SeatInput>(rebind ?? blankSeat);
   return <form onSubmit={e => {
     e.preventDefault();
     if (!disabled && seat.workspace_id && confirmFullAccess([seat])) submit(seat);
   }}>
     <fieldset class="room-form stack" disabled={disabled}>
-      <SeatFields seat={seat} change={change}/>
+      <SeatFields seat={seat} change={change} bindingOnly={!!rebind}/>
       <div class="row wrap">
-        <button type="submit" class="primary" disabled={!seat.workspace_id}>{t('roomAddSeat')}</button>
+        <button type="submit" class="primary" disabled={!seat.workspace_id}>{t(rebind ? 'roomSaveBinding' : 'roomAddSeat')}</button>
         <button type="button" onClick={close}>{t('cancel')}</button>
       </div>
     </fieldset>

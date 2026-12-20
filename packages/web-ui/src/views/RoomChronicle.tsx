@@ -1,11 +1,17 @@
 import { language, t, type Key } from '../i18n';
 import zh from '../i18n/room/zh-CN';
-import type { RoomDetail, RoomMessage } from '../roomApi';
+import type { ChronicleEvent, RoomDetail, RoomMessage } from '../roomApi';
+
+const eventLabels = {
+  approval: 'roomApproval', handoff: 'roomHandoff', task: 'roomEventTask', worktree: 'roomWorktree',
+  message: 'roomEventMessage', room: 'roomEventRoom', seat: 'roomEventSeat',
+} as const satisfies Record<string, Key>;
+const messageKinds: RoomMessage['kind'][] = ['user', 'peer', 'question', 'answer', 'review', 'system'];
 
 export interface ChronicleMilestone {
   id: string;
   ts: number;
-  kind: 'room' | 'task' | 'worktree' | 'question' | 'answer' | 'review' | 'system';
+  kind: keyof typeof eventLabels | 'question' | 'answer' | 'review' | 'system';
   labels: Key[];
   text: string;
 }
@@ -29,7 +35,39 @@ function systemTopic(message: RoomMessage) {
   if (/hand[-_ ]?(?:off|over)/i.test(text) || text.includes(zh.roomHandoff)) return 'roomHandoff';
 }
 
-export function extractMilestones({ room, seats, tasks }: RoomDetail, messages: RoomMessage[]): ChronicleMilestone[] {
+function seatRoute(names: Map<string, string>, from?: string | string[] | null, to?: string | null) {
+  const name = (id?: string | null) => id == null ? undefined : names.get(id) ?? id;
+  const source = Array.isArray(from)
+    ? from.filter(id => typeof id === 'string' && id.trim()).map(name).join(', ') || undefined
+    : name(from);
+  return [source, name(to)].filter(value => value != null).join(' → ');
+}
+
+function eventKind(value?: string): keyof typeof eventLabels | undefined {
+  if (value === 'decision' || value === 'decision_item' || value === 'decision_items') return 'approval';
+  if (typeof value === 'string' && Object.hasOwn(eventLabels, value)) return value as keyof typeof eventLabels;
+}
+
+function projectEvent(event: ChronicleEvent, names: Map<string, string>): ChronicleMilestone | undefined {
+  // The wire type identifies the stream; kind can be a subtype such as review or question.
+  const kind = eventKind(event.type) ?? eventKind(event.kind);
+  const ts = event.ts ?? event.created_at ?? event.updated_at;
+  if (!kind || ts == null) return;
+  const from = event.from_seat_ids ?? event.from_seat_id ?? (event.seat_id === event.to_seat_id ? null : event.seat_id);
+  const route = seatRoute(names, from, event.to_seat_id);
+  const summary = [event.summary, event.title, event.result_summary, event.head_line, event.body, event.worktree_branch]
+    .find(value => typeof value === 'string' && value.trim());
+  const title = typeof event.title === 'string' ? event.title.trim() : '';
+  const text = [route, title !== summary?.trim() && title, summary, event.status].filter(Boolean).join(' · ');
+  const source = kind === 'message' ? event.message_id : kind === 'task' ? event.task_id : undefined;
+  const key = String(source ?? event.id ?? event.event_id ?? event.decision_id ?? event.handoff_id ?? [ts, text].join(':'));
+  const id = key.startsWith(kind + ':') ? key : kind + ':' + key;
+  const subtype = kind === 'message' && messageKinds.find(value => value === event.kind);
+  return { id, ts, kind, labels: [subtype ? `roomMessage_${subtype}` : eventLabels[kind]], text };
+}
+
+export function extractMilestones({ room, seats, tasks }: RoomDetail, messages: RoomMessage[],
+  events?: ChronicleEvent[]): ChronicleMilestone[] {
   // A snapshot tells us the current status at last update, not when each transition happened.
   const rows: ChronicleMilestone[] = [{
     id: 'room:' + room.id, ts: room.updated_at, kind: 'room', text: room.title,
@@ -59,12 +97,21 @@ export function extractMilestones({ room, seats, tasks }: RoomDetail, messages: 
       if (!topic) continue;
       labels.push(topic);
     }
-    const route = [from, to].filter(id => id != null).map(id => names.get(id) ?? id).join(' → ');
+    const route = seatRoute(names, from, to);
     const headline = message.head_line?.trim() || message.body.trim().slice(0, 200);
     rows.push({ id: 'message:' + message.id, ts: message.created_at, kind, labels,
       text: ['#' + message.id, route, headline].filter(Boolean).join(' · ') });
   }
-  return rows.filter(valid).sort(byTime);
+  if (!events?.length) return rows.filter(valid).sort(byTime);
+  // A recorded milestone supersedes its snapshot or feed copy, never a different kind with the same ID.
+  const milestones = new Map<string, ChronicleMilestone>();
+  for (const event of events) {
+    if (!event || (event.room_id != null && event.room_id !== room.id)) continue;
+    const row = projectEvent(event, names);
+    if (row && valid(row) && row.ts > (milestones.get(row.id)?.ts ?? -1)) milestones.set(row.id, row);
+  }
+  for (const row of rows) if (valid(row) && !milestones.has(row.id)) milestones.set(row.id, row);
+  return [...milestones.values()].sort(byTime);
 }
 
 export function clusterChronicle(milestones: ChronicleMilestone[], nowSec: number): ChronicleCluster[] {
@@ -82,17 +129,18 @@ export function clusterChronicle(milestones: ChronicleMilestone[], nowSec: numbe
   return clusters.reverse(); // Newest window first; read each conversation in chronological order.
 }
 
-export default function RoomChronicle({ detail, messages, expanded, onExpand }: {
+export default function RoomChronicle({ detail, messages, events, hasMore, loading, onLoadMore, expanded, onExpand }: {
   detail: RoomDetail; messages: RoomMessage[]; expanded: Record<string, boolean>;
+  events?: ChronicleEvent[]; hasMore?: boolean; loading?: boolean; onLoadMore?: () => void;
   onExpand: (id: string, open: boolean) => void;
 }) {
-  const clusters = clusterChronicle(extractMilestones(detail, messages), Date.now() / 1000);
+  const clusters = clusterChronicle(extractMilestones(detail, messages, events), Date.now() / 1000);
   const date = new Intl.DateTimeFormat(language, { dateStyle: 'medium', timeStyle: 'short' });
   const time = new Intl.DateTimeFormat(language, { timeStyle: 'short' });
   const clock = new Intl.DateTimeFormat(language, { timeStyle: 'medium' });
-  return <section class="panel stack" aria-label={t('roomPane_chronicle')}>
+  return <section class="panel stack" aria-label={t('roomPane_chronicle')} aria-busy={loading}>
     <p class="muted">{t('roomChronicleHint')}</p>
-    {!clusters.length && <p class="muted">{t('roomChronicleEmpty')}</p>}
+    {!clusters.length && !loading && <p class="muted">{t('roomChronicleEmpty')}</p>}
     {clusters.map(cluster => {
       const open = expanded[cluster.id] ?? !cluster.defaultCollapsed;
       return <div class="room-tile stack" key={cluster.id}>
@@ -107,5 +155,8 @@ export default function RoomChronicle({ detail, messages, expanded, onExpand }: 
         </li>)}</ol>}
       </div>;
     })}
+    {hasMore ? <button type="button" disabled={loading} onClick={onLoadMore}>
+      {t(loading ? 'readingData' : 'roomEarlierEvents')}
+    </button> : loading && <p class="muted" role="status">{t('readingData')}</p>}
   </section>;
 }

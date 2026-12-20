@@ -82,7 +82,8 @@ export interface RoomDetail {
   tasks: RoomTask[];
   active_snapshots: RoomSnapshot[];
 }
-export type RoomFilter = 'active' | 'archived' | 'all';
+export const roomFilters = ['active', 'paused', 'archived', 'all'] as const;
+export type RoomFilter = typeof roomFilters[number];
 export type RoomInput = Pick<Room, 'title' | 'mode'> & { max_turns?: number; seats?: SeatInput[] };
 type SeatUpdate = Partial<Omit<SeatInput, 'is_starter' | 'nickname'>> & {
   action?: 'dormant' | 'wake' | 'rebind' | 'afresh' | 'stop';
@@ -92,6 +93,44 @@ type SeatUpdate = Partial<Omit<SeatInput, 'is_starter' | 'nickname'>> & {
 type TaskInput = { title: string } & Partial<Pick<RoomTask, 'description' | 'kind' | 'needs'>>;
 export type MessagePage = { messages: RoomMessage[]; has_more?: boolean };
 export const pageSize = 50;
+
+export interface ChronicleEvent {
+  id?: string | number;
+  event_id?: string | number;
+  room_id?: string;
+  kind?: string;
+  type?: string;
+  ts?: number;
+  created_at?: number;
+  updated_at?: number;
+  requested_at?: number | null;
+  settled_at?: number | null;
+  filtered?: boolean;
+  summary?: string;
+  title?: string;
+  result_summary?: string | null;
+  head_line?: string;
+  body?: string;
+  status?: string;
+  from_seat_id?: string | null;
+  from_seat_ids?: string[] | null;
+  to_seat_id?: string | null;
+  seat_id?: string | null;
+  message_id?: string | number;
+  reply_to_msg_id?: number | null;
+  task_id?: string;
+  epoch?: number;
+  needs?: string[];
+  decision_id?: string;
+  handoff_id?: string;
+  worktree_branch?: string;
+}
+export type ChroniclePage = {
+  events: ChronicleEvent[];
+  has_more?: boolean;
+  next_before?: string | number | null;
+  next_cursor?: string | number | null;
+};
 
 const rooms = '/api/rooms';
 const roomPath = (id: string) => `${rooms}/${segment(id)}`;
@@ -121,14 +160,29 @@ export const createTask = (id: string, input: TaskInput) =>
 export const sendMessage = (id: string, body: string, expected_room_epoch?: number) =>
   post<{ message: RoomMessage; room: Room }>(roomPath(id) + '/message', { body, expected_room_epoch });
 
-export function listMessages(id: string, beforeId?: number, signal?: AbortSignal) {
+function pageLimit(limit: number) {
+  if (!Number.isInteger(limit) || limit < 1 || limit > 200) throw new RangeError(t('roomPageSizeError'));
+  return String(limit);
+}
+
+export function listMessages(id: string, beforeId?: number, signal?: AbortSignal, limit = pageSize) {
   const query = new URLSearchParams();
   if (beforeId !== undefined) {
     if (!Number.isSafeInteger(beforeId) || beforeId < 1) throw new Error(t('badId'));
     query.set('before_id', String(beforeId));
   }
-  query.set('limit', String(pageSize));
+  query.set('limit', pageLimit(limit));
   return apiFetch<MessagePage>(`${roomPath(id)}/messages?${query}`, { signal });
+}
+
+export function listChronicle(id: string, { limit = 200, before }: { limit?: number; before?: string | number } = {},
+  signal?: AbortSignal) {
+  const query = new URLSearchParams({ limit: pageLimit(limit) });
+  if (before !== undefined) {
+    if (typeof before === 'string' ? !before.trim() : !Number.isFinite(before) || before < 0) throw new Error(t('badId'));
+    query.set('before', String(before));
+  }
+  return apiFetch<ChroniclePage>(`${roomPath(id)}/chronicle?${query}`, { signal });
 }
 
 export interface Automation {

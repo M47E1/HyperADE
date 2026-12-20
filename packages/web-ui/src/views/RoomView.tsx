@@ -4,9 +4,9 @@ import { isMobileClient, pushTarget } from '../App';
 import { ApiError, errorText, watchEvents } from '../api';
 import { t } from '../i18n';
 import {
-  addSeat, archiveRoom, createRoom, createTask, deleteRoom, isPromptOnly, listMessages, listRooms, pageSize,
-  pauseRoom, readRoom, removeSeat, resumeRoom, sendMessage, tiers, updateSeat,
-  type MessagePage, type Room, type RoomDetail, type RoomFilter, type RoomMessage,
+  addSeat, archiveRoom, createRoom, createTask, deleteRoom, isPromptOnly, listChronicle, listMessages, listRooms, pageSize,
+  pauseRoom, readRoom, removeSeat, resumeRoom, roomFilters, sendMessage, tiers, updateSeat,
+  type ChronicleEvent, type ChroniclePage, type MessagePage, type Room, type RoomDetail, type RoomFilter, type RoomMessage,
   type RoomSeat, type RoomSnapshot, type RoomTask, type Tier,
 } from '../roomApi';
 import { beginWrite, getState, markRoomsUnavailable, selectCommander, useStore } from '../state';
@@ -21,6 +21,7 @@ const panes = ['feed', 'map', 'chronicle'] as const;
 
 type Actions = { disabled: boolean; write: (operation: () => Promise<unknown>) => Promise<boolean> };
 type Feed = { messages: RoomMessage[]; more: boolean };
+type Chronicle = { events?: ChronicleEvent[]; before?: string | number; loading: boolean };
 type RoomAccess = { epoch: number; recovery: number; onForbidden?: typeof markRoomsUnavailable };
 
 export function mergeMessages(previous: RoomMessage[], incoming: RoomMessage[]) {
@@ -41,6 +42,25 @@ export function mergePage(previous: Feed, page: MessagePage, older = false): Fee
     messages: mergeMessages(previous.messages, rows),
     more: previous.messages[0].id < rows[0].id ? previous.more : more,
   };
+}
+
+function mergeChronicle(previous: Chronicle, data: ChroniclePage, older: boolean): Chronicle {
+  const { events, has_more, next_before, next_cursor } = data;
+  const last = events.at(-1);
+  const cursor = next_before ?? next_cursor ??
+    (has_more ? last?.ts ?? last?.created_at ?? last?.updated_at ?? last?.id : undefined);
+  const blank = typeof cursor === 'string' && !cursor.trim();
+  const before = has_more === false || blank || (older && cursor === previous.before) ? undefined : cursor;
+  const page = { events, before, loading: false };
+  if (!previous.events?.length || (!older && before === undefined)) return page;
+
+  // Keep loaded history across overlapping head refreshes, but do not splice across a gap.
+  const [head, tail] = older ? [previous.events, events] : [events, previous.events];
+  const key = (e: ChronicleEvent) => JSON.stringify([e.type ?? e.kind, e.id ?? e.event_id ?? e]);
+  const seen = new Set(head.map(key));
+  const extra = tail.filter(e => !seen.has(key(e)));
+  if (!older && (!extra.length || extra.length === tail.length)) return page;
+  return { events: head.concat(extra), before: older ? before : previous.before, loading: false };
 }
 
 export const isBlindPhase = (phase: Room['phase']) => phase === 'blind_collect';
@@ -141,14 +161,17 @@ function RoomHeader({ room, disabled, write, leave }: Actions & { room: Room; le
 }
 
 function SeatCard({ seat, snapshots, disabled, write }: Actions & { seat: RoomSeat; snapshots: RoomSnapshot[] }) {
+  const [rebinding, setRebinding] = useState(false);
   const { node_id: node, adapter_id: adapter, room_id: id, thread_id: thread, workspace_id: workspace,
     nickname: name, permission_tier: tier, status, worktree_branch: branch } = seat;
-  const local = useStore(s => s.mesh?.local_setup === true && s.mesh.self?.id === node);
+  const canGrant = (s: ReturnType<typeof getState>) => canWriteRooms(s) && s.mesh?.self?.id === node;
+  const local = useStore(canGrant);
   const present = useStore(s => s.nodes.some(n => n.id === node && n.adapters.some(a => a.id === adapter)));
   const checkout = seat.worktree_workspace_id;
   const canDiff = present && typeof checkout === 'string' && !!checkout.trim() && checkout !== workspace;
   const hash = thread && '#commander?' + new URLSearchParams({ node, adapter, thread });
   const asleep = status === 'dormant';
+  const afreshDisabled = disabled || asleep || status === 'busy' || status === 'waiting';
   const change = (fields: Parameters<typeof updateSeat>[2]) =>
     write(() => updateSeat(id, seat.id, { ...fields, expected_seat_epoch: seat.epoch }));
 
@@ -184,7 +207,7 @@ function SeatCard({ seat, snapshots, disabled, write }: Actions & { seat: RoomSe
         onChange={e => {
           const next = e.currentTarget.value as Tier;
           e.currentTarget.value = tier;
-          if (next !== 'full_access' || (local && window.confirm(t('roomFullConfirm', { name })))) {
+          if (next !== 'full_access' || (canGrant(getState()) && window.confirm(t('roomFullConfirm', { name })))) {
             void change({ permission_tier: next });
           }
         }}>
@@ -195,28 +218,50 @@ function SeatCard({ seat, snapshots, disabled, write }: Actions & { seat: RoomSe
       <button disabled={disabled} onClick={() => void change({ action: asleep ? 'wake' : 'dormant' })}>
         {t(asleep ? 'roomWake' : 'roomSleep')}
       </button>
-      <button disabled={disabled || asleep} onClick={() => void change({ action: 'stop' })}>{t('roomStop')}</button>
+      <button disabled={disabled || asleep} onClick={() => void change({ action: 'stop', pause_room: false })}>
+        {t('roomStop')}
+      </button>
+      <button disabled={afreshDisabled} onClick={() => {
+        if (!afreshDisabled && window.confirm(t('roomAfreshConfirm', { name }))) void change({ action: 'afresh' });
+      }}>{t('roomAfresh')}</button>
+      <button disabled={disabled} aria-expanded={rebinding} onClick={() => setRebinding(!rebinding)}>
+        {t('roomRebind')}
+      </button>
       <button class="room-danger" disabled={disabled} onClick={() => {
         if (window.confirm(t('roomRemoveConfirm', { name }))) void write(() => removeSeat(id, seat.id));
       }}>{t('remove')}</button>
     </div>}
+    {rebinding && status !== 'removed' && <Suspense fallback={<Notice>{t('readingData')}</Notice>}>
+      <AddSeatForm key={seat.epoch} rebind={seat} disabled={disabled} close={() => setRebinding(false)}
+        submit={async ({ node_id, adapter_id, workspace_id, permission_tier }) => {
+          if (await change({ action: 'rebind', node_id, adapter_id, workspace_id, permission_tier })) setRebinding(false);
+        }}/>
+    </Suspense>}
   </article>;
 }
 
 function Seats({ detail, disabled, write }: Actions & { detail: RoomDetail }) {
   const [adding, setAdding] = useState(false);
   const { room, seats, active_snapshots } = detail;
-  return <details class="panel room-fold">
+  const add = <button class={seats.length ? undefined : 'primary'} disabled={disabled}
+    onClick={() => setAdding(true)}>{t('roomAddSeat')}</button>;
+  return <details class="panel room-fold" open>
     <summary>{t('roomSeats')} <span class="room-count">{seats.length}</span></summary>
     <div class="stack">
       {seats.map(seat => <SeatCard key={seat.id} seat={seat} snapshots={seatSnapshots(seat, active_snapshots)}
         disabled={disabled} write={write}/>)}
-      {!seats.length && <p class="muted">{t('roomNoSeats')}</p>}
       {adding ? <Suspense fallback={<Notice>{t('readingData')}</Notice>}>
         <AddSeatForm disabled={disabled} close={() => setAdding(false)} submit={async seat => {
           if (await write(() => addSeat(room.id, seat))) setAdding(false);
         }}/>
-      </Suspense> : <button disabled={disabled} onClick={() => setAdding(true)}>{t('roomAddSeat')}</button>}
+      </Suspense> : seats.length ? add : <div class="room-tile room-start stack">
+        <strong>{t('roomGetStarted')}</strong>
+        <ol>
+          <li>{t('roomFirstSeat')}</li>
+          <li>{t('roomFirstTask')}</li>
+        </ol>
+        {add}
+      </div>}
     </div>
   </details>;
 }
@@ -224,7 +269,7 @@ function Seats({ detail, disabled, write }: Actions & { detail: RoomDetail }) {
 function Tasks({ detail, disabled, write }: Actions & { detail: RoomDetail }) {
   const { room, tasks, seats } = detail;
   const [adding, setAdding] = useState(false);
-  return <details class="panel room-fold">
+  return <details class="panel room-fold" open>
     <summary>{t('roomTasks')} <span class="room-count">{tasks.filter(row => row.status === 'done').length} / {tasks.length}</span></summary>
     <div class="stack">
       {(['doing', 'need', 'open', 'done', 'cancelled'] as const).map(status =>
@@ -354,7 +399,9 @@ function RoomPanel({ id, revision, disabled, write, onRoom, leave, epoch, recove
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [error, setError] = useState('');
   const [paging, setPaging] = useState(false);
+  const [chronicle, setChronicle] = useState<Chronicle>({ loading: false });
   const observer = useRef<ReturnType<typeof observeRoom>>();
+  const chronicleRequest = useRef<AbortController>();
   const reload = () => { void observer.current?.refresh(); };
 
   useEffect(() => {
@@ -372,6 +419,29 @@ function RoomPanel({ id, revision, disabled, write, onRoom, leave, epoch, recove
     return current.stop;
   }, [id, epoch, recovery, onForbidden]);
   useEffect(reload, [id, revision, epoch, recovery]);
+
+  async function loadChronicle(before?: string | number) {
+    const current = observer.current;
+    if (!current || current.signal.aborted) return;
+    chronicleRequest.current?.abort();
+    const controller = chronicleRequest.current = new AbortController();
+    const signal = AbortSignal.any([current.signal, controller.signal]);
+    setChronicle(prev => ({ ...prev, loading: true }));
+    try {
+      const page = await listChronicle(id, { before }, signal);
+      if (!signal.aborted) setChronicle(prev => mergeChronicle(prev, page, before !== undefined));
+    } catch {
+      // Older hubs may not expose the optional history endpoint. The snapshot and feed still work.
+      if (!signal.aborted) setChronicle({ loading: false });
+    }
+  }
+
+  // Both coalesced SSE reads and revision reloads publish a fresh detail, even if the room epoch is unchanged.
+  useEffect(() => {
+    if (pane !== 'chronicle' || detail?.room.id !== id) return;
+    void loadChronicle();
+    return () => chronicleRequest.current?.abort();
+  }, [id, pane, detail]);
 
   async function older() {
     const before = feed.messages[0]?.id;
@@ -408,6 +478,10 @@ function RoomPanel({ id, revision, disabled, write, onRoom, leave, epoch, recove
       {pane !== 'feed' && <Suspense fallback={<Notice>{t('readingData')}</Notice>}>
         {pane === 'map' ? <RoomMap detail={detail} messages={feed.messages}/> :
           <RoomChronicle detail={detail} messages={feed.messages} expanded={expanded}
+            events={chronicle.events} hasMore={chronicle.before !== undefined} loading={chronicle.loading}
+            onLoadMore={() => {
+              if (!chronicle.loading && chronicle.before !== undefined) void loadChronicle(chronicle.before);
+            }}
             onExpand={(key, open) => setExpanded(prev => ({ ...prev, [key]: open }))}/>}
       </Suspense>}
     </>}
@@ -479,7 +553,7 @@ export default function RoomView() {
         <button disabled={busy || !canRead} onClick={reload}>{t('roomRefresh')}</button>
       </div>
       <div class="row wrap" role="group" aria-label={t('status')}>
-        {(['active', 'archived', 'all'] as const).map(filter => <button key={filter} disabled={busy || !canRead} aria-pressed={filter === status}
+        {roomFilters.map(filter => <button key={filter} disabled={busy || !canRead} aria-pressed={filter === status}
           onClick={() => {
             if (filter === status) return;
             select(''); setRooms(undefined); setError(''); setStatus(filter);
