@@ -4,7 +4,7 @@ import shutil
 import subprocess
 import unittest
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import mkdtemp
 
 
 SHELL = Path(__file__).resolve().parents[2] / "desktop-shell-win"
@@ -123,13 +123,16 @@ class DesktopExternalHubTests(unittest.TestCase):
         sdks = subprocess.check_output(["dotnet", "--list-sdks"], text=True)
         if not any(line.startswith("8.") for line in sdks.splitlines()):
             self.skipTest(".NET 8 SDK not available")
-        with TemporaryDirectory() as directory:
-            work = Path(directory)
+        work = Path(mkdtemp())
+        try:
             (work / "Check.csproj").write_text(PROJECT, encoding="utf-8")
             (work / "Program.cs").write_text(CHECK, encoding="utf-8")
             shutil.copyfile(SHELL / "ShellPrefs.cs", work / "ShellPrefs.cs")
-            subprocess.run(["dotnet", "run", "--project", "Check.csproj", "-c", "Release"],
+            subprocess.run(["dotnet", "run", "--project", "Check.csproj", "-c", "Release",
+                            "--disable-build-servers", "-p:UseSharedCompilation=false"],
                            cwd=work, check=True, timeout=90)
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
 
     def test_wait_defaults_and_bounds(self):
         prefs = source("ShellPrefs.cs")

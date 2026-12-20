@@ -7,6 +7,8 @@ export default {
   "treePruned": "已清理",
   "treeSkipped": "已跳过",
   "treeDirtySkip": "有未提交的改动",
+  "treeLocked": "工作树已锁定",
+  "treeRoomReserved": "协作房间仍在使用此仓库的工作树，本次未执行清理。",
   "treeUnmerged": "分支未合并",
   "treeUnreadable": "无法读取工作树",
   "treeKept": "分支未删除",

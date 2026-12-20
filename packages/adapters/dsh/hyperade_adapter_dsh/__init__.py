@@ -128,11 +128,13 @@ class DshAdapter(LocalAdapter):
             tid, row, cwd = self._prepare(req)
             argv = self._command(row["native"])
             try:
-                proc = start_process_group(self.spawn, argv, cwd=cwd, env=self.env, stdin=subprocess.PIPE,
+                env = self.env if self.env is not None else os.environ
+                child_env = env | dict(req.worktree_env) if req.worktree_env else self.env
+                proc = start_process_group(self.spawn, argv, cwd=cwd, env=child_env, stdin=subprocess.PIPE,
                                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
             except OSError as exc:
                 raise AdapterError(503, "offline", "Cannot start DSH CLI") from exc
-            run, receipt = self._begin(tid, row, req.prompt, proc=proc)
+            run, receipt = self._begin(tid, row, req.prompt, proc=proc, worktree_env=req.worktree_env)
         Thread(target=self._write, args=(proc, prompt), daemon=True).start()
         Thread(target=self._read, args=(tid, run, row), daemon=True).start()
         return receipt
@@ -236,7 +238,7 @@ class DshAdapter(LocalAdapter):
                 raise AdapterError(504, "timed_out", "DSH process did not stop")
             if action == "stop":
                 return {"status": "cancellation_requested"}
-            receipt = self._start(TurnRequest(text, thread_id=thread_id))
+            receipt = self._start(TurnRequest(text, thread_id=thread_id, worktree_env=run["worktree_env"]))
             return {"ok": True, "mode": "restart", "thread_id": thread_id, "turn_id": receipt["turn_id"]}
 
     def answer_approval(self, thread_id, request_id, decision):

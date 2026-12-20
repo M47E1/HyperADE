@@ -7,6 +7,8 @@ export default {
   "treePruned": "Pruned",
   "treeSkipped": "Skipped",
   "treeDirtySkip": "Uncommitted changes",
+  "treeLocked": "Worktree locked",
+  "treeRoomReserved": "A Room still uses a worktree in this repository. Nothing was pruned.",
   "treeUnmerged": "Branch not merged",
   "treeUnreadable": "Cannot read worktree",
   "treeKept": "Branch not deleted",

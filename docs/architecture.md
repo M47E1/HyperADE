@@ -40,7 +40,7 @@ flowchart LR
 
 ## Route reference
 
-This reference describes [v1.0.2](../CHANGELOG.md#102--2026-12-21), which uses SQLite schema v15. Product milestones, SQLite schema versions and the Node protocol version are independent. The [v0.6.1 smoke checklist](smoke-checklist.md) covers only part of the surface below.
+The unreleased changes since [v1.0.2](../CHANGELOG.md#102--2026-12-21) advance SQLite from v15 to v16. Product milestones, SQLite schema versions and the Node protocol version are independent. The [v0.6.1 smoke checklist](smoke-checklist.md) covers only part of the surface below.
 
 | Surface | Routes and scope |
 | --- | --- |
@@ -77,7 +77,7 @@ This reference describes [v1.0.2](../CHANGELOG.md#102--2026-12-21), which uses S
 | Single-chat Second Look | `POST /api/nodes/{node_id}/agents/{adapter_id}/threads/{tid}/second-look`. The URL identifies the source; the Hub starts a separate review at the selected target. No scoped tokens or demo mode. |
 | Task Handoff | `POST /api/handoff/prepare`, `POST /api/handoff/apply` → authenticated Node `/node/v1/handoff/prepare` and `/node/v1/handoff/apply`. Not the Drop media handoff. |
 | Workspace and Git | Under each agent: `GET/POST /workspaces`, `GET /git/summary` and `GET /git/diff` for a registered `workspace_id`. JSON results are bounded below 1 MiB before adding workspace fields; check `truncated` before treating a list or patch as complete. |
-| Worktrees and checkpoints | Under each agent: `GET/POST /worktrees`, `DELETE /worktrees/{task_id}`; under `/threads/{tid}`: `GET /checkpoints`, `GET /checkpoints/{seq}/diff`, `POST /checkpoints/{seq}/restore`. Forced removal (`force=True`) and restore require the primary loopback desktop owner. |
+| Worktrees and checkpoints | Under each agent: `GET/POST /worktrees`, `POST /worktrees/prune`, `DELETE /worktrees/{task_id}`; under `/threads/{tid}`: `GET /checkpoints`, `GET /checkpoints/{seq}/diff`, `POST /checkpoints/{seq}/restore`. Forced removal (`force=True`) and restore require the primary loopback desktop owner. |
 | Git actions | Under each agent's `/git/`: POST `stage`, `unstage`, `discard`, `discard/undo`, `commit`, `merge`, `merge/abort`, `push`, `pr`; GET `pr/status`. Primary loopback desktop owner only, not mobile, tunnel or demo. |
 | Drop and artifacts | Add to `/api/nodes/{id}` on the Hub or `/node/v1` on the Node Agent: `POST /drop/init`, `/drop/chunk`, `/drop/status`, `/drop/finish`, `/drop/cancel`; `GET /drop/recent` and `/artifacts/{kind}/{cap_id}` |
 | Shared Outbox and clips | Under `/api/nodes/{id}/drop`: `GET /outbox`, `POST /outbox/share`, `GET /download/{id}`, `POST /outbox/{id}/notify`, `DELETE /outbox/{id}`. Hub: `GET/POST /api/drop/clips`, `DELETE /api/drop/clips/{id}`. |
@@ -96,11 +96,27 @@ Both node modes use `<data-dir>/drop` for received files and `<data-dir>/artifac
 Both discover Codex, AGY ACP and Claude Code in that order, then optional engines independently.
 The Hub's explicit AGY ACP permission bypass is local to the embedded adapter and is not propagated.
 
+### Turn policy and worktree runtime
+
+Agent health and mesh state expose per-policy `policy_support` where available. On `POST /turns`, omit `execution_policy` for host defaults. Explicit policies return `execution_policy` and `policy_enforcement` in the receipt. [Policy errors](../packages/protocol/fixtures/execution_policy.json) use the JSON `error` field:
+
+- `read_only` can be enforced or advisory. The [Claude ACP preset](adapter-guide.md) and Antigravity gate ACP write requests independently of mode selection. Unsupported policies return `400 unsupported_policy`.
+- `workspace_auto` requires a verified managed checkout (`400 worktree_required_for_auto`). Room `auto_edit` rejects a non-Git workspace before dispatch rather than running with host defaults.
+- `full_access` requires [T3_LOOPBACK_OWNER](../packages/hub-gateway/hyperade_hub_gateway/auth_tiers.py) and the embedded local node (`403 owner_loopback_required`). Only the verified Hub call grants it in process. Paired HTTP requests cannot grant it, even on an embedded node.
+
+Retry with the same `request_id` and policy. Changing the policy of a pending or cached turn returns `409 request_policy_conflict`. Nodes advertising `verifies_workspace_auto` resolve retries before checking the live checkout, so pruning does not invalidate a receipt. The Hub preflights older nodes.
+
+Room reservations protect managed checkouts and their subdirectories from deletion and batch pruning. SQLite v16 backfills seat policies from permission tiers. Dispatch refreshes enforcement when reserving the seat and rejects explicitly unsupported policies; legacy adapters without declarations retain advisory prompts.
+
+SQLite v16 adds policy fields to tasks and room seats and a `worktree_slots` table keyed by repository and task. Git Ops allocates [node-wide slots](../packages/protocol/fixtures/worktree_runtime.json) from checkout baselines, not that table. Slots 1–64 set `HYPERADE_PORT_BASE = 19000 + 10 × slot_id`; no sockets are reserved. `.worktreeinclude` entries such as `@link node_modules` share the primary directory via a Windows junction or POSIX symlink. Writes affect the source.
+
+`GET /worktrees?workspace_id=…` includes nullable `slot_id` and `port_base` plus `linked_dirs`. Prune takes `workspace_id` and optional `target_ref` (default `HEAD`; the drawer sends the primary commit). It removes only clean, unlocked, merged managed checkouts. The Hub rejects batches containing a Room reservation. Inspect `target_ref`, `pruned` and `skipped`: `branch_not_deleted` means the checkout was removed but the branch remains.
+
 ## Decisions, reviews and task transfer
 
 - **Decision inbox:** Claim a pending item as `resolving` in a transaction, dispatch outside that transaction, then persist the outcome. A competing response gets `409 approval_in_progress`. A forbidden decision (`403`) leaves the item `pending` with its original handler on both approval paths. Uncertain delivery goes to `needs_reconcile`, not an implicit approval or a blind retry. A filtered item can be declined or cancelled, never approved or answered, including through the external response route.
 - **[MCP Server](../packages/mcp-server/README.md):** stdio by default, optional authenticated loopback HTTP. External approvals are live, in-memory requests mirrored in the inbox by `request_id`. A long-poll timeout can return `pending`; it never grants permission. Client disconnect cancels the request. On Hub restart, pending MCP decisions are cancelled, not revived by SSE replay. A missing response is not consent.
-- **Second Look:** Review the last completed reply and optionally up to 256 KiB of diff. Only an adapter that explicitly enforces read-only execution without permission bypass qualifies for `enforced`. With `prompt_only`, the agent can still write. Cross-node or permission-bypass targets require `confirm_target`. Unsafe paths are omitted; surviving diff text is not scrubbed. Suspected secrets require a separate `confirm_sensitive` before sending.
+- **Second Look:** Review the last completed reply and optionally up to 256 KiB of diff. Only an embedded adapter that explicitly enforces read-only execution without permission bypass qualifies for `enforced`. With `prompt_only`, the agent can still write. Cross-node or permission-bypass targets require `confirm_target`. Unsafe paths are omitted; surviving diff text is not scrubbed. Suspected secrets require a separate `confirm_sensitive` before sending.
 - **Handoff:** Inspect the redacted JSON (`repo_ref`, `done_items`, `next_step`, `patch_sha256`) and optional patch, not raw logs or environment data. `patch_sha256` and the byte count provide an integrity check, not sender authentication. Apply in an isolated worktree unless the same source workspace is verified.
 - **Extensions:** Catalog installs verify the archive SHA-256, scan the extracted tree (including Python AST) and start disabled by default. Review the directory hash and findings before enabling. A changed tree needs renewed trust. [`modules/.gitattributes`](../modules/.gitattributes) pins text under `modules/` to LF so checkout line endings do not change official module hashes. [Extension code](extension-agent-guide.md) runs in process; the scan is not a sandbox. For example, `@rag` queries `POST /api/ext/local-rag/context`; only attach content you intend to share with the target CLI.
 - **Optional modules:** Manage provider URLs and API keys in the [`model-gateway`](../modules/model-gateway/README.md) panel. Its `config_schema` covers the forwarding switch (`enabled`), initial channel (`active_channel`) and default timeout (`timeout_s`). The first version of [`issue-tracker`](../modules/issue-tracker/README.md) lets you pull issues, preview tasks and copy prompts for Commander. It does not create worktrees.
@@ -114,7 +130,7 @@ The Hub keeps a separate ledger in the same local SQLite database, not in the SS
 
 Non-read-only seats in Git repositories use separate worktrees. Read-only seats and eligible local non-Git workspaces may use the original workspace. Normal removal checks `git status --porcelain` first; a dirty worktree stays in place with `409 dirty_worktree`.
 
-If concurrent seats in a room would use overlapping workspace roots on the same node, the Hub rejects the batch before dispatch with `409 workspace_conflict`. This includes multiple `read_only` seats sharing one source workspace. Both `read_only` and `plan` are `prompt_only`: `TurnRequest` has no field for adapter-enforced read-only execution, so the agent can still modify files.
+If concurrent seats in a room would use overlapping workspace roots on the same node, the Hub rejects the batch before dispatch with `409 workspace_conflict`. This includes multiple `read_only` seats sharing one source workspace. Both `read_only` and `plan` request `execution_policy: read_only` on capable adapters. Prompt-only guidance does not prevent writes.
 
 In `divide`, seats split implementation and review. In `independent`, only questions without an explicit `@` seat mention enter `blind_collect`. Explicit mentions route the question to the named seats instead. Blind isolation is limited to Room messages, peer questions via Room MCP, search and `/made`. It is not an OS-level filesystem sandbox. After collection, the lead seat synthesizes the answers.
 

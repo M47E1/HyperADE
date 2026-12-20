@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+#### Project Aegis
+
+- **Execution policy.** Keep host defaults or choose `read_only`, `workspace_auto` or `full_access` per turn. Commander distinguishes enforced read-only from prompt-only guidance. The new `claude-acp` preset is separate from native Claude Code.
+- **Worktrees.** Share dependency directories with `@link` junctions or symlinks, assign port slots and batch-prune clean, merged worktrees.
+- **Review and triage.** Annotate individual Diff lines or ranges for rework or Second Look. The mobile triage card brings the next pending inbox decision to the home screen.
+
 ## [1.0.2] — 2026-12-21
 
 #### Windows desktop

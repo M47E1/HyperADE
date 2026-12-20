@@ -15,8 +15,14 @@ _PRIVATE = re.compile(r"\.(?:env|git\b|ssh\b|aws\b|gnupg\b|codex\b|claude\b|hype
                       r"credential|secret|password|api[_-]?key|token\b|private[_-]?key", re.I)
 
 
+def always_ask(tool):
+    # Mirrors rooms.ALWAYS_ASK_TOOLS without importing the state store into an adapter.
+    return any(re.search(r"ExitPlanMode|AskUserQuestion", str(tool.get(key, "")), re.I)
+               for key in ("title", "name", "toolName", "tool_name", "tool", "kind"))
+
+
 def permission_action(policy, root, tool):
-    if policy == "default":
+    if policy == "default" or always_ask(tool):
         return None
     kind = tool.get("kind")
     title = " ".join(str(tool.get(k, "")) for k in ("title", "name", "toolName", "tool_name", "tool"))

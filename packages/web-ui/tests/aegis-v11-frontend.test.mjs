@@ -94,8 +94,8 @@ test('selector gates unsupported tiers, reports actual enforcement and allows a 
   assert.match(text(full), /FULL ACCESS/);
   button(full, 'Return to default').onClick();
   assert.deepEqual(changes, ['default']);
-  assert.match(text(PolicySelector({ ...props, readOnlyEnforced: true })), /ENFORCED/);
-  assert.match(text(PolicySelector({ ...props, policySupport: adapters.experimental_acp.policy_support, readOnlyEnforced: true })), /PROMPT-ONLY/);
+  assert.ok(find(PolicySelector(props), 'button').slice(1, 4).every(b => b.disabled));
+  assert.match(text(PolicySelector({ ...props, policySupport: adapters.experimental_acp.policy_support })), /PROMPT-ONLY/);
   for (const key of Object.keys(error_codes)) assert.ok(i18n.lookup(policyErrorKey({ code: key })));
   assert.equal(policyErrorKey({ code: '__proto__' }), undefined);
   for (const gates of [{ canFullAccess: false, inWorktree: false }, { policySupport: { workspace_auto: 'unsupported', full_access: 'unsupported' } }]) {
@@ -107,6 +107,18 @@ test('selector gates unsupported tiers, reports actual enforcement and allows a 
     }
   }
   assert.deepEqual(changes, ['default']);
+});
+
+test('turn errors use the Hub error field, not the optional message', async ctx => {
+  const { startTurn } = await import(routeApiUrl);
+  const { error_codes } = await fixture('execution_policy');
+  globals(ctx, { location: { origin: 'http://localhost' } });
+  const fetch = ctx.mock.method(globalThis, 'fetch');
+  for (const { status, code } of Object.values(error_codes)) {
+    fetch.mock.mockImplementation(async () => Response.json({ error: code, message: 'detail' }, { status }));
+    await assert.rejects(startTurn(target, { prompt: 'x' }), e =>
+      e.status === status && e.code === code && policyErrorKey(e) === policyErrorKey(code));
+  }
 });
 
 test('explicit read-only support overrides legacy claims in both selectors, including unsupported', async ctx => {
@@ -123,7 +135,9 @@ test('explicit read-only support overrides legacy claims in both selectors, incl
   for (const mode of ['prompt_only', 'enforced', 'unsupported']) {
     adapter.policy_support = { read_only: mode };
     assert.equal(classifyAdapterReadOnly(adapter), mode);
-    const selector = PolicySelector({ value: 'default', policySupport: adapter.policy_support, readOnlyEnforced: true });
+    assert.equal(classifyAdapterReadOnly(adapter, false), mode === 'unsupported' ? mode : 'prompt_only');
+    assert.equal(classifyAdapterReadOnly({ ...adapter, skip_permissions: true }), mode === 'unsupported' ? mode : 'prompt_only');
+    const selector = PolicySelector({ value: 'default', policySupport: adapter.policy_support });
     const read = find(selector, 'button')[1];
     assert.equal(read.disabled, mode === 'unsupported');
     assert.equal(text(read.children), { enforced: 'Read onlyENFORCED', prompt_only: 'Read onlyPROMPT-ONLY', unsupported: 'Read only' }[mode]);
@@ -133,39 +147,50 @@ test('explicit read-only support overrides legacy claims in both selectors, incl
   }
 });
 
-test('real Commander policy gates and turn wire omit defaults and downgrade remote, demo and unisolated requests', async ctx => {
-  const calls = hub(ctx, () => ({ thread_id: 't' }));
+async function commanderSend() {
+  const { adapters } = await fixture('execution_policy');
   const { send } = await import(await moduleUrl('views/CommanderView.tsx', {}, src => [
     "import { startTurn } from '../routeApi';",
-    "export function send(target, policy, local_setup=true, transport='loopback', demo=false, isolate=true) {",
-    "const mesh={local_setup}, node={transport}, tree=null, policySupport=undefined;",
+    "export function send(target, policy, policySupport, fullPrompt, local_setup=true, id='desk', demo=false, isolate=true, can_full_access=true) {",
+    "const mesh={local_setup,can_full_access,self:{id:'desk'}}, node={id}, tree=null;",
     src.slice(src.indexOf('  const localSetup ='), src.indexOf('  useEffect(() => { if (executionPolicy')),
-    "const fullPrompt='x', thread='t', workspace='w', model='', effort='', media_ids=[], retryId={}, newId=()=> 'r', expectedSeq=()=>1, eventVersion=()=>0;",
+    "const thread='t', workspace='w', model='', effort='', media_ids=[], retryId={}, newId=()=> 'r', expectedSeq=()=>1, eventVersion=()=>0;",
     src.slice(src.indexOf('        const body = { prompt: fullPrompt'), src.indexOf('        const receipt = await startTurn')),
     "return startTurn(target, { ...body, request_id: request, expected_turn_seq: seq }); }",
   ].join('\n')));
+  return (policy, prompt = 'x', ...args) => send(target, policy, adapters.codex.policy_support, prompt, ...args);
+}
+
+test('real Commander policy gates and turn wire omit defaults and downgrade remote, demo and unisolated requests', async ctx => {
+  const calls = hub(ctx, () => ({ thread_id: 't' }));
+  const send = await commanderSend();
   for (const policy of protocol.EXECUTION_POLICIES) {
-    await send(target, policy);
+    await send(policy);
     const [url, method, body] = calls.at(-1);
     assert.equal(url, path + '/turns');
     assert.equal(method, 'POST');
     if (policy === 'default') assert.ok(!Object.hasOwn(body, 'execution_policy'));
     else assert.equal(body.execution_policy, policy);
   }
-  for (const args of [['full_access', false], ['full_access', true, 'lan'], ['full_access', true, 'loopback', true],
-    ['workspace_auto', true, 'loopback', false, false]]) {
-    await send(target, ...args);
+  for (const [policy, ...args] of [['full_access', false], ['full_access', true, 'peer'], ['full_access', true, 'desk', true],
+    ['full_access', true, 'desk', false, true, false], ['workspace_auto', true, 'desk', false, false]]) {
+    await send(policy, 'x', ...args);
     assert.ok(!Object.hasOwn(calls.at(-1)[2], 'execution_policy'));
   }
 });
 
 test('drawer lists only managed trees, copies env and refreshes after local prune with localized outcomes', async ctx => {
-  const tree = { task_id: 'one', is_hyperade: true, path: '/one', branch: 'hyperade/one', slot_id: 1,
+  const { slot_vectors } = await fixture('worktree_runtime');
+  const head = 'a'.repeat(40);
+  const tree = { task_id: 'one', is_hyperade: true, path: '/one', branch: 'hyperade/one', ...slot_vectors[0],
     dirty: true, dirty_count: 3, ahead: 2, behind: 1, linked_dirs: ['.venv'] };
-  const skipped = ['dirty_worktree', 'unmerged_branch', 'unreadable', 'branch_not_deleted', 'git_failed']
+  const skipped = ['dirty_worktree', 'unmerged_branch', 'unreadable', 'locked_worktree', 'git_failed']
     .map(reason => ({ branch: 'skip/' + reason, task_id: reason, reason }));
-  const calls = hub(ctx, url => url.endsWith('prune') ? { target_ref: 'main', pruned: [tree], skipped }
-    : [{ branch: 'not-managed' }, tree, { ...tree, path: '/two', dirty: false }, { ...tree, path: '/three', dirty: null }]);
+  skipped.push({ ...tree, ok: true, branch_deleted: false, reason: 'branch_not_deleted' });
+  const second = { ...tree, task_id: 'two', branch: 'hyperade/two', path: '/two', dirty: false };
+  const pruned = [{ ...second, ok: true, branch_deleted: true }];
+  const calls = hub(ctx, url => url.endsWith('prune') ? { target_ref: head, pruned, skipped }
+    : [{ branch: null, head, task_id: null }, tree, second, { ...tree, path: '/three', dirty: null }]);
   let copied, write, refreshed = 0;
   globals(ctx, { navigator: { clipboard: { writeText: s => { copied = s; } } } });
   const props = { target, workspaceId: 'w 1', localSetup: false, onPruned: () => refreshed++,
@@ -205,12 +230,31 @@ test('drawer lists only managed trees, copies env and refreshes after local prun
   assert.equal(typeof write, 'function');
   await act(write);
   await flush();
-  assert.deepEqual(calls[1], [path + '/worktrees/prune', 'POST', { workspace_id: 'w 1' }]);
+  assert.deepEqual(calls[1], [path + '/worktrees/prune', 'POST', { workspace_id: 'w 1', target_ref: head }]);
   assert.equal(refreshed, 1);
   assert.equal(calls.length, 3);
-  assert.match(text(paint()), /Pruned.*Uncommitted changes.*Branch not merged.*Cannot read worktree.*Branch not deleted.*Git operation failed/);
+  assert.match(text(paint()), /Uncommitted changes.*Branch not merged.*Cannot read worktree.*Worktree locked.*Git operation failed.*Pruned.*Branch not deleted/);
   await pruneWorktrees(target, 'w', 'release');
   assert.deepEqual(calls.at(-1)[2], { workspace_id: 'w', target_ref: 'release' });
+  const { clearDraft } = await import(await moduleUrl('views/CommanderView.tsx', {}, src => [
+    "export function clearDraft(paths, path) { let cleared = false; const draftTree={}, treeTask={}, primaryRaceMeta=null, selection={workspace:'source'};",
+    "const setCreated=()=>{}, refreshWorkspaces=()=>{}, setListRefresh=()=>{}, setTreeNotice=()=>{}, isCurrent=()=>true, choose=()=>{cleared=true}, matchWorkspace=()=>({path}), pathKey=p=>p;",
+    src.slice(src.indexOf('  function treeRemoved('), src.indexOf('  function chooseProvider(')),
+    "treeRemoved('', paths); return cleared; }",
+  ].join('\n')));
+  for (const id of [tree.task_id, second.task_id]) {
+    let removed, paths;
+    props.activeTask = id;
+    props.onPruned = (value, deleted) => { removed = value; paths = deleted; };
+    const before = calls.length;
+    prune().onClick();
+    await act(write);
+    await flush();
+    assert.equal(removed, true, 'pruned and branch_not_deleted both remove the active checkout');
+    assert.equal(clearDraft(paths, id === tree.task_id ? second.path : tree.path), true);
+    assert.equal(clearDraft(paths, '/kept'), false);
+    assert.deepEqual(calls.slice(before).map(c => c[1]), ['POST'], 'do not reload a removed workspace');
+  }
 });
 
 const note = { path: 'src/a.ts', side: 'new', line: 7, snippet: 'a', comment: 'fix' };
@@ -276,7 +320,7 @@ test('malformed, hostile or blocked session storage cannot break review', ctx =>
 test('live review restores by node, adapter, workspace, thread and head only; never persist checkpoints', async ctx => {
   let head = 'abcdef012', focus, sent;
   const files = [{ path: note.path }];
-  hub(ctx, url => url.includes('/summary?') ? { head, files: [] } : { files });
+  const calls = hub(ctx, url => url.includes('/summary?') ? { head, files: [] } : { files });
   const map = new Map();
   globals(ctx, { sessionStorage: { getItem: k => map.get(k), setItem: (k, v) => map.set(k, v), removeItem: k => map.delete(k) } });
   const open = async extra => {
@@ -310,13 +354,17 @@ test('live review restores by node, adapter, workspace, thread and head only; ne
   find(restored.paint(), 'button').find(b => b.class === 'primary').onClick();
   assert.equal(focus, commentsMarkdown([note], head));
   assert.equal(sent, focus);
+  const send = await commanderSend();
+  await send('read_only', sent);
+  assert.deepEqual(calls.at(-1), [path + '/turns', 'POST', { prompt: focus, thread_id: 't', workspace_id: 'w',
+    request_id: 'r', expected_turn_seq: 1, execution_policy: 'read_only' }]);
   restored.pane().change([]);
   assert.equal(map.size, 0);
 });
 
 for (const mode of ['accept', 'filtered', 'question', 'choice']) {
   test('triage ' + mode + ' resolves the top decision, refreshes the count and emits inbox.updated', async ctx => {
-    const item = { id: 'item/1', title: 'Review', summary: 'Inspect change', source: 'adapter', risk_level: 'high',
+    const item = { id: 'a'.repeat(32), title: 'Review', summary: 'Inspect change', source: 'adapter', risk_level: 'high',
       node_id: 'desk', adapter_id: 'codex', filtered: mode === 'filtered', kind: mode === 'question' ? 'question' : 'approval' };
     if (mode === 'choice') item.options = [{ optionId: 'unsafe', kind: 'allow_always' }, { optionId: 'once', kind: 'allow_once' }];
     let events = 0, done = false;
@@ -360,7 +408,7 @@ for (const mode of ['accept', 'filtered', 'question', 'choice']) {
     }
     button(controls(), { accept: 'Accept', decline: 'Decline', answer: 'Answer' }[payload.decision]).onClick();
     await flush();
-    assert.deepEqual(calls[1], ['/api/inbox/item%2F1/resolve', 'POST', payload]);
+    assert.deepEqual(calls[1], [`/api/inbox/${item.id}/resolve`, 'POST', payload]);
     assert.equal(events, 1);
     assert.deepEqual(counts.slice(-2), [2, 0]);
     assert.equal(paint(), null);

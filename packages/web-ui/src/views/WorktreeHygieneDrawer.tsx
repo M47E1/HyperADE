@@ -9,7 +9,7 @@ import './worktreeHygiene.css';
 
 const reasons: Record<string, Key> = {
   dirty_worktree: 'treeDirtySkip', unmerged_branch: 'treeUnmerged', unreadable: 'treeUnreadable',
-  branch_not_deleted: 'treeKept', git_failed: 'treeGitFailed',
+  branch_not_deleted: 'treeKept', git_failed: 'treeGitFailed', locked_worktree: 'treeLocked',
 };
 
 function TreeRow({ entry }: { entry: WorktreeEntry }) {
@@ -36,11 +36,15 @@ function TreeRow({ entry }: { entry: WorktreeEntry }) {
   </article>;
 }
 
-export default function WorktreeHygieneDrawer({ target, workspaceId, localSetup, demo, disabled, busy, run, close, onPruned }: {
-  target: AgentTarget; workspaceId: string; localSetup: boolean; demo: boolean; close: () => void; onPruned: () => void;
+export default function WorktreeHygieneDrawer({ target, workspaceId, activeTask, localSetup, demo, disabled, busy, run, close, onPruned }: {
+  target: AgentTarget; workspaceId: string; activeTask?: string; localSetup: boolean; demo: boolean; close: () => void;
+  onPruned: (removed: boolean, paths: string[]) => void;
   disabled: boolean; busy: boolean; run: GitAction;
 }) {
-  const [managed, setManaged] = useState<WorktreeEntry[]>([]);
+  const [trees, setTrees] = useState<WorktreeEntry[]>([]);
+  const managed = trees.filter(row => row.is_hyperade);
+  // HEAD in a linked checkout can be the very branch we are trying to protect.
+  const targetRef = trees[0]?.head;
   const [result, setResult] = useState<PruneResult>();
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -50,19 +54,22 @@ export default function WorktreeHygieneDrawer({ target, workspaceId, localSetup,
     const abort = new AbortController();
     setLoading(true); setError('');
     void readWorktrees(target, workspaceId, abort.signal).then(rows => {
-      if (!abort.signal.aborted) setManaged(rows.filter(row => row.is_hyperade));
-    }).catch(err => { if (!abort.signal.aborted) setError(errorText(err)); })
+      if (!abort.signal.aborted) setTrees(rows);
+    }).catch(err => { if (!abort.signal.aborted) { setTrees([]); setError(errorText(err)); } })
       .finally(() => { if (!abort.signal.aborted) setLoading(false); });
     return () => abort.abort();
   }, [target, workspaceId, tick]);
-  const locked = !localSetup || demo || disabled || busy || loading || !managed.length;
+  const locked = !localSetup || demo || disabled || busy || loading || !managed.length || !targetRef;
   function prune() {
     if (locked) return;
     return run(async () => {
       setError(''); setResult(undefined);
-      setResult(await pruneWorktrees(target, workspaceId));
-      refresh(); onPruned();
-    }, setError);
+      const result = await pruneWorktrees(target, workspaceId, targetRef);
+      const deleted = [...result.pruned, ...result.skipped.flatMap(row => 'ok' in row && row.ok ? [row] : [])];
+      const removed = deleted.some(row => row.task_id === activeTask || row.path === workspaceId);
+      if (!removed) { setResult(result); refresh(); }
+      onPruned(removed, deleted.map(row => row.path));
+    }, message => setError(message === 'worktree_in_use_by_room' ? t('treeRoomReserved') : message));
   }
   return <Modal title={t('treeHygiene')} close={close} busy={busy}>
     <div class="tree-hygiene stack">
@@ -73,9 +80,9 @@ export default function WorktreeHygieneDrawer({ target, workspaceId, localSetup,
       {error && <Notice error>{error}</Notice>}
       {result && <div role="status">
         <strong>{result.target_ref}</strong>
-        {result.pruned.map(row => <p key={row.task_id}>{t('treePruned')} · {row.branch}
-          {row.branch_deleted === false && ' · ' + t('treeKept')}</p>)}
-        {result.skipped.map(row => <p key={row.task_id}>{t('treeSkipped')} · {row.branch} · {Object.hasOwn(reasons, row.reason) ? t(reasons[row.reason]) : row.reason}</p>)}
+        {result.pruned.map(row => <p key={row.task_id}>{t('treePruned')} · {row.branch}</p>)}
+        {result.skipped.map(row => <p key={row.task_id}>{t('ok' in row && row.ok ? 'treePruned' : 'treeSkipped')} · {row.branch}
+          {' · '}{Object.hasOwn(reasons, row.reason) ? t(reasons[row.reason]) : row.reason}</p>)}
       </div>}
       {!loading && !managed.length && !error && <Notice>{t('treeEmpty')}</Notice>}
       {managed.map(entry => <TreeRow key={entry.path} entry={entry}/>)}

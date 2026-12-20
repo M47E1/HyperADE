@@ -48,9 +48,9 @@ _END = ("turn.completed", "turn.failed", "turn.stopped")
 _INACTIVE = ("removed", "dormant")
 _FENCE_NONE, _FENCE_ALIAS, _FENCE_ALL = 0, 1, 2
 _REJECTED = ("thread_busy", "stale_turn_seq", "adapter_busy", "turn_rejected", "worktree_isolation_required",
-             "unsupported_policy", "worktree_required_for_auto", "owner_loopback_required",
+             "unsupported_policy", "worktree_required_for_auto", "owner_loopback_required", "request_policy_conflict",
              "adapter_retired", "invalid_request", "unsupported", "not_found", "auth_required", "payload_too_large",
-             "session_not_found", "thread_not_found", "denied")
+             "session_not_found", "session_unavailable", "thread_not_found", "denied")
 _RULES = ("Never push or merge. Never share raw directories, credentials, logs or environment. "
           "For cross-node handoff use Task Handoff (verify patch_sha256) and Drop v2. "
           "Ask the operator for approval when required; silence is not consent.")
@@ -131,6 +131,14 @@ def _same_node(turn, node):
 
 def _overlaps(roots, node, path):
     return any(n == node and (path.is_relative_to(r) or r.is_relative_to(path)) for n, r in roots)
+
+
+def _supports_policy(meta, policy):
+    support = meta.get("policy_support")
+    level = support.get(policy) if isinstance(support, dict) else None
+    if level == "unsupported":
+        raise AdapterError(400, "unsupported_policy", "Adapter does not support this Room policy")
+    return level in ("enforced", "prompt_only")
 
 
 def _workspace_conflict():
@@ -689,7 +697,9 @@ class RoomRunner:
         context = self._context(seat, owner)
         node = self.hub._peek_node(seat["node_id"])
         meta = dict(turn_adapter_meta(node, seat["adapter_id"]), id=seat["adapter_id"])
-        return dict(context, execution_policy=_TIERS[tier][0],
+        policy = _TIERS[tier][0]
+        _supports_policy(meta, policy)
+        return dict(context, execution_policy=policy,
                     policy_enforcement=rooms.permission_enforcement(meta | context, tier))
 
     def _add(self, db, rid, data, owner):
@@ -772,24 +782,61 @@ class RoomRunner:
         raise AdapterError(409, "unmanaged_worktree", "Room worktree unavailable")
 
     @contextmanager
-    def worktree_claim(self, node_id, task, *, deleting=False):
+    def worktree_claim(self, node_id, task, *, deleting_from=None):
         """Cover creation through ledger commit, including the gap before a seat owns the tree."""
         key = node_id, task
+        seats = []
         with self.hub.lock:
-            busy = key in self._tree_claims
-            if deleting and not busy:
+            # A batch (task=None) excludes new seat checkouts while the node prunes.
+            busy = any(n == node_id and (task is None or t is None or t == task) for n, t in self._tree_claims)
+            if deleting_from and not busy:
                 with self.hub.store.transaction() as db:
-                    busy = db.execute("""SELECT 1 FROM room_seats s JOIN rooms r ON r.id=s.room_id
-                                         WHERE s.node_id=? AND s.worktree_task_id=?
-                                         AND s.status!='removed' AND r.status!='deleted' LIMIT 1""", key).fetchone()
+                    seats = [dict(row) for row in db.execute("""
+                        SELECT s.node_id, s.adapter_id, s.workspace_id, s.worktree_task_id
+                        FROM room_seats s JOIN rooms r ON r.id=s.room_id
+                        WHERE s.node_id=? AND s.status!='removed' AND r.status!='deleted'""", (node_id,))]
+                    busy = task is not None and any(s["worktree_task_id"] == task for s in seats)
             if busy:
                 raise AdapterError(409, "worktree_in_use_by_room", "Checkout reserved by a Room")
             self._tree_claims.add(key)
         try:
+            if seats:
+                node, adapter, workspace = deleting_from
+                target = dict(node_id=node_id, adapter_id=adapter)
+                rows = self._request(target, "GET", "worktrees", node=node, workspace_id=workspace)
+                trees = [w for w in rows if w.get("is_hyperade") and (task is None or w["task_id"] == task)]
+                if trees and self._room_uses_tree(node, adapter, seats, trees):
+                    raise AdapterError(409, "worktree_in_use_by_room", "Checkout reserved by a Room")
             yield
         finally:
             with self.hub.lock:
                 self._tree_claims.discard(key)
+
+    def _room_uses_tree(self, node, adapter, seats, trees):
+        # Removal unregisters a checkout across adapters. Resolve opaque IDs in each seat's own catalog.
+        tasks = {tree["task_id"] for tree in trees}
+        ids = {tree.get("workspace_id") for tree in trees}
+        roots = {self._normalized_root(node, tree["path"]) for tree in trees}
+
+        def reserved(path):
+            workspace = self._normalized_root(node, path)
+            return any(workspace.is_relative_to(root) for root in roots)
+
+        catalogs = {}
+        for seat in seats:
+            aid, wid = seat["adapter_id"], seat["workspace_id"]
+            if seat["worktree_task_id"] in tasks or (aid == adapter and wid in ids):
+                return True
+            if PureWindowsPath(wid).is_absolute() or PurePosixPath(wid).is_absolute():
+                if reserved(wid):
+                    return True
+                continue
+            if aid not in catalogs:
+                catalogs[aid] = self._request(seat, "GET", "workspaces", node=node)
+            for w in catalogs[aid]:
+                if w.get("id") == wid and w.get("path") and reserved(w["path"]):
+                    return True
+        return False
 
     @staticmethod
     def _checkout_id(seat, catalog, path):
@@ -929,6 +976,8 @@ class RoomRunner:
             except AdapterError as exc:
                 if _executed(exc):
                     raise
+                if exc.code == "not_git_repository" and seat["permission_tier"] == "auto_edit":
+                    raise AdapterError(400, "worktree_required_for_auto", "Auto edit requires a managed worktree") from None
                 if exc.code == "not_git_repository" and isinstance(node, EmbeddedNode):
                     # A registered local directory outside any Git repo is the only fallback.
                     roots = {Path(w["path"]) for w in node.app.list_workspaces(seat["adapter_id"])
@@ -954,6 +1003,10 @@ class RoomRunner:
             if len(paths) != 1:
                 raise AdapterError(409, "workspace_unavailable", "Cannot resolve room workspace")
             path = paths.pop()
+        return self._normalized_root(node, path)
+
+    @staticmethod
+    def _normalized_root(node, path):
         # Remote paths must not be resolved against the Hub filesystem.
         if not isinstance(path, str) or not path:
             raise AdapterError(409, "workspace_unavailable", "Missing room workspace root")
@@ -1244,6 +1297,10 @@ class RoomRunner:
                     for tier in (seats[0]["permission_tier"], data.get("permission_tier")):
                         if tier is not None:
                             rooms.require_permission_allowed(tier, **self._context(target, owner))
+                    # Both rebind and reader detachment reset to ask before applying a restriction.
+                    self._seat_policy(target, "ask", owner)
+                    if data.get("permission_tier") is not None:
+                        self._seat_policy(target, data["permission_tier"], owner)
             stopping = []
             if action in ("stop", "pause"):
                 pause = data.get("pause_room", True)
@@ -1422,8 +1479,8 @@ class RoomRunner:
                 turns.clear()
                 return charge["event"]
         for turn in turns:
-            context = self._context(turn.seat, turn.owner)
             if turn.task:
+                context = self._context(turn.seat, turn.owner)
                 turn.task = rooms.claim_task(db, rid, turn.task["id"], turn.seat["id"],
                                              expected_task_epoch=turn.task["epoch"], **turn.guards, **context)
                 turn.prompt = (f"Assigned {turn.task['kind']} task {turn.task['id']} (epoch {turn.task['epoch']}). "
@@ -1432,7 +1489,8 @@ class RoomRunner:
             fresh = {"thread_id": None} if room["phase"] == "blind_collect" or turn.created else {}
             if turn.created:
                 fresh.update(turn.created)
-            turn.seat = rooms.seat_set_status(db, *turn.key, "busy", **fresh, **turn.guards, **context)
+            audit = self._seat_policy(turn.seat, turn.seat["permission_tier"], turn.owner)
+            turn.seat = rooms.seat_set_status(db, *turn.key, "busy", **fresh, **turn.guards, **audit)
         return None
 
     def _register(self, room, turns, msg):
@@ -1772,15 +1830,13 @@ class RoomRunner:
                 if turn.collection:
                     turn.collection.pending.add((*turn.origin, turn.workspace_id))
 
-            policy, tier = _TIERS[turn.seat["permission_tier"]]
+            policy = turn.seat["execution_policy"]
+            tier = _TIERS[turn.seat["permission_tier"]][1]
             prompt = f"{_RULES}\n{tier}\n\n" + self.hub.room_broker.guard.final_text(turn.prompt)
             if turn.collection:
                 prompt = "Answer independently. Do not access peer messages, search or artifacts.\n" + prompt
             body = {"workspace_id": turn.workspace_id, "request_id": turn.request_id, "prompt": prompt}
-            support = turn_adapter_meta(turn.node, turn.seat["adapter_id"]).get("policy_support")
-            if (policy != "default" and isinstance(support, dict) and support.get(policy) in ("enforced", "prompt_only")
-                    and (policy != "workspace_auto" or turn.seat["worktree_task_id"])
-                    and (policy != "full_access" or turn.owner and isinstance(turn.node, EmbeddedNode))):
+            if policy != "default" and _supports_policy(turn_adapter_meta(turn.node, turn.seat["adapter_id"]), policy):
                 body["execution_policy"] = policy
             if turn.seat["thread_id"]:
                 body["thread_id"] = turn.seat["thread_id"]

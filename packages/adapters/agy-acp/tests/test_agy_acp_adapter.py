@@ -157,7 +157,7 @@ class FakeAcp:
 
 
 class AcpTests(AdapterContractMixin, unittest.TestCase):
-    def make_adapter(self):
+    def make_adapter(self, **options):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name).resolve()
@@ -168,7 +168,7 @@ class AcpTests(AdapterContractMixin, unittest.TestCase):
                             b'{"type":"PLANNER_RESPONSE","text":"Hi"}\n')
         adapter = AgyAcpAdapter(exe=str(Path(sys.executable).resolve()), app_data_dir=self.root, brain_dir=self.brain,
                                 workspace_roots=(self.root,), spawn=self.fake.spawn,
-                                timeout=2, prompt_timeout=2)
+                                timeout=2, prompt_timeout=2, **options)
         self.addCleanup(adapter.close)
         return adapter
 
@@ -303,6 +303,23 @@ class AcpTests(AdapterContractMixin, unittest.TestCase):
         self.assertNotIn("--dangerously-skip-permissions", adapter.client.argv)
         opted_in.client.connection()
         self.assertEqual(self.fake.argv[0][-1], "--dangerously-skip-permissions")
+
+    def test_advisory_native_transcript_matches_clean_history_across_restart(self):
+        adapter = self.make_adapter(skip_permissions=True)
+        self.fake.hold = True
+        tid = adapter.start_turn(TurnRequest("first", execution_policy="read_only"))["thread_id"]
+        native = []
+        for text in ("first", "next"):
+            if native:
+                adapter.steer_or_stop(tid, "steer", text)
+            self._until(lambda: adapter.get_thread(tid)["messages"][-1]["text"] == "Reply")
+            sent = [m["params"]["prompt"][0]["text"] for m in self.fake.received if m.get("method") == "session/prompt"][-1]
+            self.assertTrue(sent.endswith("\n\n" + text))
+            native.extend([dict(type="USER_INPUT", text=sent), dict(type="PLANNER_RESPONSE", text="Reply")])
+            self._write(tid, b"".join((json.dumps(row) + "\n").encode() for row in native))
+            self.assertEqual([m["text"] for m in adapter.get_thread(tid)["messages"]],
+                             ["first", "Reply", "next", "Reply"][:len(native)])
+        adapter.steer_or_stop(tid, "stop")
 
     def test_set_mode_method_not_found_still_prompts(self):
         adapter = self.make_adapter()

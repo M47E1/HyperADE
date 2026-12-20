@@ -30,10 +30,11 @@ type AdapterLike = Pick<MeshAdapter, 'id' | 'capabilities' | 'policy_support'> &
 };
 
 export function classifyAdapterReadOnly(adapter?: AdapterLike, local = true): ReadOnlyMode | 'unsupported' {
-  if (adapter?.policy_support?.read_only) return adapter.policy_support.read_only;
+  if (adapter?.policy_support?.read_only === 'unsupported') return 'unsupported';
   if (!local || !adapter || adapter.skip_permissions === true) return 'prompt_only';
   const caps = adapter.capabilities;
   if (adapter.id === 'agy-acp' && caps?.approvals === false) return 'prompt_only';
+  if (adapter.policy_support) return adapter.policy_support.read_only ?? 'prompt_only';
   if (adapter.read_only_mode === 'enforced' || caps?.read_only_enforced === true) return 'enforced';
   return 'prompt_only';
 }
@@ -57,6 +58,7 @@ export function secondLookErrorInfo(err: unknown): SecondLookErrorInfo {
         : [];
       return { kind: 'sensitive', warnings };
     }
+    if (err.code === 'unsupported_policy') return { kind: 'other', key: 'policyUnsupported' };
     if (err.status === 403) return { kind: 'other', key: 'secondLookErrForbidden' };
     if (err.status === 413) return { kind: 'other', key: 'secondLookErrTooLarge' };
     if (err.status === 404) return { kind: 'other', key: 'secondLookErrNotFound' };

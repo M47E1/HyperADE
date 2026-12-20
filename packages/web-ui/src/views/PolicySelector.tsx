@@ -13,14 +13,14 @@ export function policyErrorKey(error: unknown) {
 
 type Props = {
   value: ExecutionPolicy; onChange: (policy: ExecutionPolicy) => void;
-  policySupport?: PolicySupport; readOnlyEnforced?: boolean; canFullAccess: boolean; inWorktree: boolean; disabled?: boolean;
+  policySupport?: Partial<PolicySupport>; canFullAccess: boolean; inWorktree: boolean; disabled?: boolean;
 };
 
-export function PolicySelector({ value, onChange, policySupport, readOnlyEnforced, canFullAccess, inWorktree, disabled }: Props) {
-  const mode = policySupport?.read_only ?? (readOnlyEnforced ? 'enforced' : 'prompt_only');
+export function PolicySelector({ value, onChange, policySupport, canFullAccess, inWorktree, disabled }: Props) {
   return <div class="cmd-policy row wrap" role="group" aria-label={t('policyTitle')}>
     {EXECUTION_POLICIES.map(policy => {
-      const hint = policy !== 'default' && policySupport?.[policy] === 'unsupported' ? t('policyUnsupported')
+      const mode = policySupport?.[policy] ?? 'unsupported';
+      const hint = policy !== 'default' && mode === 'unsupported' ? t('policyUnsupported')
         : policy === 'workspace_auto' && !inWorktree ? t('policyTree')
         : policy === 'full_access' && !canFullAccess ? t('policyOwner') : '';
       return <button key={policy} type="button" class={value === policy ? 'btn primary' : 'btn'} aria-pressed={value === policy}

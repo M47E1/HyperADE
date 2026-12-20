@@ -5,15 +5,18 @@ import { readWorkspaces } from './routeApi';
 import type { AgentTarget, Checkpoint, GitDiffResponse, Workspace } from './types';
 
 export type Worktree = {
-  task_id: string; branch: string; head?: string; dirty?: boolean | null; dirty_count?: number | null;
+  task_id: string; branch: string; head?: string | null; dirty?: boolean | null; dirty_count?: number | null;
   ahead?: number | null; behind?: number | null; slot_id?: number | null; port_base?: number | null; linked_dirs?: string[];
 };
-export type CreatedTree = Worktree & { workspace_id: string; workspace: Workspace };
+export type CreatedTree = Worktree & { workspace_id: string; workspace: Workspace; path: string; skipped_links?: string[] };
 export type GitAction = (write: () => Promise<void>, report: (message: string) => void) => void;
-export type WorktreeEntry = Omit<Worktree, 'task_id'> & { task_id: string | null; path: string; is_hyperade: boolean };
-type PruneEntry = Pick<Worktree, 'task_id' | 'branch'> & { branch_deleted?: boolean };
+export type WorktreeEntry = Omit<Worktree, 'task_id' | 'branch'> & {
+  task_id: string | null; branch: string | null; path: string; is_hyperade: boolean; locked: boolean;
+};
+type PruneEntry = Pick<Worktree, 'task_id' | 'branch'>;
+type Removed = PruneEntry & { ok: true; path: string; branch_deleted: boolean };
 export type PruneResult = {
-  target_ref: string; pruned: (PruneEntry & { ok?: boolean })[]; skipped: (PruneEntry & { reason: string })[];
+  target_ref: string; pruned: Removed[]; skipped: ((PruneEntry | Removed) & { reason: string })[];
 };
 export type Patch = Pick<GitDiffResponse, 'files' | 'diff' | 'truncated' | 'redacted' | 'binary'>;
 

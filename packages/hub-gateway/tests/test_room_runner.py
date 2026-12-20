@@ -87,17 +87,18 @@ class RoomRunnerTests(unittest.TestCase):
         self.server = stack.enter_context(running(GatewayServer(("127.0.0.1", 0), self.hub, token=TOKEN)))
         self.port = self.server.server_port
 
-    def node_request(self, *args, room_mcp=None):
+    def node_request(self, *args, room_mcp=None, allow_full_access=False):
         self.assertFalse(self.hub.lock._is_owned())
         self.assertTrue(self.hub.store._lock.acquire(timeout=2), "Node request under SQLite transaction")
         self.hub.store._lock.release()
         if room_mcp is not None:
             self.assertNotIn(b"room_mcp", args[3])
             self.assertNotIn(b"rmtok-", args[3])
-            return NodeApp.request(self, *args, room_mcp=room_mcp)
+            return NodeApp.request(self, *args, room_mcp=room_mcp, allow_full_access=allow_full_access)
         return NodeApp.request(self.app, *args)
 
-    def start_turn(self, adapter, payload, *, room_mcp):
+    def start_turn(self, adapter, payload, *, room_mcp, allow_full_access=False):
+        self.assertEqual(allow_full_access, payload.get("execution_policy") == "full_access")
         req = normalize_turn_request(payload, room_mcp=room_mcp)
         self.launches[req.request_id] = req.room_mcp
         return self.app.start_turn(adapter, payload)
@@ -189,6 +190,91 @@ class RoomRunnerTests(unittest.TestCase):
         self.finish(call)
         updated = self.seat(seat, permission_tier="plan")
         self.assertEqual((updated["execution_policy"], updated["policy_enforcement"]), ("read_only", "enforced"))
+
+    def test_auto_edit_never_runs_as_default_outside_git(self):
+        self.repo.mkdir()
+        self.app.health.return_value["adapters"]["codex"]["policy_support"] = {"workspace_auto": "enforced"}
+        self.room(dict(LOCAL, permission_tier="auto_edit"))
+        self.assertEqual(self.send(status=400)["error"], "worktree_required_for_auto")
+        self.assertFalse(self.calls)
+        self.assertIsNone(self.state()["seats"][0]["thread_id"])
+
+    def test_remote_non_git_auto_edit_rejected_before_turn(self):
+        node = self.hub.remote["peer"] = Mock()
+        self.addCleanup(self.hub.remote.pop, "peer")
+        self.room(dict(LOCAL, node_id="peer", permission_tier="auto_edit"))
+        node.request.return_value = reply({"error": "not_git_repository"}, 400)
+        self.assertEqual(self.send(status=400)["error"], "worktree_required_for_auto")
+        node.request.assert_called_once()
+        self.assertTrue(node.request.call_args.args[1].endswith("/worktrees"))
+
+    def test_explicitly_unsupported_room_policy_is_never_downgraded(self):
+        meta = self.app.health.return_value["adapters"]["codex"]
+        meta["policy_support"] = {"full_access": "unsupported"}
+        data = dict(title="Denied", mode="divide", seats=[dict(LOCAL, permission_tier="full_access")])
+        self.assertEqual(self.api("POST", data=data, status=400)["error"], "unsupported_policy")
+        seat, = self.room(READER)
+        self.seat(seat, 400, permission_tier="full_access")
+        meta["policy_support"]["read_only"] = "unsupported"
+        self.assertEqual(self.send(status=400)["error"], "unsupported_policy")
+        self.assertFalse(self.calls)
+        self.assertEqual(self.state()["seats"][0]["status"], "idle")
+
+    def test_dispatch_refreshes_upgraded_seat_policy(self):
+        seat, = self.room(READER)
+        with self.hub.store.transaction() as db:
+            db.execute("UPDATE room_seats SET execution_policy='default', policy_enforcement='prompt_only' WHERE id=?",
+                       (seat["id"],))
+        self.app.health.return_value["adapters"]["codex"]["policy_support"] = {"read_only": "enforced"}
+        self.send()
+        updated, = self.state()["seats"]
+        self.assertEqual((updated["execution_policy"], updated["policy_enforcement"]), ("read_only", "enforced"))
+        self.assertEqual(self.calls[0][0]["execution_policy"], updated["execution_policy"])
+
+    @unittest.skipUnless(shutil.which("git"), "Git required")
+    def test_unsupported_reader_change_preserves_checkout_and_thread(self):
+        repository(self.repo)
+        self.room(LOCAL)
+        self.send()
+        self.finish(self.calls[-1])
+        before, = self.state()["seats"]
+        path = Path(self.catalog[before["worktree_workspace_id"]])
+        fields = ("thread_id", "worktree_task_id", "worktree_branch")
+        self.assertTrue(all(before[k] for k in fields))
+        adapters = self.app.health.return_value["adapters"]
+        for change in ({}, {"action": "rebind", "adapter_id": "agy-acp"}):
+            aid = change.get("adapter_id", before["adapter_id"])
+            for policy in ("default", "read_only"):
+                meta = {"policy_support": {policy: "unsupported"}}
+                with self.subTest(change=change, policy=policy), patch.dict(adapters, {aid: meta}):
+                    error = self.api("POST", self.seat_path(before), dict(change, permission_tier="read_only"), 400)
+                    self.assertEqual(error["error"], "unsupported_policy")
+                    self.assertTrue(path.is_dir())
+                    after, = self.state()["seats"]
+                    self.assertEqual([after[k] for k in fields], [before[k] for k in fields])
+
+    @unittest.skipUnless(shutil.which("git"), "Git required")
+    def test_direct_read_only_workspace_blocks_prune_and_delete(self):
+        repository(self.repo)
+        tree = self.worktrees("codex", "source", "create", task_id="selected")
+        seat, = self.room(dict(READER, workspace_id=tree["workspace_id"]))
+        self.assertIsNone(seat["worktree_task_id"])
+        route = "/api/nodes/local/agents/codex/worktrees"
+        nested = Path(tree["path"]) / "empty"
+        nested.mkdir()
+        self.catalog["child"] = str(nested)
+        self.assertFalse(git(Path(tree["path"]), "status", "--porcelain"))
+        for wid in (tree["workspace_id"], tree["path"] + "/", "child", str(nested)):
+            if wid != seat["workspace_id"]:
+                self.seat(seat, action="rebind", workspace_id=wid, permission_tier="read_only")
+            self.assertEqual(self.api("POST", route + "/prune", {"workspace_id": "source"}, 409)["error"],
+                             "worktree_in_use_by_room")
+            self.assertEqual(self.api("DELETE", route + "/selected?workspace_id=source", status=409)["error"],
+                             "worktree_in_use_by_room")
+        self.worktrees("codex", "source", "create", task_id="unrelated")
+        self.assertTrue(self.api("DELETE", route + "/unrelated?workspace_id=source")["ok"])
+        self.assertTrue(Path(tree["path"]).is_dir())
+        self.assertIn(tree["workspace_id"], self.catalog)
 
     @unittest.skipUnless(shutil.which("git"), "Git required")
     def test_auto_edit_and_full_access_are_scoped_to_the_seat(self):
@@ -910,6 +996,9 @@ class RoomRunnerTests(unittest.TestCase):
             self.assertEqual(error, {"error": "not_found", **({"session_missing": True} if missing else {})})
             self.send(status=404)
             self.assertEqual(self.state()["seats"][0]["thread_id"], None if missing else "old")
+        for code in ("session_unavailable", "owner_loopback_required", "worktree_required_for_auto",
+                     "unsupported_policy", "request_policy_conflict"):
+            self.assertEqual(remote_error(409, code, "private diagnostic"), {"error": code})
         for code in ("unconfirmed_receipt", "internal_unknown", "node_request_failed"):
             self.room(seat, mode="independent")
             public = "unconfirmed_receipt" if code == "unconfirmed_receipt" else "node_request_failed"
@@ -1000,6 +1089,8 @@ class RoomRunnerTests(unittest.TestCase):
             self.assertNotIn("worktree_workspace_id", rooms.get_seat(db, self.rid, seat["id"]))
         route = "/api/nodes/local/agents/codex/worktrees/" + task + "?workspace_id=source&force=1"
         self.assertEqual(self.api("DELETE", route, status=409), {"error": "worktree_in_use_by_room"})
+        self.assertEqual(self.api("POST", "/api/nodes/local/agents/codex/worktrees/prune",
+                                  {"workspace_id": "source"}, 409), {"error": "worktree_in_use_by_room"})
         self.catalog["ambiguous"] = self.catalog[wid]
         self.assertIsNone(self.state()["seats"][0]["worktree_workspace_id"])
         del self.catalog["ambiguous"]

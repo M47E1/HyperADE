@@ -305,6 +305,7 @@ class NodeApp(AgentManagement):
             raise ValueError("Node public key does not match the seed")
         self.public_key = mesh.format_public_key(derived)
         # Keep the in-Hub local ID stable, but advertise a distinct, persistent mesh identity.
+        self._embedded = embedded
         self.mesh_node_id = "host-" + derived.hex()[:24] if embedded else node_id
         self._pairing = mesh.PairingCodeManager(
             self.mesh_node_id, name, self.public_key, extra_lan_cidrs=mesh.node_pairing_cidrs(self.allowed_cidrs))
@@ -496,6 +497,8 @@ class NodeApp(AgentManagement):
                 support = health.get("policy_support")
             if isinstance(support, dict):
                 metadata["policy_support"] = dict(support)
+                if support.get("workspace_auto") in ("enforced", "prompt_only"):
+                    metadata["verifies_workspace_auto"] = True
             if _has_probe(adapter):
                 metadata["probe_status"] = "unverified" if metadata["online"] else "not_installed"
             if health.get("steer_mode") in ("native", "restart"):
@@ -1078,7 +1081,33 @@ class NodeApp(AgentManagement):
 
         return self._write_turn(adapter, tid, None, restore)
 
-    def _start_checkpoint(self, adapter, req, prepare_workspace=None):
+    def _auto_workspace(self, adapter, req):
+        """Resolve the exact registered checkout, never an implicit default or a sibling."""
+        wid = req.workspace_id
+        try:
+            import hyperade_git_ops as ops
+        except ModuleNotFoundError:
+            return None
+        try:
+            if req.thread_id:
+                thread = adapter.get_thread(req.thread_id)
+                if not isinstance(thread, dict) or thread.get("id") != req.thread_id:
+                    return None
+                bound = self._thread_workspace(adapter, req.thread_id, thread)
+                if bound is None:
+                    return None
+                row, root = bound
+                if wid is not None and self._git_workspace(adapter.id, wid)[1] != root:
+                    return None
+            else:
+                row, root = self._git_workspace(adapter.id, wid)
+            if (root.parent.parent == self.data_dir / "worktrees" and is_plain_local(root) and root.resolve() == root
+                    and any(t["is_hyperade"] and Path(t["path"]) == root for t in ops.list_worktrees(root, self.data_dir))):
+                return row, root
+        except (AdapterError, ops.GitOpError, OSError, ValueError, TypeError, KeyError, RuntimeError):
+            return None
+
+    def _start_checkpoint(self, adapter, req, prepare_workspace=None, *, workspace=None):
         try:
             import hyperade_git_ops as ops
         except ModuleNotFoundError:
@@ -1087,8 +1116,9 @@ class NodeApp(AgentManagement):
             return adapter.start_turn(req)
 
         try:
-            workspace = None
-            if req.workspace_id:
+            if workspace:
+                req = replace(req, workspace_id=workspace[0]["id"])
+            elif req.workspace_id:
                 workspace = self._git_workspace(adapter.id, req.workspace_id)
             elif req.thread_id:
                 thread = adapter.get_thread(req.thread_id)
@@ -1207,14 +1237,18 @@ class NodeApp(AgentManagement):
         finally:
             run.lock.release()
 
-    def _write_turn(self, adapter, tid, expected, write, *, request_id=None, start=False, room=False, steer=False):
+    def _write_turn(self, adapter, tid, expected, write, *, request_id=None, start=False, room=False, steer=False,
+                    policy="default"):
         replay = (adapter.id, request_id) if request_id is not None else None
         with self._turn_lock:
             ledger = self._receipts.get(adapter.id)
-            if replay is not None and ledger is not None and (cached := ledger.get(request_id)) is not None:
-                return dict(cached)
-            key = self._turn_key(adapter, tid)
+            cached = ledger.get(request_id) if replay is not None and ledger is not None else None
             pending = self._pending.get(replay)
+            if (prior := cached or pending) and prior[0] != policy:
+                raise AdapterError(409, "request_policy_conflict", "Request ID already bound to another execution policy")
+            if cached:
+                return dict(cached[1])
+            key = self._turn_key(adapter, tid)
             if pending is None:
                 if key in self._busy:
                     raise AdapterError(409, "thread_busy", "Another thread write is in progress")
@@ -1223,9 +1257,9 @@ class NodeApp(AgentManagement):
                 if key is not None:
                     self._busy.add(key)
                 if replay is not None:
-                    self._pending[replay] = Future()
+                    self._pending[replay] = policy, Future()
         if pending is not None:
-            return dict(pending.result())
+            return dict(pending[1].result())
         try:
             result = write()
             with self._turn_lock:
@@ -1247,8 +1281,8 @@ class NodeApp(AgentManagement):
                     if replay is not None:
                         if ledger is None:
                             ledger = self._receipts.setdefault(adapter.id, IdempotencyLedger())
-                        ledger.put(request_id, result)
-                        self._pending.pop(replay).set_result(result)
+                        ledger.put(request_id, (policy, result))
+                        self._pending.pop(replay)[1].set_result(result)
                 elif isinstance(result, dict) and result.get("mode") == "restart":
                     result = dict(result, turn_seq=seq, node_instance_id=self.instance_id)
                 self._busy.discard(key)
@@ -1257,10 +1291,10 @@ class NodeApp(AgentManagement):
             with self._turn_lock:
                 self._busy.discard(key)
                 if replay is not None:
-                    self._pending.pop(replay).set_exception(exc)
+                    self._pending.pop(replay)[1].set_exception(exc)
             raise
 
-    def start_turn(self, adapter_id, payload, *, prepare_workspace=None, room_mcp=None):
+    def start_turn(self, adapter_id, payload, *, prepare_workspace=None, room_mcp=None, allow_full_access: bool = False):
         self._require_configured(adapter_id)
         adapter = self._adapter(adapter_id)
         expected = None
@@ -1268,9 +1302,13 @@ class NodeApp(AgentManagement):
             payload = dict(payload)
             expected = wire.validate_turn_seq(payload.pop("expected_turn_seq"))
         req = normalize_turn_request(payload, room_mcp=room_mcp)
-        if req.execution_policy != "default":
+        if req.execution_policy == "full_access" and not (self._embedded and allow_full_access is True):
+            raise AdapterError(403, "owner_loopback_required", "Direct local desktop owner required")
+        explicit = req.execution_policy != "default" or isinstance(payload, Mapping) and "execution_policy" in payload
+        if explicit:
             support = self.adapter_metadata(adapter_id).get("policy_support")
-            if not isinstance(support, dict) or support.get(req.execution_policy) not in ("enforced", "prompt_only"):
+            level = support.get(req.execution_policy) if isinstance(support, dict) else None
+            if req.execution_policy != "default" and level not in ("enforced", "prompt_only"):
                 raise AdapterError(400, "unsupported_policy", "Adapter does not support requested execution policy")
         if req.room_mcp and (adapter_id not in ROOM_ADAPTERS or prepare_workspace):
             raise AdapterError(403, "forbidden", "Room launch requires a local Room adapter")
@@ -1279,14 +1317,23 @@ class NodeApp(AgentManagement):
 
         def write():
             turn = req
+            workspace = None
+            if req.execution_policy == "workspace_auto":
+                workspace = self._auto_workspace(adapter, req)
+                if not workspace:
+                    raise AdapterError(400, "worktree_required_for_auto", "A managed worktree is required")
             if req.media_ids:
                 with self._media_lock:
                     attachments = tuple(resolve_media(self._media, key) for key in req.media_ids)
                 turn = replace(req, attachments=attachments)
-            return self._start_checkpoint(adapter, turn, prepare_workspace)
+            result = self._start_checkpoint(adapter, turn, prepare_workspace, workspace=workspace)
+            if explicit:
+                return dict(result, execution_policy=req.execution_policy,
+                            policy_enforcement="enforced" if level == "enforced" else "prompt_only")
+            return result
 
         return self._write_turn(adapter, req.thread_id, expected, write, request_id=req.request_id,
-                                start=True, room=req.room_mcp is not None)
+                                start=True, room=req.room_mcp is not None, policy=req.execution_policy)
 
     def steer_or_stop(self, adapter_id, thread_id, action, text="", *, expected_turn_seq=None):
         if action == "steer":
@@ -1329,10 +1376,10 @@ class NodeApp(AgentManagement):
     def stream_events(self, since_seq=0, heartbeat_seconds=15.0, stop_event=None):
         return self.events.stream(since_seq, heartbeat_seconds, stop_event)
 
-    def request(self, method, target, headers, body, *, allow_drop_share=False, room_mcp=None):
+    def request(self, method, target, headers, body, *, allow_drop_share=False, room_mcp=None, allow_full_access=False):
         """Dispatch a trusted in-process request without HTTP transport authentication."""
         return dispatch(self, method, *split_target(target), headers, body, cached_health=True,
-                        allow_drop_share=allow_drop_share, room_mcp=room_mcp)
+                        allow_drop_share=allow_drop_share, room_mcp=room_mcp, allow_full_access=allow_full_access)
 
     def _check_media_quota(self, incoming):
         if not is_plain_local(self._media):

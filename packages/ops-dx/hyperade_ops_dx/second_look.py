@@ -512,6 +512,9 @@ def run_second_look(hub, node_id: str, adapter_id: str, raw_tid: str, body: byte
         target_meta, target_ok = _adapter_metadata(target_node, target_adapter_id)
         if not source_ok or not target_ok:
             raise AdapterError(404, "not_found", "Unknown adapter")
+        support = target_meta.get("policy_support")
+        if isinstance(support, dict) and support.get("read_only") == "unsupported":
+            raise AdapterError(400, "unsupported_policy", "Adapter does not support read-only review")
 
         cross_node = target_node_id != source_node_id
         # Remote status does not attest that AGY permission bypass is disabled.
@@ -637,7 +640,6 @@ def run_second_look(hub, node_id: str, adapter_id: str, raw_tid: str, body: byte
             "branch": branch,
         }
         # The legacy read_only_enforced capability alone does not imply support for a new wire field.
-        support = target_meta.get("policy_support")
         request_read_only = (support.get("read_only") in ("enforced", "prompt_only") if isinstance(support, dict)
                              else target_meta.get("read_only_mode") == read_only_mode == "enforced")
         turn_body, fit_truncated = _fit_turn_payload(

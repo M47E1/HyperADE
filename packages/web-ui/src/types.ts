@@ -142,6 +142,7 @@ export interface MeshState {
   crypto_available?: boolean;
   can_check_update?: boolean;
   can_open_workspace?: boolean;
+  can_full_access?: boolean;
   local_setup?: boolean;
   self?: MeshPeer & MeshNode;
   peers?: (MeshPeer & MeshNode)[];
@@ -179,7 +180,7 @@ export interface AgentTarget { node: string; adapter: AdapterId }
 export type AgentCapabilities = Partial<Record<'steer' | 'approvals' | 'media' | 'models' | 'workspaces' | 'read_only_enforced', boolean>>;
 export type ProbeStatus = 'ready' | 'needs_login' | 'error' | 'not_installed' | 'unverified';
 export const probeLabel = { ready: 'connected', needs_login: 'login', error: 'startError', not_installed: 'missing', unverified: 'checking' } as const;
-export interface AgentHealth { online: boolean; policy_support?: PolicySupport; capabilities?: AgentCapabilities; steer_mode?: 'native' | 'restart'; probe_status?: ProbeStatus }
+export interface AgentHealth { online: boolean; policy_support?: Partial<PolicySupport>; capabilities?: AgentCapabilities; steer_mode?: 'native' | 'restart'; probe_status?: ProbeStatus }
 export interface MeshAdapter extends Partial<AgentHealth> { id: AdapterId; display_name?: string }
 export interface ModelCatalog {
   models: { id: string; label: string; efforts: string[]; default_effort: string | null }[];

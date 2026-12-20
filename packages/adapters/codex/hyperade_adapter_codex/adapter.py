@@ -168,7 +168,13 @@ class CodexAdapter:
         self.thread_roots, self.model_cache = {}, None
         self.workspaces = WorkspaceCatalog()
         self.register_workspace = self.workspaces.register
-        self.unregister_workspace = self.workspaces.unregister
+
+    def unregister_workspace(self, root):
+        self.workspaces.unregister(root)
+        with self.submit_lock, self.connect_lock, self.state_lock:
+            idle = [self._pool.pop(k) for k, c in list(self._pool.items()) if getattr(c, "worktree_root", None) == Path(root)
+                    and all(owner is not c for owner, _ in self.active.values())]
+        for conn in idle: conn.close()
 
     def _detach_connections(self):
         connections = list(self._pool.values())
@@ -554,6 +560,8 @@ class CodexAdapter:
             else:
                 thread = conn.call("thread/start", params)
             tid = _receipt_field(thread, "thread", "id")
+            if req.worktree_env and (cwd := params.get("cwd") or thread["thread"].get("cwd")):
+                conn.worktree_root = Path(cwd)
             with self.state_lock:
                 if conn.room and (tid in self.active or req.thread_id and tid != req.thread_id):
                     raise AdapterError(409, "thread_busy", "Conflicting Room thread")

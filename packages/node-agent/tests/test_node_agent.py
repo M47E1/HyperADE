@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, suppress
 from dataclasses import asdict
 from http.client import HTTPConnection
 from pathlib import Path
@@ -94,18 +94,34 @@ class NodeAgentTest(unittest.TestCase):
     def test_policy_gate_precedes_checkpoint(self):
         self.adapter.policy_support = {"read_only": "enforced", "workspace_auto": "prompt_only",
                                        "full_access": "unsupported"}
-        app = NodeApp(data_dir=self.root, adapters={"codex": self.adapter})
+        app = NodeApp(data_dir=self.root, adapters={"codex": self.adapter}, embedded=True)
         self.addCleanup(app.close)
         request = {"prompt": "go", "execution_policy": "full_access"}
         with patch.object(app, "_start_checkpoint") as checkpoint:
             for meta in (app.adapter_metadata("codex"), {}, {"policy_support": {}}, {"policy_support": True}):
                 with patch.object(app, "adapter_metadata", return_value=meta), self.assertRaises(AdapterError) as error:
-                    app.start_turn("codex", request)
+                    app.start_turn("codex", request, allow_full_access=True)
                 self.assertEqual((error.exception.status, error.exception.code), (400, "unsupported_policy"))
             checkpoint.assert_not_called()
-        for policy in ("default", "read_only", "workspace_auto"):
+        for policy in ("default", "read_only"):
             app.start_turn("codex", dict(request, execution_policy=policy))
             self.assertEqual(self.adapter.calls[-1].execution_policy, policy)
+
+    def test_paired_turn_cannot_grant_owner_or_auto(self):
+        self.adapter.policy_support = {"full_access": "enforced", "workspace_auto": "prompt_only"}
+        app = self.start_server(embedded=True)
+        self.pair(app)
+        session = self.handshake(app)
+        target = BASE + "/agents/codex/turns"
+        full = dict(prompt="go", execution_policy="full_access", request_id="owner")
+        auto = dict(prompt="go", execution_policy="workspace_auto", request_id="auto")
+        for body, status, code in ((full, 403, "owner_loopback_required"), (auto, 400, "worktree_required_for_auto")):
+            actual, error = self.json("POST", target, body, session=session)
+            self.assertEqual((actual, error["error"]), (status, code))
+        self.assertFalse(any(isinstance(call, TurnRequest) for call in self.adapter.calls))
+        result = app.request("POST", target, {}, encode_json(full), allow_full_access=True)
+        self.assertEqual(decode_json(result[2])["execution_policy"], "full_access")
+        self.assertEqual(self.json("POST", target, full, session=session)[0], 403)
 
     def test_owning_server_rejects_duplicate_bind(self):
         with NodeServer(Mock(), "127.0.0.1", 0, owns_app=True) as primary:
@@ -300,7 +316,9 @@ class NodeAgentTest(unittest.TestCase):
         return app
 
     def request(self, method, path, body=b"", headers=None):
-        self.conn.request(method, path, body if method != "GET" or body else None, headers or {})
+        # _reject sends Connection: close; getresponse reads the buffered rejection and resets the socket.
+        with suppress(BrokenPipeError, ConnectionResetError):
+            self.conn.request(method, path, body if method != "GET" or body else None, headers or {})
         with self.conn.getresponse() as reply:
             return reply.status, reply.getheaders(), reply.read()
 
@@ -594,6 +612,7 @@ class NodeAgentTest(unittest.TestCase):
             self.assertEqual(response.read(), b"")
 
     def test_thread_write_lease_sequence_and_replays(self):
+        self.adapter.policy_support = {"read_only": "enforced"}
         app = self.start_server()
         self.pair(app)
         session = self.handshake(app)
@@ -610,6 +629,11 @@ class NodeAgentTest(unittest.TestCase):
             self.assertIsInstance(body["message"], str)
             self.assertTrue(body["message"].strip())
 
+        conflict = dict(write, execution_policy="read_only")
+        assert_conflict(self.json("POST", base + "/turns", conflict, session=session), "request_policy_conflict")
+        self.assertEqual(self.json("POST", base + "/turns", dict(write, execution_policy="default"), session=session),
+                         (200, first))
+        self.assertEqual(len([c for c in self.adapter.calls if isinstance(c, TurnRequest)]), 1)
         changed = dict(write, request_id="new")
         assert_conflict(self.json("POST", base + "/turns", changed, session=session), "stale_turn_seq")
         for invalid in (-1, True, None, 1.0):
@@ -641,6 +665,31 @@ class NodeAgentTest(unittest.TestCase):
                         "stale_turn_seq")
         self.assertEqual(self.json("POST", thread + "/stop", {"expected_turn_seq": 2}, session=session)[0], 200)
         self.assertEqual(self.json("GET", thread, session=session)[1]["turn_seq"], 3)
+
+    def test_pending_turn_cannot_change_policy(self):
+        self.adapter.policy_support = {"read_only": "enforced", "workspace_auto": "enforced"}
+        app = self.start_server()
+        write = dict(prompt="review", request_id="pending", execution_policy="read_only")
+        entered, release = Event(), Event()
+
+        def start(*args, **kwargs):
+            entered.set()
+            if not release.wait(5):
+                raise TimeoutError("Test turn gate timed out")
+            return {"thread_id": "one"}
+
+        with patch.object(app, "_start_checkpoint", side_effect=start) as submit, ThreadPoolExecutor(1) as pool:
+            first = pool.submit(app.start_turn, "codex", write)
+            try:
+                self.assertTrue(entered.wait(3))
+                for policy in ("default", "workspace_auto"):
+                    with self.assertRaises(AdapterError) as error:
+                        app.start_turn("codex", dict(write, execution_policy=policy))
+                    self.assertEqual((error.exception.status, error.exception.code), (409, "request_policy_conflict"))
+            finally:
+                release.set()
+            self.assertEqual(first.result(5), app.start_turn("codex", write))
+            submit.assert_called_once()
 
     def test_revoke_evicts_all_peer_sessions_and_allows_new_key(self):
         app = self.start_server()
@@ -690,9 +739,11 @@ class NodeAgentTest(unittest.TestCase):
             headers = sign_session_request(session, "POST", path, **binding)
             headers.update({HEADER_SESSION: sid, HEADER_OFFSET: str(offset + wrong_offset),
                             "Content-Type": "application/octet-stream", "X-HyperADE-Content-SHA256": digest})
-            status, _, raw = self.request("POST", path, body, headers)
+            # Header checks precede body reads. Avoid unread bytes resetting the connection before the reply.
+            headers["Content-Length"] = str(len(body))
+            status, _, raw = self.request("POST", path, b"" if wrong_offset or mode == "unbound" else body, headers)
             if replay:
-                self.assertEqual(self.request("POST", path, body, headers)[0], 401)
+                self.assertEqual(self.request("POST", path, b"", headers)[0], 401)
             return status, decode_json(raw)
 
         self.assertEqual(upload(0, first[:-1] + b"z", first)[0], 400)

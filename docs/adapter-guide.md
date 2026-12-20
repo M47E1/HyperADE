@@ -20,7 +20,11 @@ The [universal ACP engine](../packages/adapters/acp/README.md) also accepts the 
 
 See the [execution policy contract](../packages/protocol/fixtures/execution_policy.json). Advertise `policy_support` on the adapter and in `health()`: `enforced` means a CLI or permission gate applies the policy, `prompt_only` is advisory, and `unsupported` rejects the request. Omitting `execution_policy` preserves host defaults. Explicit `read_only` overrides host launch defaults; `workspace_auto` requires a verified managed worktree; `full_access` requires the direct desktop owner and embedded node. Retain policy and node-only worktree parameters on steer; never accept `worktree_env` from the wire.
 
-Claude ACP and Antigravity try `session/set_mode` and independently gate ACP permission requests. Read-only denies unrecognized or mutating requests before the inbox. This gate only covers requests the CLI sends; permission bypass downgrades read-only to `prompt_only`. Unverified ACP integrations must not claim hard read-only.
+Claude ACP and Antigravity try `session/set_mode` and independently gate ACP permission requests. Under enforced read-only, the [write guard](../packages/adapters/acp/hyperade_adapter_acp/permissions.py) rejects edits, commands, diffs and unknown tools before the inbox, using `reject_once` or cancellation. This gate only covers requests the CLI sends; permission bypass downgrades read-only to `prompt_only`. ACP prefixes advisory instructions on both initial and restarted prompts. Unverified ACP integrations must not claim hard read-only.
+
+ACP permission requests for `ExitPlanMode` and `AskUserQuestion` always wait for a human, including under `full_access`. Native transcript reconciliation matches the sent prompt but displays the original user text.
+
+Pass the node's [worktree environment](../packages/protocol/fixtures/worktree_runtime.json) to the child process, not the parent environment. Do not reuse a resident process across different policy or port-slot settings. Pi RPC requires a resumable session to switch slots. Retire idle worktree connections on unregister. A shared `@link` directory is not an isolated copy.
 
 Keep the adapter in its own import package alongside the [existing adapters](../packages/adapters/). Depend on Python 3.10+ and [adapter base](../packages/adapters/base/README.md), not on the Hub, its HTTP server, or another adapter. The [protocol source](../packages/adapters/base/hyperade_adapter_base/protocol.py) defines the exact method signatures.
 

@@ -157,7 +157,7 @@ def _checkpoints(app, method, aid, tid, tail, query, body):
     raise AdapterError(404, "not_found", "Unknown checkpoint route")
 
 
-def _agent(app, method, parts, query, payload, cached_health, remote=False, room_mcp=None):
+def _agent(app, method, parts, query, payload, cached_health, remote=False, room_mcp=None, allow_full_access=False):
     match method, parts:
         case "GET", [aid, "threads"] if query.keys() <= {"cursor", "limit"}:
             limit = number(query.get("limit", "40"), 3)
@@ -188,9 +188,10 @@ def _agent(app, method, parts, query, payload, cached_health, remote=False, room
             return app.get_thread(aid, tid, remote=True) if remote else app.get_thread(aid, tid)
         case "POST", [aid, "turns"] if not query:
             reject_room_fields(payload)
-            if room_mcp is not None:
-                return app.start_turn(aid, payload, room_mcp=room_mcp)
-            return app.start_turn(aid, payload)
+            options = {"room_mcp": room_mcp} if room_mcp is not None else {}
+            if allow_full_access is True and not remote:
+                options["allow_full_access"] = True
+            return app.start_turn(aid, payload, **options)
         case "POST", [aid, "threads", tid, ("steer" | "stop") as action] if not query:
             text = payload.get("text", "")
             if payload.keys() - {"text", "expected_turn_seq"} or not isinstance(text, str):
@@ -207,7 +208,7 @@ def _agent(app, method, parts, query, payload, cached_health, remote=False, room
 
 
 def dispatch(app, method, parts, query, headers, body, *, cached_health=False, remote_peer=None, remote_session=None,
-             allow_drop_share=False, borrowed=False, room_mcp=None):
+             allow_drop_share=False, borrowed=False, room_mcp=None, allow_full_access=False):
     # Even an embedded app can also serve a paired peer. No transport route
     # (including the generic in-process proxy) grants terminal access.
     if parts[:1] == ["terminals"]:
@@ -241,7 +242,8 @@ def dispatch(app, method, parts, query, headers, body, *, cached_health=False, r
             return _worktrees(app, method, parts[1], parts[3:], query, body, remote)
         if len(parts) >= 5 and parts[2] == "threads" and parts[4] == "checkpoints":
             return _checkpoints(app, method, parts[1], parts[3], parts[5:], query, body)
-        value = _agent(app, method, parts[1:], query, json_body(body), cached_health, remote, room_mcp)
+        value = _agent(app, method, parts[1:], query, json_body(body), cached_health, remote, room_mcp,
+                       allow_full_access and remote_session is None and not borrowed)
         return json_reply(200, {"ok": True} if value is None else value)
     if not query:
         match method, parts:

@@ -1,5 +1,6 @@
 import base64
 import json
+import os
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -7,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from adapter_fixtures import PipeProcess, until, write_json
-from hyperade_adapter_base import AdapterContractMixin, TurnRequest
+from hyperade_adapter_base import AdapterContractMixin, AdapterError, TurnRequest
 from hyperade_adapter_pi_rpc import PiRpcAdapter
 
 
@@ -93,6 +94,23 @@ class PiTests(AdapterContractMixin, unittest.TestCase):
                 with self.subTest(key=key, value=value), self.assertRaises(ValueError):
                     self.adapter(**{key: value})
 
+    def test_worktree_environment_controls_process_reuse(self):
+        adapter = self._contract_adapter()
+        parent = os.environ.copy()
+        first = {"HYPERADE_WORKTREE_ID": "test", "HYPERADE_WORKTREE_SLOT": "1", "HYPERADE_PORT_BASE": "19010"}
+        second = dict(first, HYPERADE_WORKTREE_SLOT="2", HYPERADE_PORT_BASE="19020")
+        tid = None
+        with patch.object(adapter, "spawn", wraps=adapter.spawn) as spawn:
+            for env in (first, first, second, {}):
+                tid = adapter.start_turn(TurnRequest("test", thread_id=tid, worktree_env=tuple(env.items())))["thread_id"]
+                until(lambda: not adapter.get_thread(tid)["running"])
+            self.assertEqual([c.kwargs["env"] for c in spawn.call_args_list], [parent | first, parent | second, None])
+        self.assertEqual(os.environ.copy(), parent)
+        self.assertEqual([c["sessionPath"] for c in self.peer.calls if c["type"] == "switch_session"],
+                         [str(self.peer.file)] * 2)
+        for child in self.peer.children[:-1]:
+            until(child.done.is_set)
+
     def test_lru_on_equal_ticks_and_resume_exact_session(self):
         adapter = self._limited(max_idle_sessions=2, idle_ttl_seconds=None)
         clock = [10.0]
@@ -168,6 +186,9 @@ class PiTests(AdapterContractMixin, unittest.TestCase):
             self.peer.file = None
             stranded = self._complete(adapter)
             until(self.peer.children[2].done.is_set)
+            with self.assertRaises(AdapterError) as error:
+                adapter.start_turn(TurnRequest("new slot", thread_id=stranded, worktree_env=(("HYPERADE_WORKTREE_SLOT", "2"),)))
+            self.assertEqual((error.exception.status, error.exception.code), (409, "session_unavailable"))
             clock[0] += 6
             self._complete(adapter, stranded)
             self.assertEqual(set(adapter.sessions), {running, waiting, stranded})

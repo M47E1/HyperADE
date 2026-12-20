@@ -1289,12 +1289,17 @@ class Gateway(SetupOnboarding):
             self._ensure_node(node_id, node)
             if action == "turns":
                 policy = request.get("execution_policy", "default")
+                # Only the Node ledger can distinguish replay from a new checkout claim.
+                meta = turn_adapter_meta(node, adapter)
+                deferred = meta.get("verifies_workspace_auto") is True and not isinstance(node, DemoNode)
                 policy, enforcement = check_turn_execution_policy(
                     policy, direct_loopback_owner=direct_loopback_owner,
                     is_local_embedded=(not self.demo_mode and node_id == self.local_id
                                        and isinstance(node, EmbeddedNode) and node is self.local),
-                    is_managed_worktree=policy == "workspace_auto" and self._managed_worktree(node, adapter, request),
-                    adapter_meta=turn_adapter_meta(node, adapter))
+                    verify_on_node=deferred,
+                    is_managed_worktree=(policy == "workspace_auto" and not deferred
+                                         and self._managed_worktree(node, adapter, request)),
+                    adapter_meta=meta)
             with self.log.command(approval) as since:
                 if approval and not isinstance(node, DemoNode):
                     settled = inbox_service.resolve_approve_route(
@@ -1304,6 +1309,8 @@ class Gateway(SetupOnboarding):
                     if settled is not None:
                         return settled
                 options = {"expected_session": expected_session} if expected_session is not None else {}
+                if action == "turns" and policy == "full_access":
+                    options["allow_full_access"] = True  # T3 and embedded identity checked above.
                 if room_mcp is not None:
                     options["room_mcp"] = room_mcp
                 result = node.request("POST", target, headers, body, **options)
@@ -1324,7 +1331,8 @@ class Gateway(SetupOnboarding):
                             return result
                         policy = receipt.get("execution_policy", "default")
                         enforcement = policy_enforcement(policy, turn_adapter_meta(node, adapter))
-                    receipt.update(execution_policy=policy, policy_enforcement=enforcement)
+                    receipt.setdefault("execution_policy", policy)
+                    receipt.setdefault("policy_enforcement", enforcement)
                     if action == "turns" and "execution_policy" in request:
                         result = result[0], result[1], encode_json(receipt)
                     for name in ("workspace_id", "request_id"):

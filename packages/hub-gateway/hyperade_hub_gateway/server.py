@@ -948,8 +948,8 @@ class Handler(BaseHTTPRequestHandler):
                           or path.startswith(APPROVALS_PREFIX + "/") and path.endswith("/respond")):
                 owner = self._direct_desktop(peer)
             try:
-                direct = (method == FULL_ACCESS_TURN.method and path.endswith(FULL_ACCESS_TURN.path)
-                          and loop and scoped is None and self._direct_desktop(peer))
+                turn = method == FULL_ACCESS_TURN.method and path.endswith(FULL_ACCESS_TURN.path)
+                direct = (turn or path == "/api/mesh/state") and loop and scoped is None and self._direct_desktop(peer)
                 return self._dispatch(method, path, url, scoped=scoped, owner_on_loopback=owner,
                                       direct_loopback_owner=direct,
                                       git_body=git_body, export_body=export_body, sl_match=sl_match, epoch=epoch,
@@ -1151,6 +1151,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == "/api/mesh/state":
                 return self._send(reply(dict(hub.state(), local_setup=owner_on_loopback and not hub.demo_mode,
+                                             can_full_access=direct_loopback_owner and isinstance(hub.local, EmbeddedNode),
                                              can_open_workspace=local_desktop and isinstance(hub.local, EmbeddedNode)
                                              and not self._mobile(),
                                              can_check_update=local_desktop)))
@@ -1381,7 +1382,7 @@ class Handler(BaseHTTPRequestHandler):
         allow_demo = isinstance(node, DemoNode)
         headers = {key: val for key in ("Content-Length", "Content-Type", "X-HyperADE-Media-Name", HEADER_SESSION, HEADER_OFFSET)
                    if (val := self._one(key)) is not None}
-        path, separator, _ = target.partition("?")
+        path, separator, query = target.partition("?")
         if method == "GET" and re.fullmatch(PREFIX + r"/agents/[^/]+/(workspaces|threads(?:/[^/]+)?)", path):
             result, _ = hub.read_agent(node_id, node, target)
             return result
@@ -1457,12 +1458,13 @@ class Handler(BaseHTTPRequestHandler):
             if is_write:
                 with hub.write_scope(expected_epoch=epoch, allow_demo=allow_demo):
                     hub._ensure_node(node_id, node)
-                    if method == "DELETE" and path.startswith(PREFIX + "/agents/") and "/worktrees/" in path:
-                        try:
-                            with hub.room_runner.worktree_claim(node_id, path.rsplit("/", 1)[1], deleting=True):
-                                return node.request(method, target, headers, body)
-                        except AdapterError as exc:
-                            return reply({"error": exc.code}, exc.status)
+                    if path.startswith(PREFIX + "/agents/") and "/worktrees/" in path and (
+                            method == "DELETE" or path.endswith("/worktrees/prune")):
+                        task = path.rsplit("/", 1)[1] if method == "DELETE" else None
+                        args = extension_query(query) if task else object_body(body)
+                        source = node, path.split("/")[-3], args.get("workspace_id", "")
+                        with hub.room_runner.worktree_claim(node_id, task, deleting_from=source):
+                            return node.request(method, target, headers, body)
                     return node.request(method, target, headers, body)
             return node.request(method, target, headers, body)
         if separator:

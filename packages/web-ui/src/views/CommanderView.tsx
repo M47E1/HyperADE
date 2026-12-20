@@ -843,9 +843,9 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
   const diffOpen = patch?.scope === diffScope;
   const policySupport = health?.policy_support ?? agent?.policy_support;
   const localSetup = mesh?.local_setup === true;
-  const canFullAccess = localSetup && !demo && node.transport === 'loopback';
+  const canFullAccess = localSetup && !demo && mesh.can_full_access === true && node.id === mesh.self?.id;
   const inWorktree = !!tree || isolate;
-  const executionPolicy = demo || policySupport?.[policy] === 'unsupported' ||
+  const executionPolicy = demo || (policySupport?.[policy] ?? 'unsupported') === 'unsupported' ||
     (policy === 'full_access' && !canFullAccess) || (policy === 'workspace_auto' && !inWorktree) ? 'default' : policy;
   useEffect(() => { if (executionPolicy !== policy) setPolicy('default'); }, [executionPolicy, policy]);
   const lastReply = useMemo(() => !demo && thread && !blocked && onOpenSecondLook && live.detail
@@ -1328,6 +1328,17 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
     }
   }
 
+  function treeRemoved(notice: string, paths: string[] = []) {
+    treeTask.current = undefined;
+    setCreated(undefined);
+    if (primaryRaceMeta) onClearPrimaryRace();
+    refreshWorkspaces();
+    setListRefresh(n => n + 1);
+    const selected = matchWorkspace(selection.workspace)?.path || selection.workspace;
+    if (isCurrent() && (!draftTree || selected && paths.some(p => pathKey(p) === pathKey(selected)))) choose('', '');
+    setTreeNotice(notice);
+  }
+
   function chooseProvider(next: ActiveContextProvider) {
     if (!triggerMatch || ctxLoading || !isCurrent() || draftRef.current !== draft) return;
     if (triggerMatch.query) void fetchContext(next, triggerMatch.query, triggerMatch);
@@ -1573,15 +1584,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
           {isSplit && focusedPaneId === 'primary' && <span class="badge">{t('splitFocused')}</span>}
           {tree && !demo && <WorktreeBadge key={scope + tree.task_id} target={target} tree={tree}
             workspace={activeWorkspaceId} disabled={gitDisabled} busy={busy === 'git'} allowForce={!primaryRaceMeta} run={runGit}
-            removed={notice => {
-              treeTask.current = undefined;
-              setCreated(undefined);
-              if (primaryRaceMeta) onClearPrimaryRace();
-              refreshWorkspaces();
-              setListRefresh(n => n + 1);
-              if (!draftTree && isCurrent()) choose('', '');
-              setTreeNotice(notice);
-            }}/>}
+            removed={treeRemoved}/>}
           {!mobile && mesh?.can_open_workspace && node.id === mesh.self?.id && activeWorkspace?.id &&
             <select class="war-mini-btn" aria-label={t('openIn')} disabled={!!busy} title={busy ? t('cmdBusy') : undefined} value="" onChange={event => {
               const target = event.currentTarget.value;
@@ -1784,7 +1787,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
           </div>}
           {(!demo || (supportsModels && !!catalog?.models.length)) && <div class="cmd-turn-tools">
             {!demo && <PolicySelector value={executionPolicy} onChange={setPolicy} disabled={blocked || running}
-              policySupport={policySupport} readOnlyEnforced={capabilities.read_only_enforced}
+              policySupport={policySupport}
               inWorktree={inWorktree} canFullAccess={canFullAccess}/>}
             {showIsolation && <label class="cmd-isolate">
               <input type="checkbox" role="switch" checked={isolated} disabled={blocked || !!draftTree}
@@ -1897,7 +1900,10 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
       {hygiene === diffScope && !demo && <Suspense fallback={null}>
         <WorktreeHygieneDrawer target={target} workspaceId={activeWorkspaceId} localSetup={localSetup} demo={demo}
           disabled={gitDisabled} busy={busy === 'git'} run={runGit}
-          close={() => setHygiene('')} onPruned={() => { refreshWorkspaces(); setListRefresh(v => v + 1); retryRepo(); }}/>
+          activeTask={tree?.task_id} close={() => setHygiene('')} onPruned={(removed, paths) => {
+            if (removed) { setHygiene(''); treeRemoved('', paths); }
+            else { refreshWorkspaces(); setListRefresh(v => v + 1); retryRepo(); }
+          }}/>
       </Suspense>}
       {diffOpen && <Suspense fallback={null}>
         <GitDiffModal key={JSON.stringify([diffScope, patch.seq])}

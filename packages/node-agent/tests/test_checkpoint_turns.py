@@ -144,22 +144,24 @@ class CheckpointTurns(unittest.TestCase):
             self.app.start_turn(aid, dict(thread_id="missing", workspace_id=str(self.repo), prompt="no"))
         self.assertEqual(error.exception.status, 404)
         self.assertEqual(ops.list_checkpoints(self.repo, "codex\0missing"), [])
-        workspace_id = self.app.list_workspaces(aid)[0]["id"]
-        self.assertEqual(workspace_id, str(self.repo))
+        self.assertEqual(self.app.list_workspaces(aid)[0]["id"], "project")
         first = self.app.start_turn(aid, dict(workspace_id=str(self.repo), prompt="first"))
         with self.assertRaises(AdapterError) as error:
-            self.app.start_turn(aid, dict(workspace_id=workspace_id, prompt="second"))
+            self.app.start_turn(aid, dict(workspace_id="project", prompt="second"))
         self.assertEqual(error.exception.code, "thread_busy")
         self.file.write_bytes(b"final\n")
         self.app.steer_or_stop(aid, first["thread_id"], "stop")
         self.check_after(aid, first["thread_id"], first["turn_id"])
 
-    def test_worktree_runtime_turn_terminal_and_prune_route(self):
+    def _seed_worktree_repo(self):
         env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
         env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
         subprocess.run(["git", "-c", "core.hooksPath=" + os.devnull, "-c", "user.name=Test",
                         "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-m", "base"],
                        cwd=self.repo, env=env, check=True, capture_output=True, timeout=10)
+
+    def test_worktree_runtime_turn_terminal_and_prune_route(self):
+        self._seed_worktree_repo()
         route = "/agents/codex/worktrees"
         body = {"workspace_id": str(self.repo)}
         tasks = []
@@ -205,6 +207,41 @@ class CheckpointTurns(unittest.TestCase):
             self.assertFalse(self.app._checkpoint_turns)
         self.app.steer_or_stop("codex", turn["thread_id"], "stop")
 
+    def _restart_acp(self, tid):
+        self.app.close()
+        transcript = self.fx.root / "brain" / tid / ".system_generated" / "logs" / "transcript.jsonl"
+        transcript.parent.mkdir(parents=True)
+        transcript.write_bytes(b'{"type":"USER_INPUT","text":"start"}\n')
+        return self.fx.app_with_adapters()
+
+    def test_auto_workspace_revalidates_acp_checkpoint_after_restart(self):
+        self._seed_worktree_repo()
+        aid = "agy-acp"
+        tree = self.app.worktrees(aid, str(self.repo), "create", task_id="bound")
+        other = self.app.worktrees(aid, str(self.repo), "create", task_id="other")
+        tid = self.app.start_turn(aid, dict(prompt="start", workspace_id=tree["workspace_id"]))["thread_id"]
+        app = self._restart_acp(tid)
+        adapter = app._adapter(aid)
+        self.assertIsNone(adapter.get_thread(tid)["workspace_id"])
+        request = dict(prompt="continue", thread_id=tid, execution_policy="workspace_auto")
+
+        def rejected(**overrides):
+            with self.assertRaises(AdapterError) as error:
+                app.start_turn(aid, request | overrides)
+            self.assertEqual((error.exception.status, error.exception.code), (400, "worktree_required_for_auto"))
+
+        rejected(workspace_id=other["workspace_id"])
+        with patch.object(adapter, "list_workspaces", return_value=[]):
+            rejected()
+        binding = app._binding_path((aid, tid))
+        saved = binding.read_bytes()
+        binding.write_bytes(json.dumps(str(self.repo)).encode())
+        rejected()
+        binding.write_bytes(saved)
+        with patch.object(adapter, "start_turn", wraps=adapter.start_turn) as start:
+            self.assertEqual(app.start_turn(aid, request)["thread_id"], tid)
+            self.assertEqual(start.call_args.args[0].workspace_id, tree["workspace_id"])
+
     def test_acp_missing_native_workspace_rebinds_only_while_registered(self):
         aid = "agy-acp"
         self.fx.acp_peer.hold = True
@@ -213,11 +250,7 @@ class CheckpointTurns(unittest.TestCase):
         self.file.write_bytes(b"final\n")
         self.app.steer_or_stop(aid, tid, "stop")
         self.check_after(aid, tid, first["turn_id"])
-        self.app.close()
-        transcript = self.fx.root / "brain" / tid / ".system_generated" / "logs" / "transcript.jsonl"
-        transcript.parent.mkdir(parents=True)
-        transcript.write_bytes(b'{"type":"USER_INPUT","text":"start"}\n')
-        restarted = self.fx.app_with_adapters()
+        restarted = self._restart_acp(tid)
         adapter = restarted._adapter(aid)
         self.assertIsNone(adapter.get_thread(tid)["workspace_id"])
         self.assertEqual(len(restarted.checkpoints(aid, tid, "list")), 2)

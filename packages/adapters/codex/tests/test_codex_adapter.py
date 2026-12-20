@@ -974,6 +974,21 @@ class CodexTests(AdapterContractMixin, unittest.TestCase):
         self.assertEqual(len(self.fake.argv), 6)
         self.assertIs(adapter.conn, resident)
 
+    def test_unregister_only_retires_idle_worktree_connections(self):
+        adapter = self.make_adapter()
+        resident = adapter._connection()
+        self.fake.hold = True
+        env = (("HYPERADE_WORKTREE_SLOT", "1"),)
+        tid = adapter.start_turn(TurnRequest("test", worktree_env=env))["thread_id"]
+        conn = adapter.active[tid][0]
+        adapter.unregister_workspace(self.home)
+        self.assertTrue(conn.alive)
+        adapter.steer_or_stop(tid, "stop")
+        self._contract_events(adapter, 0, 1, lambda e: e.type == "turn.failed" and e.thread_id == tid)
+        adapter.unregister_workspace(self.home)
+        self.assertFalse(adapter._pool or conn.alive)
+        self.assertTrue(resident.alive)
+
     def test_pool_retires_lost_and_replaced_connections(self):
         adapter = self.make_adapter()
         lost = adapter._connection(policy="read_only")

@@ -321,6 +321,10 @@ _MIGRATIONS = (
         "ALTER TABLE tasks ADD COLUMN policy_enforcement TEXT NOT NULL DEFAULT 'prompt_only'",
         "ALTER TABLE room_seats ADD COLUMN execution_policy TEXT NOT NULL DEFAULT 'default'",
         "ALTER TABLE room_seats ADD COLUMN policy_enforcement TEXT NOT NULL DEFAULT 'prompt_only'",
+        """UPDATE room_seats SET execution_policy = CASE permission_tier
+            WHEN 'read_only' THEN 'read_only' WHEN 'plan' THEN 'read_only'
+            WHEN 'auto_edit' THEN 'workspace_auto' WHEN 'full_access' THEN 'full_access'
+            ELSE 'default' END""",
     ),
 )
 

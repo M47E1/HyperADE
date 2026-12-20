@@ -456,6 +456,7 @@ def seat_set_permission(db, room_id, seat_id, permission_tier, *, expected_seat_
 
 def seat_touch_activity(db, room_id, seat_id, *, status=_UNCHANGED, thread_id=_UNCHANGED,
                         worktree_branch=_UNCHANGED, worktree_task_id=_UNCHANGED,
+                        execution_policy=None, policy_enforcement=None,
                         expected_seat_epoch=None, now=None, expected_room_epoch=None,
                         is_local_embedded=False, is_loopback_owner=False):
     """Omitted binding fields survive a heartbeat; explicit None clears them."""
@@ -464,6 +465,8 @@ def seat_touch_activity(db, room_id, seat_id, *, status=_UNCHANGED, thread_id=_U
     if seat["status"] == "dormant":
         raise StaleEpoch()
     fields = {}
+    if execution_policy is not None:
+        fields.update(_seat_policy(execution_policy, policy_enforcement, is_local_embedded, is_loopback_owner))
     if status is not _UNCHANGED:
         if status not in ("idle", "busy", "waiting"):
             raise InvalidRoomInput("Invalid activity status")
@@ -479,9 +482,11 @@ def seat_touch_activity(db, room_id, seat_id, *, status=_UNCHANGED, thread_id=_U
 
 
 def seat_set_status(db, room_id, seat_id, status, *, thread_id=_UNCHANGED, worktree_branch=_UNCHANGED,
+                    execution_policy=None, policy_enforcement=None,
                     worktree_task_id=_UNCHANGED, expected_seat_epoch=None, now=None, expected_room_epoch=None,
                     is_local_embedded=False, is_loopback_owner=False):
     return seat_touch_activity(db, room_id, seat_id, status=status, thread_id=thread_id, worktree_branch=worktree_branch,
+                               execution_policy=execution_policy, policy_enforcement=policy_enforcement,
                                worktree_task_id=worktree_task_id, expected_seat_epoch=expected_seat_epoch, now=now,
                                expected_room_epoch=expected_room_epoch, is_local_embedded=is_local_embedded,
                                is_loopback_owner=is_loopback_owner)

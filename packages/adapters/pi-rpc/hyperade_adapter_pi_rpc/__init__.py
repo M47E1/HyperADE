@@ -21,12 +21,13 @@ LIMIT, LEVELS, _UI_RESPONSE = 4 << 20, ("off", "minimal", "low", "medium", "high
 DEFAULT_MAX_IDLE_SESSIONS, DEFAULT_IDLE_TTL_SECONDS = 4, 300.0
 
 class _Rpc:
-    def __init__(self, argv, cwd, spawn, event, lost, timeout):
-        self.proc = start_process_group(spawn, argv, cwd=cwd, stdin=subprocess.PIPE,
+    def __init__(self, argv, cwd, spawn, event, lost, timeout, worktree_env=()):
+        env = os.environ | dict(worktree_env) if worktree_env else None
+        self.proc = start_process_group(spawn, argv, cwd=cwd, env=env, stdin=subprocess.PIPE,
                                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         self.event, self.lost, self.timeout = event, lost, timeout
         self.queue, self.pending, self.lock, self.dead = Queue(), {}, Lock(), False
-        self.last_used, self.session_path = time.monotonic(), None
+        self.last_used, self.session_path, self.worktree_env = time.monotonic(), None, worktree_env
 
     def start(self):
         for action in (self._read, self._write): Thread(target=action, daemon=True).start()
@@ -120,7 +121,7 @@ class PiRpcAdapter(LocalAdapter):
         self.sessions[tid], rpc.last_used = rpc, time.monotonic()
         return rpc
 
-    def _sweep(self, keep=None):
+    def _sweep(self, keep=None, worktree_env=()):
         now, ttl, active = time.monotonic(), self.idle_ttl_seconds, {run["rpc"] for run in self.active.values()}
         idle, expired, candidates = 0, [], []
         for tid, rpc in self.sessions.items():
@@ -128,7 +129,8 @@ class PiRpcAdapter(LocalAdapter):
             with rpc.lock:
                 if rpc.dead or rpc.pending: continue
             eligible = tid not in self.rows and _resumable(rpc.session_path)
-            if eligible and ttl is not None and now - rpc.last_used >= ttl: expired.append(tid)
+            changed = tid == keep and rpc.worktree_env != worktree_env
+            if eligible and (changed or ttl is not None and now - rpc.last_used >= ttl): expired.append(tid)
             elif tid != keep:
                 idle += 1
                 if eligible: candidates.append(tid)
@@ -163,22 +165,22 @@ class PiRpcAdapter(LocalAdapter):
         return probe_rpc(self.id, self.display_name, exe, connect, "get_state", timeout)
 
     def health(self):
-        return {"adapter_id": self.id, "online": bool(not self.closed and self.exe and os.path.isfile(self.exe)),
-                "steer_mode": "native"}
+        return dict(adapter_id=self.id, online=bool(not self.closed and self.exe and os.path.isfile(self.exe)), steer_mode="native")
 
     def list_models(self):
         with self.lock: return deepcopy(self.model_cache) if self.model_cache else curated_models(self.id)
 
-    def _connect(self, tid, row, cwd):
+    def _connect(self, tid, row, cwd, worktree_env):
         with self.lock:
             exe = require_launch_executable(self.exe if not self.closed else None, self._explicit_cli, "Pi CLI is unavailable")
             if (rpc := self.sessions.get(tid)) and not rpc.dead:
+                if rpc.worktree_env != worktree_env:
+                    raise AdapterError(409, "session_unavailable", "Cannot move Pi session to a new environment")
                 return self._touch(tid, rpc), False
             try:
                 rpc = _Rpc(windows_command([exe, "--mode", "rpc"]), cwd, self.spawn, lambda r, m: self._event(tid, r, m),
-                           lambda r, e: self._lost(tid, r, e), self.timeout)
-            except OSError as exc:
-                raise AdapterError(503, "offline", "Cannot start Pi RPC") from exc
+                           lambda r, e: self._lost(tid, r, e), self.timeout, worktree_env)
+            except OSError as exc: raise AdapterError(503, "offline", "Cannot start Pi RPC") from exc
             self._touch(tid, rpc)
             rpc.start()
         try:
@@ -186,7 +188,6 @@ class PiRpcAdapter(LocalAdapter):
             if path is None and row["messages"]:
                 raise AdapterError(409, "session_unavailable", "Pi did not report a resumable session")
             if path and not _resumable(path): raise AdapterError(404, "not_found", "Pi session file is unavailable")
-            rpc.session_path = None
             switched = rpc.call("switch_session", sessionPath=path) if path else rpc.call("new_session")
             if switched.get("cancelled"): raise AdapterError(409, "cancelled", "Pi refused to change sessions")
             state, models = rpc.call("get_state"), rpc.call("get_available_models").get("models", [])
@@ -214,10 +215,10 @@ class PiRpcAdapter(LocalAdapter):
             with self.lock:
                 if req.request_id and (saved := self.ledger.get(req.request_id)) is not None: return dict(saved)
                 tid, row, cwd = self._prepare(req)
-                stale, self._pinned, fresh = self._sweep(keep=tid), tid, False
+                stale, self._pinned, fresh = self._sweep(tid, req.worktree_env), tid, False
             try:
                 for old in stale: old.close()
-                rpc, fresh = self._connect(tid, row, cwd)
+                rpc, fresh = self._connect(tid, row, cwd, req.worktree_env)
                 if provider: rpc.call("set_model", provider=provider, modelId=model)
                 if req.effort is not None: rpc.call("set_thinking_level", level=req.effort)
                 with self.lock:
@@ -242,7 +243,6 @@ class PiRpcAdapter(LocalAdapter):
     def _await_prompt(self, tid, run, ack, fresh):
         try: run["rpc"].wait(ack)
         except AdapterError as exc:
-            stale = ()
             with self.lock:
                 if self.active.get(tid) is not run: return
                 self._cancel(tid, run)

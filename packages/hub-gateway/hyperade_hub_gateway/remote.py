@@ -58,8 +58,8 @@ LEGACY_ADAPTERS = {"codex", "agy-acp", "claude-code"}
 V05_ADAPTERS = LEGACY_ADAPTERS | {"opencode", "gemini-cli", "kimi-code", "qwen-code", "pi-rpc", "dsh"}
 V10_ADAPTERS = V05_ADAPTERS | {"goose", "auggie", "cline", "copilot"}
 _PUBLIC_ERRORS = ("not_found", "auth_required", "conflict", "invalid_request", "unsupported",
-                  "owner_loopback_required", "worktree_required_for_auto", "unsupported_policy",
-                  "session_not_found", "thread_not_found", "adapter_retired", "unconfirmed_receipt",
+                  "owner_loopback_required", "worktree_required_for_auto", "unsupported_policy", "request_policy_conflict",
+                  "session_not_found", "session_unavailable", "thread_not_found", "adapter_retired", "unconfirmed_receipt",
                   "thread_busy", "stale_turn_seq", "git_read_failed", "unsafe_executable", "acp_probe_failed",
                   "agent_config_write_failed", "adapter_busy", "workspace_registry_full",
                   "git_ops_unavailable", "git_unavailable", "git_failed", "git_timeout", "git_output_limit",
@@ -72,7 +72,8 @@ _PUBLIC_ERRORS = ("not_found", "auth_required", "conflict", "invalid_request", "
                   "merge_conflict", "no_merge_in_progress", "merge_not_owned", "branch_changed",
                   "source_worktree_dirty", "nothing_to_merge",
                   "gh_unavailable", "gh_auth_required", "pr_failed",
-                  "invalid_task_id", "invalid_base_ref", "invalid_worktreeinclude", "worktree_exists",
+                  "invalid_task_id", "invalid_base_ref", "invalid_target_ref", "invalid_worktreeinclude", "worktree_exists",
+                  "worktree_locked", "worktree_slot_unavailable", "worktree_slot_in_use", "worktree_slots_exhausted",
                   "unmanaged_worktree", "dirty_worktree", "worktree_force_local_only")
 
 

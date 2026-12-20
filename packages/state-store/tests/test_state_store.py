@@ -71,6 +71,8 @@ class StoreTests(unittest.TestCase):
         from hyperade_state_store import db as store_db, rooms
 
         path = self.root / "v15"
+        policies = {"ask": "default", "read_only": "read_only", "plan": "read_only",
+                    "auto_edit": "workspace_auto", "full_access": "full_access"}
         with patch.object(store_db, "_MIGRATIONS", store_db._MIGRATIONS[:15]), closing(StateStore(path)) as old:
             with old.transaction() as db:
                 task_id = tasks.create(db, *KEY)
@@ -79,11 +81,16 @@ class StoreTests(unittest.TestCase):
                               VALUES ('s', 'r', 'atlas', 'local', 'codex', 'ws')""")
                 seat = rooms.get_seat(db, "r", "s")
                 self.assertNotIn("execution_policy", seat)
+                db.executemany("""INSERT INTO room_seats(id, room_id, nickname, node_id, adapter_id, workspace_id, permission_tier)
+                                  VALUES (?, 'r', ?, 'local', 'codex', 'ws', ?)""", [(t, t, t) for t in policies])
         with closing(StateStore(path)) as store, store.transaction() as db:
             self.assertEqual(db.execute("SELECT max(version) FROM schema_version").fetchone()[0], 16)
             self.assertEqual(worktrees.list_slots(db), [])
             self.assertEqual(rooms.get_seat(db, "r", seat["id"]),
                              dict(seat, execution_policy="default", policy_enforcement="prompt_only"))
+            for tier, policy in policies.items():
+                migrated = rooms.get_seat(db, "r", tier)
+                self.assertEqual((migrated["execution_policy"], migrated["policy_enforcement"]), (policy, "prompt_only"))
             task, = tasks.list_tasks(db)
             self.assertEqual((task["id"], task["execution_policy"], task["policy_enforcement"]),
                              (task_id, "default", "prompt_only"))

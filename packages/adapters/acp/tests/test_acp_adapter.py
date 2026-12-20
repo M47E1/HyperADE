@@ -136,6 +136,38 @@ class AcpTests(AdapterContractMixin, unittest.TestCase):
                          if m.get("method") == "session/set_mode" and m["params"]["sessionId"] == tid]
                 self.assertEqual(calls, [{"sessionId": tid, "modeId": rpc["mode_role"]}] if rpc else [])
 
+    def test_advisory_policy_reaches_prompt_and_restart(self):
+        read = "Read only. Do not write files or run mutating commands."
+        auto = "Edit only inside this worktree. Ask before destructive or external actions."
+        for aid, policy, prefix in (("custom", "read_only", read), ("kimi-code", "workspace_auto", auto),
+                                    ("agy-acp", "read_only", read)):
+            adapter = self.make_adapter(adapter_id=aid, skip_permissions=aid == "agy-acp")
+            self.addCleanup(adapter.close)
+            self.peer.hold = True
+            prompts = lambda: [m["params"]["prompt"] for m in self.peer.inbox if m.get("method") == "session/prompt"]
+            tid = adapter.start_turn(TurnRequest("first", execution_policy=policy))["thread_id"]
+            until(lambda: len(prompts()) == 1)
+            result = adapter.steer_or_stop(tid, "steer", "next")
+            self.assertEqual(result["policy_enforcement"], "prompt_only")
+            until(lambda: len(prompts()) == 2)
+            self.assertEqual(prompts(), [[{"type": "text", "text": prefix + "\n\n" + text}] for text in ("first", "next")])
+            adapter.steer_or_stop(tid, "stop")
+
+    def test_unregister_retires_only_idle_worktree_connection(self):
+        adapter = self._contract_adapter()
+        resident = adapter.client.connection()
+        self.peer.hold = True
+        env = (("HYPERADE_WORKTREE_SLOT", "1"),)
+        tid = adapter.start_turn(TurnRequest("test", worktree_env=env))["thread_id"]
+        run = adapter.active[tid]
+        adapter.unregister_workspace(self.root)
+        self.assertTrue(run.conn.alive)
+        adapter.steer_or_stop(tid, "stop")
+        self.assertTrue(run.done.wait(2))
+        adapter.unregister_workspace(self.root)
+        self.assertFalse(run.conn.alive)
+        self.assertEqual(list(adapter.client.connections.values()), [resident])
+
     def test_read_only_denies_writes_before_inbox_even_after_steer(self):
         adapter = self.make_adapter(adapter_id="claude-acp")
         self.addCleanup(adapter.close)
@@ -185,6 +217,25 @@ class AcpTests(AdapterContractMixin, unittest.TestCase):
                     self.assertIn((0, "yes"), [c.args for c in reply.call_args_list])
                     self.assertIn((5, "no"), [c.args for c in reply.call_args_list])
             self.assertEqual(len(adapter.permissions) + reply.call_count, len(calls))
+
+    def test_human_decisions_never_auto_resolve(self):
+        for policy, bypass in (("default", False), ("read_only", False), ("workspace_auto", False),
+                               ("full_access", False), ("full_access", True)):
+            adapter = self.make_adapter(adapter_id="claude-acp", skip_permissions=bypass)
+            self.addCleanup(adapter.close)
+            self.peer.hold = True
+            tid = adapter.start_turn(TurnRequest("test", execution_policy=policy))["thread_id"]
+            conn = adapter.active[tid].conn
+            options = [{"kind": "allow_once", "optionId": "yes"}, {"kind": "reject_once", "optionId": "no"}]
+            with patch.object(conn, "reply_permission") as reply:
+                for i, names in enumerate((dict(title="ExitPlanMode"), dict(toolName="askuserquestion"))):
+                    tool = dict(kind="edit", locations=[{"path": "ok.txt"}], **names)
+                    adapter._permission(conn, i, dict(sessionId=tid, options=options, toolCall=tool))
+                reply.assert_not_called()
+                self.assertEqual(len(adapter.get_thread(tid)["pending_approvals"]), 2)
+                for rid in list(adapter.permissions):
+                    adapter.answer_approval(tid, rid, "decline")
+                self.assertEqual([c.args for c in reply.call_args_list], [(0, "no"), (1, "no")])
 
     def test_custom_validation(self):
         preset = {"id": "extra", "display_name": "Extra", "command": "extra-cli", "args": ["--acp"]}

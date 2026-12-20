@@ -46,12 +46,12 @@ def policy_enforcement(policy, adapter_meta):
 
 
 def check_turn_execution_policy(policy, *, direct_loopback_owner, is_local_embedded,
-                                is_managed_worktree, adapter_meta):
+                                is_managed_worktree, adapter_meta, verify_on_node=False):
     if policy not in EXECUTION_POLICIES:
         raise AdapterError(400, "unsupported_policy", "Unknown execution policy")
     if policy == "full_access":
         require_loopback_owner(direct_loopback_owner is True and is_local_embedded is True)
-    if policy == "workspace_auto" and is_managed_worktree is not True:
+    if policy == "workspace_auto" and not verify_on_node and is_managed_worktree is not True:
         raise AdapterError(400, "worktree_required_for_auto", "A managed worktree is required")
     level = policy_enforcement(policy, adapter_meta)
     if level == "unsupported":

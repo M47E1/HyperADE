@@ -55,6 +55,20 @@ class DshTests(AdapterContractMixin, unittest.TestCase):
             return dsh.DshAdapter(cli_path=str(Path(sys.executable).resolve()), data_dir=self.root / "threads",
                                   workspace_roots=[self.root], spawn=self.peer.spawn, timeout=2)
 
+    def test_worktree_environment_is_child_only(self):
+        adapter = self._contract_adapter()
+        slot = {"HYPERADE_WORKTREE_ID": "test", "HYPERADE_WORKTREE_SLOT": "2", "HYPERADE_PORT_BASE": "19020"}
+        parent = os.environ.copy()
+        for base in (None, {"ELECTRON_RUN_AS_NODE": "1", "HYPERADE_WORKTREE_SLOT": "old"}):
+            adapter.env = base
+            expected = (parent if base is None else base.copy())
+            with patch.object(adapter, "spawn", wraps=adapter.spawn) as spawn:
+                tid = adapter.start_turn(TurnRequest("test", worktree_env=tuple(slot.items())))["thread_id"]
+                until(lambda: not adapter.get_thread(tid)["running"])
+                self.assertEqual(spawn.call_args.kwargs["env"], expected | slot)
+            self.assertEqual(adapter.env, expected if base is not None else None)
+            self.assertEqual(os.environ.copy(), parent)
+
     def test_output_resume_and_stdin_safety(self):
         adapter = self._contract_adapter()
         prompt = 'line one\n"; %PATH% & | > 🚦'
@@ -125,10 +139,13 @@ class DshTests(AdapterContractMixin, unittest.TestCase):
     def test_restart_then_stop_cleans_both_children(self):
         adapter = self._contract_adapter()
         self.peer.hold = True
-        receipt = adapter.start_turn(TurnRequest("Initial"))
+        env = (("HYPERADE_PORT_BASE", "19010"),)
+        receipt = adapter.start_turn(TurnRequest("Initial", worktree_env=env))
         tid = receipt["thread_id"]
         until(lambda: adapter.get_thread(tid)["messages"][-1]["role"] == "assistant")
-        second = adapter.steer_or_stop(tid, "steer", "Changed")
+        with patch.object(adapter, "spawn", wraps=adapter.spawn) as spawn:
+            second = adapter.steer_or_stop(tid, "steer", "Changed")
+            self.assertEqual(spawn.call_args.kwargs["env"], os.environ.copy() | dict(env))
         self.assertEqual(second["mode"], "restart")
         self.assertNotEqual(second["turn_id"], receipt["turn_id"])
         self.assertEqual(self.peer.calls[1][-2:], ["--session-id", "session-1"])

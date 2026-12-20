@@ -182,7 +182,11 @@ class SecondLookRouteTests(unittest.TestCase):
         adapters = {aid: _make_adapter("local", aid, self.repo) for aid in ("codex", "claude-code", "agy-acp")}
         adapters["claude-code"].policy_support = {"read_only": "enforced"}
         adapters["agy-acp"].policy_support = {"read_only": "prompt_only"}
+        adapters["codex"].policy_support = {"read_only": "unsupported"}
         self._start(adapters=adapters)
+        denied = self._call("POST", f"{BASE}/rev/second-look", 400, {"target_adapter_id": "codex"})
+        self.assertEqual(denied["error"], "unsupported_policy")
+        adapters["codex"].start_turn.assert_not_called()
         for aid, level in (("claude-code", "enforced"), ("agy-acp", "prompt_only")):
             res = self._call("POST", f"{BASE}/rev/second-look", 201, {"target_adapter_id": aid})
             self.assertEqual(res["read_only_mode"], level)

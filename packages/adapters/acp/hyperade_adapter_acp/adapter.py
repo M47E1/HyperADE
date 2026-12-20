@@ -19,7 +19,7 @@ from hyperade_adapter_base.models import curated_models, model_catalog, model_ro
 from hyperade_adapter_base.workspaces import WorkspaceCatalog
 from hyperade_protocol import validate_adapter_id
 
-from .permissions import permission_action
+from .permissions import always_ask, permission_action
 from .transport import UNCERTAIN, AcpClient
 
 UPDATES = {"agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update"}
@@ -167,8 +167,15 @@ class AcpAdapter:
         self.lock, self.submit_lock, self.closed = RLock(), Lock(), False
         self.workspaces = WorkspaceCatalog()
         self.register_workspace = self.workspaces.register
-        self.unregister_workspace = self.workspaces.unregister
         self.model_cache, self._needs_login = None, False
+
+    def unregister_workspace(self, root):
+        self.workspaces.unregister(root)
+        with self.submit_lock, self.client.lock, self.lock:
+            pool = self.client.connections
+            idle = [pool.pop(k) for k, c in list(pool.items()) if getattr(c, "worktree_root", None) == Path(root)
+                    and all(run.conn is not c for run in self.active.values())]
+        for conn in idle: conn.close()
 
     def refresh_executable(self, explicit=UNCHANGED, *, before_apply=None):
         if not self.submit_lock.acquire(blocking=False):
@@ -248,8 +255,9 @@ class AcpAdapter:
                 # Native text histories may omit an entire tool-only reply.
                 pos = session["anchor"]
                 merged = []
-                for local in live:
-                    if pos < len(rows) and (rows[pos]["role"], rows[pos]["text"]) == (local["role"], local["text"]):
+                for i, local in enumerate(live):
+                    if (pos < len(rows) and rows[pos]["role"] == local["role"]
+                            and rows[pos]["text"] in (local["text"], session["sent"].get(i))):
                         merged.append(rows[pos] | local)
                         pos += 1
                     elif local["role"] == "assistant" and not local["text"] and local.get("blocks"):
@@ -317,8 +325,13 @@ class AcpAdapter:
         policy = req.execution_policy
         mode = _MODES.get(self.id, {}).get(policy)
         conn = self.client.connection(policy=policy if mode else "default", extra_env=req.worktree_env)
+        conn.worktree_root = Path(roots[workspace]) if req.worktree_env else None
         prompt, items = prompt_images(req.prompt, req.attachments, allow_images=conn.image,
                                       native_types=("image", "audio", "resource", "resource_link"))
+        if self.policy_support[policy] == "prompt_only":
+            instruction = ("Read only. Do not write files or run mutating commands." if policy == "read_only"
+                           else "Edit only inside this worktree. Ask before destructive or external actions.")
+            prompt = instruction + "\n\n" + prompt
         if session is None or session["conn"] is not conn:
             params = {"cwd": roots[workspace], "mcpServers": []}
             if tid:
@@ -329,7 +342,7 @@ class AcpAdapter:
                 if not isinstance(tid, str) or not tid or len(tid) > 1024 or tid in self.sessions:
                     raise AdapterError(502, "protocol_error", "Missing ACP session ID")
             if session is None:
-                session = {"messages": [], "workspace": workspace, "anchor": len(rows or [])}
+                session = {"messages": [], "sent": {}, "workspace": workspace, "anchor": len(rows or [])}
             with self.lock:
                 if self.closed or not conn.alive:
                     raise AdapterError(503, "disconnected", "ACP connection is closed")
@@ -376,6 +389,8 @@ class AcpAdapter:
             run = self.active[tid] = _ActiveTurn(conn, turn, req.model or model, req.effort or effort,
                                                 TurnBlocks(self.events, tid, turn), policy, Path(roots[workspace]),
                                                 req.worktree_env)
+            if not self.local_store and prompt != req.prompt:
+                session["sent"][len(session["messages"])] = prompt.strip()
             session["messages"].append({"role": "user", "text": req.prompt.strip()})
             session["stamp"] = time()
             self.events.publish("turn.started", {"turn_id": turn}, thread_id=tid)
@@ -499,7 +514,8 @@ class AcpAdapter:
                     conn.reply_permission(peer_id)
                     return True
                 return False
-            if self.closed or not run or run.conn is not conn or run.stopping or not self.capabilities["approvals"]:
+            if (self.closed or not run or run.conn is not conn or run.stopping
+                    or not self.capabilities["approvals"] and not always_ask(tool)):
                 conn.reply_permission(peer_id)
                 return True
             if any(p[:3] == (tid, conn, peer_id) for p in self.permissions.values()):
@@ -535,10 +551,10 @@ class AcpAdapter:
                 self.events.publish("thread.updated", {"resolved_approval_id": rid}, thread_id=thread)
 
     def answer_approval(self, thread_id, request_id, decision):
-        if not self.capabilities["approvals"]:
-            raise AdapterError(400, "unsupported", "ACP approvals are disabled")
         with self.lock:
             pending = self.permissions.get(request_id)
+            if not self.capabilities["approvals"] and not pending:
+                raise AdapterError(400, "unsupported", "ACP approvals are disabled")
             if not pending or pending[0] != thread_id:
                 raise AdapterError(404, "not_found", "Unknown ACP approval")
             _, conn, peer, payload = pending
