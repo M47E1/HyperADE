@@ -16,6 +16,7 @@ from contextlib import closing, nullcontext, redirect_stderr
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
 from threading import Event
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from hyperade_hub_gateway import __main__ as cli
