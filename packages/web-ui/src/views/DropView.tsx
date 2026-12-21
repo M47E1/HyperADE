@@ -125,91 +125,58 @@ async function copyText(text: string) {
   } finally { field.remove(); }
 }
 
-type DropPanelProps = { epoch: number; disabled: boolean; revision: number };
-
-function QuickClips({ epoch, disabled, revision }: DropPanelProps) {
-  const [open, setOpen] = useState(false);
-  const [items, setItems] = useState<DropClip[]>([]);
-  const demo = useStore(state => state.demo);
-  const seen = seenClips(demo);
-  const [text, setText] = useState('');
-  const [busy, setBusy] = useState(false);
-  const [copied, setCopied] = useState('');
-  const [error, setError] = useState('');
-  const [refresh, setRefresh] = useState(0);
-  const tooLarge = clipTooLarge(text);
-  const clips = liveClips(items);
-  const unread = open ? 0 : clips.filter(item => !seen.has(item.id)).length;
-
-  useEffect(() => {
-    if (disabled) { setItems([]); return; }
-    const stop = watchDropList(readClips, setItems, setError);
-    const unsubscribe = watchDropUpdates('drop.clip_added', 'hub', id => {
-      stop();
-      if (id) setItems(rows => rows.filter(row => row.id !== id));
-      setRefresh(v => v + 1);
-    });
-    return () => { unsubscribe(); stop(); };
-  }, [disabled, revision, refresh]);
-
-  useEffect(() => {
-    if (open) markSeen(demo, items.map(item => item.id));
-  }, [demo, open, items]);
-
-  useEffect(() => {
-    if (!items.length) return;
-    const expires = Math.min(...items.map(item => item.expires_at)) * 1000;
-    const timer = setTimeout(() => setItems(liveClips), Math.max(0, Math.ceil(expires - Date.now())));
-    return () => clearTimeout(timer);
-  }, [items]);
-
-  useEffect(() => {
-    if (!copied) return;
-    const timer = setTimeout(() => setCopied(''), 2000);
-    return () => clearTimeout(timer);
-  }, [copied]);
-
-  async function save(id?: string) {
-    if (disabled || busy) return;
-    if (id && !window.confirm(t('clipDeleteConfirm'))) return;
-    setBusy(true); setError('');
-    try {
-      if (id) {
-        await dropWrite(epoch, () => deleteClip(id));
-        setItems(rows => rows.filter(row => row.id !== id));
-      } else {
-        const clip = await dropWrite(epoch, () => sendClip(text));
-        markSeen(demo, [clip.id]);
-        setItems(rows => [clip, ...rows.filter(row => row.id !== clip.id)].slice(0, 10));
-        setText('');
-      }
-      setRefresh(v => v + 1);
-    } catch (err) { setError(errorText(err)); }
-    finally { setBusy(false); }
-  }
-
-  return <details class="drop-clips" onToggle={e => setOpen(e.currentTarget.open)}>
-    <summary>{t('quickClips')} {!disabled && <span class="badge" aria-live="polite">
-      {t('clipCount', { count: clips.length })}{unread > 0 && ' · ' + t('clipUnread', { count: unread })}
-    </span>}</summary>
-    {open && <div class="stack">
-      <form class="row" onSubmit={e => { e.preventDefault(); void save(); }}>
-        <textarea rows={2} value={text} disabled={disabled || busy} aria-label={t('quickClips')}
-          placeholder={t('clipPaste')} onInput={e => setText(e.currentTarget.value)}/>
-        <button class="airlock-btn" type="submit" disabled={disabled || busy || !text.trim() || tooLarge}>{t('send')}</button>
-      </form>
-      {(!disabled && error || tooLarge) && <Notice error>{tooLarge ? t('clipLimit') : error}</Notice>}
-      <ul class="stack">{clips.map(item => <li class="row" key={item.id}>
-        <pre>{item.text}</pre>
-        <button type="button" class="airlock-btn" aria-live="polite" onClick={() => {
-          setError('');
-          void copyText(item.text).then(() => setCopied(item.id)).catch(() => setError(t('dropCopyFailed')));
-        }}>{copied === item.id ? t('clipCopied') : t('clipCopy')}</button>
-        <button type="button" class="airlock-btn" disabled={disabled || busy} onClick={() => void save(item.id)}>{t('clipDelete')}</button>
-      </li>)}</ul>
-    </div>}
-  </details>;
+export function filterDropClips(items: DropClip[], query: string, now?: number) {
+  const list = Array.isArray(items) ? items : [];
+  const active = now === undefined ? liveClips(list) : list.filter(item => item.expires_at * 1000 > now);
+  const filter = query.trim().toLocaleLowerCase();
+  if (!filter) return active;
+  return active.filter(item => item.text.toLocaleLowerCase().includes(filter));
 }
+
+export function formatClipFileName(date = new Date()) {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `clip-${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}-${pad(date.getHours())}${pad(date.getMinutes())}${pad(date.getSeconds())}.txt`;
+}
+
+export function buildClipTextFile(text: string, date = new Date()) {
+  return new File([text], formatClipFileName(date), { type: 'text/plain;charset=utf-8' });
+}
+
+function isEditableElement(el: unknown): boolean {
+  if (!el || typeof el !== 'object') return false;
+  const node = el as { tagName?: unknown; isContentEditable?: unknown; contentEditable?: unknown };
+  const tag = typeof node.tagName === 'string' ? node.tagName.toUpperCase() : '';
+  if (tag === 'INPUT' || tag === 'TEXTAREA') return true;
+  return node.isContentEditable === true || node.contentEditable === 'true' || node.contentEditable === '';
+}
+
+export type UnifiedPasteResult =
+  | { kind: 'ignore' }
+  | { kind: 'files'; files: File[] }
+  | { kind: 'text'; text: string };
+
+export function resolveUnifiedPaste(
+  clipboardData: Pick<DataTransfer, 'files' | 'items' | 'getData'> | null | undefined,
+  activeElement: unknown,
+  target: unknown,
+  { disabled, canSend }: { disabled: boolean; canSend: boolean },
+): UnifiedPasteResult {
+  if (disabled || !clipboardData) return { kind: 'ignore' };
+  if (isEditableElement(activeElement) || isEditableElement(target)) return { kind: 'ignore' };
+  let files = Array.from(clipboardData.files ?? []).filter(Boolean);
+  if (!files.length && clipboardData.items) {
+    files = Array.from(clipboardData.items)
+      .filter(item => item?.kind === 'file')
+      .map(item => item.getAsFile?.())
+      .filter((file): file is File => Boolean(file));
+  }
+  if (files.length > 0 && canSend) return { kind: 'files', files };
+  const text = clipboardData.getData?.('text/plain') ?? '';
+  if (text.trim()) return { kind: 'text', text };
+  return { kind: 'ignore' };
+}
+
+type DropPanelProps = { epoch: number; disabled: boolean; revision: number };
 
 function SharedOutbox({ node, query, revision, epoch, disabled, canPush, paired }: DropPanelProps & {
   node: string; query: string; canPush: boolean; paired: boolean;
@@ -447,6 +414,216 @@ export default function DropView() {
   }
 
   const targetCloud = isEphemeralNode(node);
+  const clipInputRef = useRef<HTMLTextAreaElement>(null);
+  const [clipItems, setClipItems] = useState<DropClip[]>([]);
+  const [clipText, setClipText] = useState('');
+  const [clipBusy, setClipBusy] = useState(false);
+  const [clipSent, setClipSent] = useState(false);
+  const [clipCopied, setClipCopied] = useState('');
+  const [clipError, setClipError] = useState('');
+  const [clipRefresh, setClipRefresh] = useState(0);
+  const [expandedClip, setExpandedClip] = useState<string | null>(null);
+  const [, setSeenTick] = useState(0);
+  const clipOverLimit = clipTooLarge(clipText);
+  const seen = seenClips(demo);
+  const visibleClips = recordMode === 'outbox' ? [] : filterDropClips(clipItems, mobile ? '' : query);
+  const unreadClipKey = visibleClips.filter(item => !seen.has(item.id)).map(item => item.id).join('\0');
+
+  useEffect(() => {
+    setClipText(''); setClipError(''); setClipSent(false); setClipCopied(''); setExpandedClip(null);
+  }, [epoch]);
+
+  useEffect(() => {
+    if (disabled) { setClipItems([]); return; }
+    const stop = watchDropList(readClips, rows => setClipItems(Array.isArray(rows) ? rows : []), setClipError);
+    const unsubscribe = watchDropUpdates('drop.clip_added', 'hub', id => {
+      stop();
+      if (id) setClipItems(rows => rows.filter(row => row.id !== id));
+      setClipRefresh(v => v + 1);
+    });
+    return () => { unsubscribe(); stop(); };
+  }, [disabled, epoch, recovery, clipRefresh]);
+
+  useEffect(() => {
+    if (!clipItems.length) return;
+    const expires = Math.min(...clipItems.map(item => item.expires_at)) * 1000;
+    const timer = setTimeout(() => setClipItems(liveClips), Math.max(0, Math.ceil(expires - Date.now())));
+    return () => clearTimeout(timer);
+  }, [clipItems]);
+
+  useEffect(() => {
+    if (disabled || !unreadClipKey) return;
+    const ids = unreadClipKey.split('\0');
+    const timer = setTimeout(() => {
+      markSeen(demo, ids);
+      setSeenTick(v => v + 1);
+    }, 1200);
+    return () => clearTimeout(timer);
+  }, [demo, disabled, unreadClipKey]);
+
+  useEffect(() => {
+    if (!clipCopied) return;
+    const timer = setTimeout(() => setClipCopied(''), 2000);
+    return () => clearTimeout(timer);
+  }, [clipCopied]);
+
+  useEffect(() => {
+    if (!clipSent) return;
+    const timer = setTimeout(() => setClipSent(false), 1500);
+    return () => clearTimeout(timer);
+  }, [clipSent]);
+
+  useEffect(() => {
+    const el = clipInputRef.current;
+    if (!el?.style) return;
+    el.style.height = 'auto';
+    if (clipText && el.scrollHeight > 0) el.style.height = `${Math.min(el.scrollHeight, 78)}px`;
+  }, [clipText]);
+
+  const pasteStateRef = useRef({ disabled, canSend, add });
+  pasteStateRef.current = { disabled, canSend, add };
+  useEffect(() => {
+    const onPaste = (e: Event) => {
+      const event = e as ClipboardEvent;
+      const { disabled: isDisabled, canSend: canUpload, add: enqueueFiles } = pasteStateRef.current;
+      const result = resolveUnifiedPaste(
+        event.clipboardData,
+        typeof document !== 'undefined' ? document.activeElement : null,
+        event.target,
+        { disabled: isDisabled, canSend: canUpload },
+      );
+      if (result.kind === 'files') {
+        event.preventDefault();
+        setError('');
+        try { enqueueFiles(result.files); } catch (err) { setError(errorText(err)); }
+      } else if (result.kind === 'text') {
+        event.preventDefault();
+        setClipText(result.text);
+        setClipError('');
+        clipInputRef.current?.focus();
+      }
+    };
+    window.addEventListener('paste', onPaste);
+    return () => window.removeEventListener('paste', onPaste);
+  }, []);
+
+  async function sendInlineClip() {
+    if (disabled || clipBusy || !clipText.trim() || clipOverLimit) return;
+    setClipBusy(true); setClipError('');
+    try {
+      const clip = await dropWrite(epoch, () => sendClip(clipText));
+      markSeen(demo, [clip.id]);
+      setClipItems(rows => [clip, ...rows.filter(row => row.id !== clip.id)].slice(0, 10));
+      setClipText('');
+      setClipSent(true);
+      setClipRefresh(v => v + 1);
+    } catch (err) { setClipError(errorText(err)); }
+    finally { setClipBusy(false); }
+  }
+
+  function sendClipAsFile() {
+    if (!canSend || !clipText) return;
+    setError(''); setClipError('');
+    try {
+      const file = buildClipTextFile(clipText);
+      add([file]);
+      setClipText('');
+      setClipSent(true);
+    } catch (err) { setError(errorText(err)); }
+  }
+
+  async function removeClip(id: string) {
+    if (disabled || clipBusy) return;
+    if (!window.confirm(t('clipDeleteConfirm'))) return;
+    setClipBusy(true); setClipError('');
+    try {
+      await dropWrite(epoch, () => deleteClip(id));
+      setClipItems(rows => rows.filter(row => row.id !== id));
+      setClipRefresh(v => v + 1);
+    } catch (err) { setClipError(errorText(err)); }
+    finally { setClipBusy(false); }
+  }
+
+  function copyClipItem(item: DropClip) {
+    setClipError('');
+    if (!seen.has(item.id)) {
+      markSeen(demo, [item.id]);
+      setSeenTick(v => v + 1);
+    }
+    void copyText(item.text).then(() => setClipCopied(item.id)).catch(() => setClipError(t('dropCopyFailed')));
+  }
+
+  function handleClipKeyDown(e: KeyboardEvent) {
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
+      e.preventDefault();
+      if (!disabled && !clipBusy && clipText.trim() && !clipOverLimit) void sendInlineClip();
+    }
+  }
+
+  function handleUnifiedDragOver(e: DragEvent) {
+    e.preventDefault();
+    const hasFiles = Array.from(e.dataTransfer?.types ?? []).includes('Files');
+    const canAccept = canSend || (!disabled && !hasFiles);
+    if (e.dataTransfer) e.dataTransfer.dropEffect = canAccept ? 'copy' : 'none';
+    if (canAccept) setDrag(true);
+  }
+
+  function handleUnifiedDragLeave(e: DragEvent) {
+    const current = e.currentTarget as { contains?: (other: unknown) => boolean } | null;
+    if (typeof Node === 'undefined' || !(e.relatedTarget instanceof Node) || !current?.contains?.(e.relatedTarget)) {
+      setDrag(false);
+    }
+  }
+
+  function handleUnifiedDrop(e: DragEvent) {
+    e.preventDefault(); setDrag(false); setError('');
+    if (!e.dataTransfer || disabled) return;
+    const droppedText = e.dataTransfer.getData('text/plain');
+    void filesFromDrop(e.dataTransfer).then(files => {
+      if (files.length > 0) {
+        if (!canSend) throw new Error(t('pickReceiver'));
+        add(files);
+        return;
+      }
+      if (droppedText.trim()) {
+        setClipText(droppedText);
+        setClipError('');
+        clipInputRef.current?.focus();
+        return;
+      }
+      throw new Error(t('nothingFound'));
+    }).catch(err => setError(errorText(err)));
+  }
+
+  function toggleClipExpand(id: string) {
+    if (typeof window !== 'undefined' && window.getSelection?.()?.toString()) return;
+    const open = expandedClip !== id;
+    if (open) markSeen(demo, [id]);
+    setExpandedClip(open ? id : null);
+  }
+
+  const inlineCompose = <div class="drop-inline-compose" onClick={e => e.stopPropagation()}>
+    <div class="drop-inline-row">
+      <textarea ref={clipInputRef} class="drop-inline-input" rows={1} value={clipText} disabled={disabled || clipBusy}
+        aria-label={t('quickClips')} placeholder={t('clipInlinePlaceholder')}
+        onInput={e => { setClipText(e.currentTarget.value); setClipError(''); }}
+        onKeyDown={handleClipKeyDown}/>
+      <button type="button" class="drop-inline-send" data-sent={clipSent || undefined}
+        disabled={disabled || clipBusy || !clipText.trim() || clipOverLimit}
+        aria-live="polite" onClick={() => void sendInlineClip()}>
+        <Send size={13}/><span>{clipSent ? t('clipSent') : t('send')}</span>
+      </button>
+    </div>
+    {clipOverLimit && <div class="drop-inline-overflow" role="status">
+      <button type="button" class="airlock-btn drop-clip-as-file" disabled={!canSend}
+        title={!canSend ? t('pickReceiver') : undefined} onClick={sendClipAsFile}>
+        <FileText size={13}/>{t('clipSendAsFile')}
+      </button>
+      {!canSend && <small>{t('pickReceiver')}</small>}
+    </div>}
+    {!disabled && clipError && <p class="drop-inline-err" role="alert">{clipError}</p>}
+  </div>;
+
   const targetBadge = node ? transportBadge(node, source?.id === node.id) : 'TS';
   const route = offline ? t('offline') : demo ? 'P2P · SIM'
     : source?.id === node?.id && node ? t('localDirect')
@@ -466,8 +643,7 @@ export default function DropView() {
     : recentError || (selected && !recent ? t('loadingInbox') : t('noRecords'));
   const outboxUnavailable = offline ? 'offline' : demo ? 'dropDemo' : switching ? 'readOnly' : !node ? 'waitTarget' : targetCloud ? 'dropNoOutbox' : '';
   const refreshRecords = <RefreshButton aria-label={t('dropRefresh')} disabled={offline || !selected || (!!outboxUnavailable && recordMode === 'outbox')}
-    onClick={() => recordMode === 'outbox' ? setOutboxRevision(v => v + 1) : setRefresh(v => v + 1)}><RefreshCw size={13}/></RefreshButton>;
-  const clips = <QuickClips key={epoch} epoch={epoch} disabled={disabled} revision={recovery}/>;
+    onClick={() => recordMode === 'outbox' ? setOutboxRevision(v => v + 1) : (setRefresh(v => v + 1), setClipRefresh(v => v + 1))}><RefreshCw size={13}/></RefreshButton>;
   const outbox = recordMode === 'outbox' && (outboxUnavailable ? <p class="drop-empty">{t(outboxUnavailable)}</p> :
     <SharedOutbox key={selected} node={selected} query={mobile ? '' : query} epoch={epoch}
       disabled={disabled} canPush={localDesktop} paired={selected !== mesh?.self?.id} revision={outboxRevision + lastDone + recovery}/>);
@@ -506,13 +682,16 @@ export default function DropView() {
         <span class="drop-cap-tag"><ShieldCheck size={12}/> {t(offline ? 'offline' : 'directStream')}</span>
       </div>
       <input ref={fileInput} type="file" hidden multiple disabled={!canSend} onChange={e => { pickFiles(e.currentTarget.files); e.currentTarget.value = ''; }}/>
-      <button type="button" class={'drop-zone' + (activeJob ? ' is-busy' : '')} disabled={!canSend || Boolean(activeJob)}
-        onClick={() => fileInput.current?.click()}>
-        <UploadCloud size={30}/>
-        <strong>{offline ? t('offline') : activeJob ? t('delivering', { pct }) : t('tapSelect', { name: node?.name ?? t('targetNode') })}</strong>
-        <small>{activeJob ? `${activeJob.name} · ${activeJob.speed.toFixed(1)} MiB/s` : t('chunks')}</small>
-        {activeJob && <span class="drop-bar"><i style={{ width: pct + '%' }}/></span>}
-      </button>
+      <div class="mobile-drop-unified">
+        <button type="button" class={'drop-zone' + (activeJob ? ' is-busy' : '')} disabled={!canSend || Boolean(activeJob)}
+          onClick={() => fileInput.current?.click()}>
+          <UploadCloud size={30}/>
+          <strong>{offline ? t('offline') : activeJob ? t('delivering', { pct }) : t('tapSelect', { name: node?.name ?? t('targetNode') })}</strong>
+          <small>{activeJob ? `${activeJob.name} · ${activeJob.speed.toFixed(1)} MiB/s` : t('chunks')}</small>
+          {activeJob && <span class="drop-bar"><i style={{ width: pct + '%' }}/></span>}
+        </button>
+        {inlineCompose}
+      </div>
       {activeJob && <button type="button" class="war-mini-btn" disabled={disabled} onClick={() => void cancel(activeJob, epoch).catch(err => setError(errorText(err)))}>{t('cancelTransfer')}</button>}
       {!!failedJobs.length && <div class="mobile-drop-queue" role="region" aria-label={t('failedTransfers')}>
         {failedJobs.map(row => {
@@ -537,7 +716,6 @@ export default function DropView() {
         {clearable && <button type="button" class="war-mini-btn" onClick={clearFinished}>{t('clearEnded')}</button>}
       </div>}
       {!offline && error && <p class="drop-err" role="alert">{error}</p>}
-      {clips}
       <div class="drop-receipts">
         <div class="war-side-head">
           {tabs}
@@ -547,12 +725,42 @@ export default function DropView() {
           <small>{t('handoffTo')}</small>
           {handoffControls}
         </div>}
-        {outbox || (mobileRows.length ? <ul class="transfer-files">{mobileRows.map(r => <li key={r.id}>
-          <FileMark name={r.name}/>
-          <div><strong>{r.name}</strong><small>{formatSize(r.size)} · {r.node || node?.name || '—'} · {new Date(r.time * 1000).toLocaleTimeString(language)}</small></div>
-          {recordMode === 'directory' && chosenTarget && r.size <= MAX_MEDIA_SIZE && <button type="button" class="war-mini-btn" disabled={handoffDisabled || !chosenAdapter}
-            onClick={() => void sendToCommander(r)}>{handoffBusy === r.id ? t('handingOff') : t('toCmd')}</button>}
-        </li>)}</ul> : <div class="drop-empty"><Files size={26}/><span>{emptyList}</span></div>)}
+        {outbox || (visibleClips.length || mobileRows.length ? <ul class="transfer-files">
+          {visibleClips.map(item => {
+            const unread = !seen.has(item.id);
+            const expanded = expandedClip === item.id;
+            const clipTime = Number.isFinite(item.created_at) ? new Date(item.created_at * 1000) : undefined;
+            const hhmm = clipTime ? `${String(clipTime.getHours()).padStart(2, '0')}:${String(clipTime.getMinutes()).padStart(2, '0')}` : '—';
+            return <li key={'clip/' + item.id} class="drop-clip-row" data-unread={unread} data-expanded={expanded}>
+              <span class="f-mark drop-clip-mark"><FileText size={16}/></span>
+              <div class="drop-clip-body">
+                <pre class="drop-clip-text" tabIndex={0} role="button" aria-expanded={expanded}
+                  onClick={() => toggleClipExpand(item.id)}
+                  onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setExpandedClip(expanded ? null : item.id); } }}>{item.text}</pre>
+                <small class="drop-clip-meta">
+                  <span class="drop-clip-tag">{t('clipTag')}</span>
+                  <time>{hhmm}</time>
+                  {unread && <i class="drop-clip-dot" aria-label={t('clipUnread', { count: 1 })}/>}
+                </small>
+              </div>
+              <div class="drop-clip-ops">
+                <button type="button" class="war-mini-btn drop-clip-copy" aria-live="polite" onClick={() => copyClipItem(item)}>
+                  {clipCopied === item.id ? t('clipCopied') : t('clipCopy')}
+                </button>
+                <button type="button" class="drop-clip-del" disabled={disabled || clipBusy}
+                  aria-label={t('clipDelete')} title={t('clipDelete')} onClick={() => void removeClip(item.id)}>
+                  <X size={13}/>
+                </button>
+              </div>
+            </li>;
+          })}
+          {mobileRows.map(r => <li key={r.id}>
+            <FileMark name={r.name}/>
+            <div><strong>{r.name}</strong><small>{formatSize(r.size)} · {r.node || node?.name || '—'} · {new Date(r.time * 1000).toLocaleTimeString(language)}</small></div>
+            {recordMode === 'directory' && chosenTarget && r.size <= MAX_MEDIA_SIZE && <button type="button" class="war-mini-btn" disabled={handoffDisabled || !chosenAdapter}
+              onClick={() => void sendToCommander(r)}>{handoffBusy === r.id ? t('handingOff') : t('toCmd')}</button>}
+          </li>)}
+        </ul> : <div class="drop-empty"><Files size={26}/><span>{emptyList}</span></div>)}
         {recordMode === 'directory' && recent?.truncated && <Notice>{t('truncatedInbox')}</Notice>}
       </div>
     </section>;
@@ -658,24 +866,22 @@ export default function DropView() {
             setError(files.length && !summary ? t('folderPickerDowngraded') : '');
             setPendingFolder(summary);
           }}/>
-          <button class="drop-pad" type="button" disabled={!canSend} onClick={() => fileInput.current?.click()} data-drag={drag}
-            onDragOver={e => { e.preventDefault(); if (e.dataTransfer) e.dataTransfer.dropEffect = canSend ? 'copy' : 'none'; if (canSend) setDrag(true); }}
-            onDragLeave={e => { if (!(e.relatedTarget instanceof Node) || !e.currentTarget.contains(e.relatedTarget)) setDrag(false); }}
-            onDrop={e => {
-              e.preventDefault(); setDrag(false); setError('');
-              if (!e.dataTransfer || !canSend) return;
-              void filesFromDrop(e.dataTransfer).then(files => { if (!files.length) throw new Error(t('nothingFound')); add(files); })
-                .catch(err => setError(errorText(err)));
-            }}>
+          <div class="drop-zone-unified" data-drag={drag}
+            onDragOver={handleUnifiedDragOver}
+            onDragLeave={handleUnifiedDragLeave}
+            onDrop={handleUnifiedDrop}>
             <svg class="dash-cut" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
               <rect x=".5" y="1" width="99" height="98" fill="none" stroke="currentColor" strokeWidth="1.2" strokeDasharray="6 6" vectorEffect="non-scaling-stroke"/>
             </svg>
-            <AirlockArt source={source?.name} target={node?.name} ephemeral={targetCloud}/>
-            <strong>{!canSend ? t('waitStream') : drag ? t('release', { name: node?.name ?? t('targetNode') }) : t('dropFiles')}</strong>
-            <span>{drag ? t('directly') : targetCloud ? t('tempDir', { name: node?.name ?? 'Colab' }) : t('flat', { name: node?.name ?? t('targetNode') })}</span>
-            <span class="drop-cap-pill"><b>{t('transfer')}</b> {t('maxFile')}</span>
-            <b><FolderOpen size={16}/>{t('chooseFiles')}</b>
-          </button>
+            <button class="drop-pad" type="button" disabled={!canSend} onClick={() => fileInput.current?.click()}>
+              <AirlockArt source={source?.name} target={node?.name} ephemeral={targetCloud}/>
+              <strong>{!canSend ? t('waitStream') : drag ? t('release', { name: node?.name ?? t('targetNode') }) : t('dropFiles')}</strong>
+              <span>{drag ? t('directly') : targetCloud ? t('tempDir', { name: node?.name ?? 'Colab' }) : t('flat', { name: node?.name ?? t('targetNode') })}</span>
+              <span class="drop-cap-pill"><b>{t('transfer')}</b> {t('maxFile')}</span>
+              <b><FolderOpen size={16}/>{t('chooseFiles')}</b>
+            </button>
+            {inlineCompose}
+          </div>
 
           <div class="job-bin" data-empty={!jobs.length}>
             <div class="jobs-head">
@@ -725,14 +931,41 @@ export default function DropView() {
             : <button type="button" class="query-go" aria-label={t('searchLog')} onClick={() => setSearchOpen(true)}><Search size={14}/></button>}
           {refreshRecords}
         </div>
-        {clips}
         <div class="log-box" data-mode={recordMode}>
           {outbox || <>
           <div class="log-grid log-columns">
             <span>{t('fileName')}</span><span>{t('size')}</span><span>{t('direction')}</span><span>{t('status')}</span><span>{t('time')}</span><span/>
           </div>
           <ul class="log-scroll">
-            {receipts.length ? receipts.map(row => {
+            {visibleClips.map(item => {
+              const unread = !seen.has(item.id);
+              const expanded = expandedClip === item.id;
+              const clipTime = Number.isFinite(item.created_at) ? new Date(item.created_at * 1000) : undefined;
+              const hhmm = clipTime ? `${String(clipTime.getHours()).padStart(2, '0')}:${String(clipTime.getMinutes()).padStart(2, '0')}` : '—';
+              return <li key={'clip/' + item.id} class="log-row drop-clip-row" data-unread={unread} data-expanded={expanded}>
+                <span class="f-mark drop-clip-mark"><FileText size={16}/></span>
+                <div class="drop-clip-body">
+                  <pre class="drop-clip-text" tabIndex={0} role="button" aria-expanded={expanded}
+                    onClick={() => toggleClipExpand(item.id)}
+                    onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setExpandedClip(expanded ? null : item.id); } }}>{item.text}</pre>
+                  <div class="drop-clip-meta">
+                    <span class="drop-clip-tag">{t('clipTag')}</span>
+                    <time>{hhmm}</time>
+                    {unread && <i class="drop-clip-dot" aria-label={t('clipUnread', { count: 1 })}/>}
+                  </div>
+                </div>
+                <div class="drop-clip-ops">
+                  <button type="button" class="airlock-btn drop-clip-copy" aria-live="polite" onClick={() => copyClipItem(item)}>
+                    {clipCopied === item.id ? t('clipCopied') : t('clipCopy')}
+                  </button>
+                  <button type="button" class="drop-clip-del" disabled={disabled || clipBusy}
+                    aria-label={t('clipDelete')} title={t('clipDelete')} onClick={() => void removeClip(item.id)}>
+                    <X size={13}/>
+                  </button>
+                </div>
+              </li>;
+            })}
+            {receipts.map(row => {
               const open = openRow === row.id;
               const date = new Date(row.time * 1000);
               const hhmm = `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`;
@@ -759,7 +992,8 @@ export default function DropView() {
                     onClick={() => void sendToCommander(row)}>{handoffBusy === row.id ? t('handingOff') : t('toCmd')}</button>}
                 </div>}
               </li>;
-            }) : <li class="log-empty"><Files size={18}/><span>{emptyList}</span></li>}
+            })}
+            {!visibleClips.length && !receipts.length && <li class="log-empty"><Files size={18}/><span>{emptyList}</span></li>}
           </ul>
           {recordMode === 'directory' && recent?.truncated && <Notice>{t('truncatedInbox')}</Notice>}
           </>}

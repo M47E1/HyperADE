@@ -401,7 +401,7 @@ test('channel and custom ACP deletion are cancellable and write only the chosen 
     ['desk', { action: 'remove', id: 'abc' }]);
 });
 
-const { default: DropView, QuickClips } = await import(await viewUrl('DropView', {
+const { default: DropView } = await import(await viewUrl('DropView', {
   '../draftStore': await moduleUrl('draftStore.ts'),
   '../kit': data(`import {state} from '${stateUrl}'; export const useMedia = () => state.mobile;`),
   '../fleetSeats': stub('formatTtl', 'export const isEphemeralNode = () => false, transportBadge = () => "LAN";'),
@@ -420,28 +420,59 @@ const { default: DropView, QuickClips } = await import(await viewUrl('DropView',
     export const watchDropUpdates = (_, __, cb) => { state.update = cb; return () => {}; };
     export const liveClips = items => items.filter(x => x.expires_at * 1000 > Date.now());
     export const dropWrite = (_, fn) => fn();`),
-}, 'export { QuickClips };'));
+}));
 
-test('collapsed clips count unseen live IDs, opening marks read and deletion needs confirmation', async () => {
-  const clip = { id: 'first', text: '  unchanged\n', expires_at: Date.now() / 1000 + 120 };
-  state.clips = [clip, { ...clip, id: 'expired', expires_at: 1 }];
-  const show = mount(() => QuickClips({ epoch: 1, disabled: false, revision: 0 }));
-  const summary = () => text(props(show(), 'summary')[0].children);
-  const toggle = open => props(show(), 'details')[0].onToggle({ currentTarget: { open } });
-  show();
-  assert.ok(summary().includes(t('clipCount', { count: 1 })));
-  assert.ok(summary().includes(t('clipUnread', { count: 1 })));
-  toggle(true);
-  assert.equal(props(show(), 'pre')[0].children, clip.text);
-  toggle(false);
-  assert.ok(!summary().includes(t('clipUnread', { count: 1 })));
-  state.clips = [clip, { ...clip, id: 'second' }];
-  state.update();
-  await flush();
-  assert.ok(summary().includes(t('clipCount', { count: 2 })));
-  assert.ok(summary().includes(t('clipUnread', { count: 1 })));
-  toggle(true);
-  await checkConfirm(show, 'clipDelete', t('clipDeleteConfirm'), 'first');
+test('unified clip stream filters expired items, tracks unread/markSeen, preserves raw text and confirms deletion', async () => {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const clip = { id: 'first', text: '  unchanged\n', created_at: nowSec, expires_at: nowSec + 120 };
+  const node = { id: 'desk', name: 'Desk', online: true, drop_enabled: true, adapters: [] };
+  Object.assign(state, {
+    nodes: [node], mesh: { self: node }, dropNode: node.id, mobile: false,
+    clips: [clip, { ...clip, id: 'expired', expires_at: 1 }],
+  });
+  const copied = [];
+  const prevNav = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    value: { clipboard: { writeText: async value => { copied.push(value); } } },
+  });
+  try {
+    const show = mount(DropView);
+    const clipRows = () => props(show(), 'li').filter(p => typeof p.class === 'string' && p.class.includes('drop-clip-row'));
+    const delBtn = () => props(show(), 'button').find(p => p['aria-label'] === t('clipDelete'));
+    show();
+    await flush();
+    assert.equal(props(show(), 'details').length, 0);
+    assert.equal(clipRows().length, 1);
+    assert.equal(clipRows()[0]['data-unread'], true);
+    assert.equal(props(show(), 'pre')[0].children, clip.text);
+
+    button(show(), 'clipCopy').onClick();
+    await flush();
+    assert.deepEqual(copied, [clip.text]);
+    assert.equal(clipRows()[0]['data-unread'], false);
+
+    state.clips = [clip, { ...clip, id: 'second', text: 'second clip' }];
+    act(() => { state.update(); });
+    await flush();
+    assert.equal(clipRows().length, 2);
+    assert.equal(clipRows()[0]['data-unread'], false);
+    assert.equal(clipRows()[1]['data-unread'], true);
+
+    let approved = false, prompt;
+    window.confirm = message => { prompt = message; return approved; };
+    delBtn().onClick();
+    await flush();
+    assert.equal(prompt, t('clipDeleteConfirm'));
+    assert.deepEqual(calls, []);
+    approved = true;
+    delBtn().onClick();
+    await flush();
+    assert.deepEqual(calls, ['first']);
+  } finally {
+    if (prevNav) Object.defineProperty(globalThis, 'navigator', prevNav);
+    else delete globalThis.navigator;
+  }
 });
 
 test('QR copies exactly the displayed download link even if QR creation fails, and reports clipboard denial', async () => {
