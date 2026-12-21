@@ -2,22 +2,20 @@ import { t, withScope } from './i18n';
 import './mobileFleet.css';
 
 import { lazyView, useRef, useState } from './kit';
-import { Send } from './icons';
-import { Cable, Network, Radio, Smartphone, Terminal } from './IconsExtra';
+import { Cable, Network, Radio } from './IconsExtra';
 import { Section, useDotMatrixHost } from './Effects';
 import { MobileMesh } from './MobileMesh';
 import { hubLabel } from './meshGraph';
 import { ExtensionHost, extensionSlots } from './extensions';
 import { agentDensityMode, formatTtl, isEphemeralNode, transportBadge } from './fleetSeats';
-import { nodeIsOnline, useStore } from './state';
+import { nodeIsOnline } from './state';
 import { availableLocalAgents } from './onboarding';
 import { cardId, type TopologyNode, type TopologyProps } from './topologyData';
 import { AgentCard } from './UnitCards';
 
-const MobileTriageCard = lazyView(() => withScope('modals', import('./views/MobileTriageCard')).then(m => m.MobileTriageCard));
+const MorningBrief = lazyView(() => withScope('modals', import('./views/MorningBrief')).then(m => m.default));
 
 export function MobileHome({ data, onPair }: TopologyProps) {
-  const pending = useStore(s => s.inboxCount || s.pendingApprovals);
   const root = useRef<HTMLDivElement>(null);
   useDotMatrixHost(root);
   const { local: host, extensions, fleetMode } = data;
@@ -32,7 +30,7 @@ export function MobileHome({ data, onPair }: TopologyProps) {
   const showLocalExt = host && !data.demo && (!focused || focused === host) && extensionSlots(extensions, before).length > 0;
   const section = (i: number) => String(i + (showLocalExt ? 2 : 1)).padStart(2, '0');
   return <div ref={root} className="mobile-topology">
-    {!data.demo && pending > 0 && <MobileTriageCard localSetup={data.localSetup}/>}
+    <MorningBrief localSetup={data.localSetup} demo={data.demo}/>
     <MobileMesh data={data} onPair={onPair} visibleRoster={visibleRoster}/>
     {fleetMode && <div className="mobile-fleet-strip" role="group" aria-label={t('quickNodes')}>
       <button type="button" className="mobile-fleet-pill" aria-pressed={!focused} onClick={() => setFocusedId('')}>
@@ -87,17 +85,9 @@ export function MobileHome({ data, onPair }: TopologyProps) {
         <div className="mobile-patch-route"><Cable size={13}/><span>{t('relay')}</span><b>{data.online}/{data.nodes.length} {t('online')}</b></div>
         <div className="mobile-patch-grid">
           <button type="button" className="mobile-transit" disabled={!data.ready || data.demo} onClick={onPair}><Radio size={15}/><div><strong>{t('discover')}</strong><small>{t('discovery')}</small></div></button>
-          <a className="mobile-transit" href="#commander"><Terminal size={15}/><div><strong>{t('commander')}</strong><small>{t('commanderTag')}</small></div></a>
-          <a className="mobile-transit" href="#drop"><Send size={15}/><div><strong>{t('drop')}</strong><small>{t('deliver')}</small></div></a>
           <ExtensionHost kind="patch_bay_item" extensions={extensions}/>
         </div>
       </div>
-      <section className="ios-node mobile-ios-card" data-node="mobile-ingress">
-        <small>{t('mobileNode')}</small>
-        <div className="ios-heading"><Smartphone size={17} aria-hidden="true"/><h2>{t('mobileAccess')}</h2>
-          <span className="ios-status">{data.demo ? 'SIM' : t('matrix')}</span></div>
-        <p>{t('mobileHint')}</p>
-      </section>
     </section>
   </div>;
 }
