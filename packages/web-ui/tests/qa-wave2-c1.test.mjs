@@ -78,7 +78,8 @@ test('QA-004 Ctrl+, returns to general and resets scroll even on repeated shortc
     }`));
   const { mount } = await import(await moduleUrl('views/ThemeView.tsx', {}, src => `
     export function mount(content, window, location) {
-      const hash = location.hash, mcpCopySeq = {current: 0};
+      const hash = location.hash, mcpCopySeq = {current: 0}, pendingTarget = {current: null}, flashTimer = {current: 0}, searchInput = {current: null};
+      const section = 'general', jumpTick = 0, setSearchMod = () => {};
       const useEffect = f => f(), useLayoutEffect = f => f(), setHash = () => resetSection();
       ${src.slice(src.indexOf('function resetSection()'), src.lastIndexOf('useEffect(', src.indexOf('setSshOpen(false)')))}
     }`));

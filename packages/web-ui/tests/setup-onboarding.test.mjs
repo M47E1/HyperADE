@@ -174,9 +174,9 @@ test('settings split setup and visuals without losing diagnostics, rescans, or m
     assert.ok(theme.includes("t('" + key + "')"));
     assert.equal(i18n.t(key), title);
   }
-  assert.match(theme, /section === 'agents' && \(localSetup \|\| demo\s*\? <SetupPanel[^>]*section="agents"/);
+  assert.match(theme, /section === 'agents' && (?:<div[^>]*>\{|\()localSetup \|\| demo\s*\? <SetupPanel[^>]*section="agents"/);
   assert.match(theme, /section === 'appearance'[\s\S]+preset-grid/);
-  assert.match(theme, /section === 'extensions' && <>\s*\{\(localSetup \|\| demo\) && <SetupPanel[^>]*section="extensions"/);
+  assert.match(theme, /section === 'extensions' && <>\s*(?:<div[^>]*>)?\{\(localSetup \|\| demo\) && <SetupPanel[^>]*section="extensions"/);
   assert.match(theme, /section === 'compute'[\s\S]+onClick=\{onAddCompute\}[\s\S]+onClick=\{onAddPeripheral\}[\s\S]+!computeNodes.length/);
   assert.match(setup, /t\('setupAgents'\)[\s\S]+await rescanSetup\(\)[\s\S]+await refreshMesh\(\)/);
   assert.match(setup, /t\('customAcp'\)[\s\S]+changeAcp\([\s\S]+t\('pluginDirs'\)[\s\S]+updateDir\('add', path.trim\(\)\)/);
