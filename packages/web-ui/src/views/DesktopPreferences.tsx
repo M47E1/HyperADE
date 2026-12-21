@@ -60,20 +60,45 @@ export function DesktopPreferences() {
     post('get_shell_prefs');
     return () => window.removeEventListener('hyperade:shell-prefs', receive);
   }, []);
-  return <section class="panel stack">
-    <h2>{t('desktop')}</h2>
-    <label class="row toggle-label"><input type="checkbox" checked={prefs?.shortcut === true}
-      disabled={saving || typeof prefs?.shortcut !== 'boolean'}
-      onChange={event => save('shortcut', event.currentTarget.checked)}/>{t('shortcut')}</label>
-    <label class="row toggle-label"><input type="checkbox" checked={prefs?.autostart === true}
-      disabled={saving || typeof prefs?.autostart !== 'boolean'}
-      onChange={event => save('autostart', event.currentTarget.checked)}/>{t('startLogin')}</label>
-    <label class="field"><span>{t('onClose')}</span>
-      <select disabled={!prefs || saving} value={prefs?.close_to_tray !== false ? 'tray' : 'exit'}
-        onChange={event => save('close_to_tray', event.currentTarget.value === 'tray')}>
-        <option value="tray">{t('minimizeTray')}</option><option value="exit">{t('exit')}</option>
-      </select>
-    </label>
-    {status && <Notice error={status === 'settingsSaveFailed'}>{t(status)} {status === 'settingsSaveFailed' && prefs?.error}</Notice>}
+  return <section class="panel settings-group">
+    <header class="settings-group-head"><h2>{t('desktop')}</h2></header>
+    <div class="settings-list">
+      <label class="setting-row">
+        <span class="setting-row-meta">
+          <strong class="setting-row-title">{t('startLogin')}</strong>
+          <small class="setting-row-desc">{t('startLoginDesc')}</small>
+        </span>
+        <span class="setting-row-ctrl">
+          <input type="checkbox" class="ios-switch" checked={prefs?.autostart === true}
+            disabled={saving || typeof prefs?.autostart !== 'boolean'}
+            onChange={event => save('autostart', event.currentTarget.checked)}/>
+        </span>
+      </label>
+      <label class="setting-row">
+        <span class="setting-row-meta">
+          <strong class="setting-row-title">{t('closeToTrayTitle')}</strong>
+          <small class="setting-row-desc">{t('closeToTrayDesc')}</small>
+        </span>
+        <span class="setting-row-ctrl">
+          <input type="checkbox" class="ios-switch" checked={prefs?.close_to_tray !== false}
+            disabled={!prefs || saving}
+            onChange={event => save('close_to_tray', event.currentTarget.checked)}/>
+        </span>
+      </label>
+      <label class="setting-row">
+        <span class="setting-row-meta">
+          <strong class="setting-row-title">{t('shortcut')}</strong>
+          <small class="setting-row-desc">{t('shortcutDesc')}</small>
+        </span>
+        <span class="setting-row-ctrl">
+          <input type="checkbox" class="ios-switch" checked={prefs?.shortcut === true}
+            disabled={saving || typeof prefs?.shortcut !== 'boolean'}
+            onChange={event => save('shortcut', event.currentTarget.checked)}/>
+        </span>
+      </label>
+    </div>
+    {status && <div class="settings-group-foot">
+      <Notice error={status === 'settingsSaveFailed'}>{t(status)} {status === 'settingsSaveFailed' && prefs?.error}</Notice>
+    </div>}
   </section>;
 }

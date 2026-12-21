@@ -72,13 +72,18 @@ test.beforeEach(ctx => {
 
 const prefsUrl = await viewUrl('DesktopPreferences', {}, 'export { ComposerPreferences };');
 const { ComposerPreferences, ComposerSettings, DesktopPreferences } = await import(prefsUrl);
-const { default: ThemeView, SshModal: LazySsh } = await import(await viewUrl('ThemeView', {
+const searchUrl = await moduleUrl('views/settingsSearch.ts', {
+  '../i18n/settings/en': await moduleUrl('i18n/settings/en.ts'),
+  '../i18n/settings/zh-CN': await moduleUrl('i18n/settings/zh-CN.ts'),
+});
+const { default: ThemeView, SshModal: LazySsh, LicenseModal: LazyLicense } = await import(await viewUrl('ThemeView', {
   './DesktopPreferences': prefsUrl, './NotifyPanel': stub('NotifyPanel'), './SetupPanel': stub('SetupPanel'),
+  './settingsSearch': searchUrl,
   '../updatePreferences': data('export const autoCheckUpdates = () => false, saveAutoCheckUpdates = () => true;'),
   '../api': data(`import { state, calls } from '${stateUrl}';
     export const errorText = e => e.message;
     export async function writeTheme(patch) { calls.push(patch); if (state.fail) throw Error('not saved'); return patch; }`),
-}, 'export { SshModal };'));
+}, 'export { SshModal, LicenseModal };'));
 
 test('local browser gets lazy slash/STT and SSH without the native bridge; denied contexts do not', () => {
   const show = mount(() => ThemeView({}));
@@ -89,17 +94,60 @@ test('local browser gets lazy slash/STT and SSH without the native bridge; denie
   assert.equal(props(composer(), ComposerPreferences).length, 0);
   button(composer(), 'composerSettings').onClick();
   assert.equal(props(composer(), ComposerPreferences).length, 1);
+  state.native = true;
+  assert.equal(props(show(), DesktopPreferences).length, 1);
+  location.hash = '#settings/compute';
+  act(() => { window.dispatchEvent(new Event('hashchange')); });
   button(show(), 'manageSsh').onClick();
   assert.equal(props(show(), LazySsh).length, 1);
   assert.equal(calls.length, 0);
-  state.native = true;
-  assert.equal(props(show(), DesktopPreferences).length, 1);
   for (const denied of [{ demo: true }, { switching: true }, { mesh: { local_setup: false } }, { mesh: null }]) {
     Object.assign(state, { demo: false, switching: false, mesh: { local_setup: true } }, denied);
+    location.hash = '#settings/general';
+    act(() => { window.dispatchEvent(new Event('hashchange')); });
     assert.equal(props(show(), ComposerSettings).length, 0);
+    location.hash = '#settings/compute';
+    act(() => { window.dispatchEvent(new Event('hashchange')); });
     assert.equal(button(show(), 'manageSsh'), undefined);
     assert.equal(props(show(), LazySsh).length, 0);
   }
+});
+
+test('live search filters real settings controls in place and auto-expands advanced sections; license opens in-app modal', () => {
+  const show = mount(() => ThemeView({}));
+  const searchInput = () => props(show(), 'input').find(p => p.type === 'search');
+  const type = value => act(() => {
+    const input = searchInput();
+    (input.onInput ?? input.oninput)(event(value));
+  });
+
+  type('壁纸');
+  assert.ok(nodes(show()).some(n => n.props?.['data-setting-id'] === 'custom-images'));
+  assert.ok(!nodes(show()).some(n => n.props?.['data-setting-id'] === 'mcp'));
+
+  type('MCP');
+  const adv = props(show(), 'details').find(p => p.class === 'settings-advanced');
+  assert.equal(adv?.open, true);
+  assert.ok(nodes(show()).some(n => n.props?.['data-setting-id'] === 'mcp'));
+
+  type('ACP');
+  const setup = props(show(), 'SetupPanel').find(p => p.section === 'agents');
+  assert.equal(setup?.expandAdvanced, true);
+
+  type('更新');
+  assert.ok(nodes(show()).some(n => n.props?.['data-setting-id'] === 'updates'));
+  assert.ok(props(show(), 'input').some(p => p.type === 'checkbox' && p.class === 'ios-switch'));
+
+  type('__unmatched_xyz__');
+  assert.ok(text(show()).includes(t('settingsSearchEmpty')));
+  button(show(), 'settingsSearchClear').onClick();
+  assert.equal(searchInput().value, '');
+
+  location.hash = '#settings/appearance';
+  act(() => { window.dispatchEvent(new Event('hashchange')); });
+  assert.equal(props(show(), LazyLicense).length, 0);
+  button(show(), 'license').onClick();
+  assert.equal(props(show(), LazyLicense).length, 1);
 });
 
 test('general saves report success and errors in place; appearance preserves mood and wallpaper but no model writes', async () => {
@@ -125,17 +173,25 @@ test('native save requires a matching shell acknowledgement, not the initial sna
     detail: { shortcut: false, autostart: false, close_to_tray: false, ...patch },
   }));
   show();
+  assert.equal(props(show(), 'select').length, 0);
+  const switches = () => props(show(), 'input').filter(p => p.type === 'checkbox' && p.class === 'ios-switch');
+  assert.equal(switches().length, 3);
+  assert.equal(switches()[1].checked, true);
   reply({});
+  assert.equal(switches()[1].checked, false);
   assert.ok(!text(show()).includes(t('savedSettings')));
-  const enable = () => props(show(), 'input')[0].onChange({ currentTarget: { checked: true } });
-  enable();
+  const enableShortcut = () => switches()[2].onChange({ currentTarget: { checked: true } });
+  enableShortcut();
   assert.ok(text(show()).includes(t('savingSettings')));
   reply({ error: 'denied' });
   assert.ok(text(show()).includes(t('settingsSaveFailed')));
-  enable();
+  enableShortcut();
   reply({ shortcut: true });
   assert.ok(text(show()).includes(t('savedSettings')));
-  assert.deepEqual(calls, ['get_shell_prefs', 'set_shortcut:on', 'set_shortcut:on']);
+  switches()[1].onChange({ currentTarget: { checked: true } });
+  reply({ shortcut: true, close_to_tray: true });
+  assert.equal(switches()[1].checked, true);
+  assert.deepEqual(calls, ['get_shell_prefs', 'set_shortcut:on', 'set_shortcut:on', 'set_close_action:tray']);
 });
 
 const roomUrl = await moduleUrl('roomApi.ts', { './api': apiUrl });
@@ -441,7 +497,7 @@ test('all changed scopes preserve bilingual placeholders and no component adds a
     const placeholders = d => Object.fromEntries(Object.entries(d).map(([k, v]) => [k, (v.match(/\{\w+\}/g) ?? []).sort()]));
     assert.deepEqual(placeholders(await dictionary('en')), placeholders(await dictionary('zh-CN')), scope);
   }
-  const views = ['ThemeView', 'DesktopPreferences', 'AutomationsView', 'DropView', 'DropShareQrModal', 'SshModal',
+  const views = ['ThemeView', 'DesktopPreferences', 'LicenseModal', 'AutomationsView', 'DropView', 'DropShareQrModal', 'SshModal',
     'NotifyPanel', 'AgentManagerModal', 'ExtensionsHub', 'ExtensionConfigForm'];
   for (const file of ['extensions.tsx', ...views.map(name => 'views/' + name + '.tsx')]) {
     assert.doesNotMatch(await read(file), /border-?(?:left|inline-?start)|\bborder-l\b|box-?shadow[^;{}]*inset\s+[1-9]\d*px\s+0/i, file);

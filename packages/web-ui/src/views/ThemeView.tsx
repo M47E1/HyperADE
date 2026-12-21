@@ -4,7 +4,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { errorText, writeTheme } from '../api';
 import { uploadTheme } from '../routeApi';
 import { CheckIcon, Files, Search, UploadIcon } from '../openIcons';
-import type { SettingSearchEntry } from './settingsSearch';
+import { searchSettings } from './settingsSearch';
 import { isNative } from '../native';
 import { getState, mutateTheme, useStore } from '../state';
 import { commercial, presets, settingsSectionFromHash, spriteFamily, spriteUrl } from '../types';
@@ -23,6 +23,7 @@ const QrModal = lazy(() => withScope('modals', import('./QrModal')));
 const SshModal = lazy(() => withScope('modals', import('./SshModal')));
 const ComputeModal = lazy(() => withScope('modals', import('./ComputeModal')));
 const ExtensionsHub = lazy(() => import('./ExtensionsHub'));
+const LicenseModal = lazy(() => import('./LicenseModal'));
 const choices = Object.keys(presets) as Preset[];
 const accept = 'image/png,image/jpeg,image/webp';
 const mcpConfigs = {
@@ -51,16 +52,25 @@ function Portrait({ theme }: { theme: ThemeConfig }) {
 
 export default function ThemeView({ onAddCompute, onOpenColab, onAddPeripheral, onOpenPair, onReopenOnboarding }: Partial<SetupActions>) {
   const settingsNav: ReadonlyArray<readonly [SettingsSection, string]> = [
-    ['general', t('general')], ['agents', t('agentSettings')], ['compute', t('computeSettings')],
-    ['extensions', t('extensionSettings')], ['appearance', t('appearance')],
+    ['general', t('navGeneral')],
+    ['appearance', t('navAppearance')],
+    ['compute', t('navCompute')],
+    ['agents', t('navAgents')],
+    ['extensions', t('navExtensions')],
   ];
+  const sectionAliases: Record<SettingsSection, string> = {
+    general: t('general'),
+    agents: t('agentSettings'),
+    compute: t('computeSettings'),
+    extensions: t('extensionSettings'),
+    appearance: t('appearance'),
+  };
   const theme = useStore(state => state.theme);
   const nodes = useStore(state => state.nodes);
   const demo = useStore(state => state.demo);
   const offline = useStore(state => state.hubOffline);
   const ready = useStore(state => Boolean(state.mesh)) && !offline;
   const localSetup = useStore(state => state.mesh?.local_setup === true);
-  const meshVersion = useStore(state => (state.mesh as { version?: string } | undefined)?.version);
   const switching = useStore(state => state.switching);
   const canCheckUpdate = useStore(state => state.mesh?.can_check_update === true);
   const readError = useStore(state => state.themeError);
@@ -70,6 +80,7 @@ export default function ThemeView({ onAddCompute, onOpenColab, onAddPeripheral, 
   const [busy, setBusy] = useState(false);
   const [qrOpen, setQrOpen] = useState(false);
   const [sshOpen, setSshOpen] = useState(false);
+  const [licenseOpen, setLicenseOpen] = useState(false);
   const [computeNode, setComputeNode] = useState('');
   const [hash, setHash] = useState(location.hash);
   const section = settingsSectionFromHash(hash);
@@ -77,10 +88,9 @@ export default function ThemeView({ onAddCompute, onOpenColab, onAddPeripheral, 
   const searchInput = useRef<HTMLInputElement>(null);
   const pendingTarget = useRef<{ section: SettingsSection; targetId: string } | null>(null);
   const flashTimer = useRef<number>();
-  const [jumpTick, setJumpTick] = useState(0);
+  const [jumpTick] = useState(0);
   const [query, setQuery] = useState('');
-  const [activeHit, setActiveHit] = useState(0);
-  const [searchMod, setSearchMod] = useState<typeof import('./settingsSearch')>();
+  const [expandAdvanced, setExpandAdvanced] = useState(false);
   const [feedback, setFeedback] = useState<{ section: SettingsSection; key?: Key; message?: string; error?: boolean }>();
   const [autoUpdate, setAutoUpdate] = useState(autoCheckUpdates);
   const [updateSaved, setUpdateSaved] = useState<boolean>();
@@ -90,30 +100,18 @@ export default function ThemeView({ onAddCompute, onOpenColab, onAddPeripheral, 
   const mcpModeRef = useRef<McpMode>(mcpMode);
   mcpModeRef.current = mcpMode;
   const mcpConfig = mcpConfigs[mcpMode];
-  const node = nodes.find(node => node.id === selected) ?? nodes[0];
-  const onlineNodes = nodes.filter(item => item.online !== false).length;
+  const node = nodes.find(item => item.id === selected) ?? nodes[0];
   const disabled = !ready || switching || busy;
   const canAdd = ready && localSetup && !demo && !switching;
-  const computeNodes = nodes.filter(node => node.compute || (node.kind === 'ephemeral' && node.capabilities?.compute));
+  const computeNodes = nodes.filter(item => item.compute || (item.kind === 'ephemeral' && item.capabilities?.compute));
   const wallpaper = themeAsset(wall === 'global' ? theme.wallpaper_url : theme.wallpapers?.[wall]);
-  const sectionLabels = Object.fromEntries(settingsNav) as Record<SettingsSection, string>;
-  const hits = query.trim() && searchMod ? searchMod.searchSettings(query, language) : [];
+  const searching = Boolean(query.trim());
+  const hits = searching ? searchSettings(query, language) : [];
+  const hitIds = new Set(hits.map(item => item.id));
 
-  function jumpTo(targetSection: SettingsSection, targetId: string) {
-    pendingTarget.current = { section: targetSection, targetId };
-    if (section !== targetSection) {
-      const nextHash = `#settings/${targetSection}`;
-      location.hash = nextHash;
-      setHash(nextHash);
-    } else {
-      setJumpTick(tick => tick + 1);
-    }
-  }
-
-  function selectHit(hit: SettingSearchEntry) {
+  function clearSearch() {
     setQuery('');
-    setActiveHit(0);
-    jumpTo(hit.section, hit.targetId);
+    searchInput.current?.focus();
   }
 
   function resetSection() {
@@ -130,8 +128,6 @@ export default function ThemeView({ onAddCompute, onOpenColab, onAddPeripheral, 
 
   useLayoutEffect(resetSection, [hash]);
   useEffect(() => {
-    let alive = true;
-    void import('./settingsSearch').then(mod => { if (alive) setSearchMod(mod); }).catch(() => {});
     const sync = () => setHash(location.hash);
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== '/' || event.ctrlKey || event.metaKey || event.altKey) return;
@@ -144,7 +140,6 @@ export default function ThemeView({ onAddCompute, onOpenColab, onAddPeripheral, 
     window.addEventListener('settings-reset', resetSection);
     window.addEventListener('keydown', onKey);
     return () => {
-      alive = false;
       mcpCopySeq.current += 1;
       if (flashTimer.current) clearTimeout(flashTimer.current);
       window.removeEventListener('hashchange', sync);
@@ -222,166 +217,221 @@ export default function ThemeView({ onAddCompute, onOpenColab, onAddPeripheral, 
     }, 'uploaded');
   }
 
-  const quickTasks = [
-    {
-      id: 'pair',
-      label: t('qtPair'),
-      meta: t('qtOnlineNodes', { count: onlineNodes }),
-      action: () => {
-        if (canAdd && onOpenPair) onOpenPair();
-        else jumpTo('general', 'access-actions');
-      },
-    },
-    {
-      id: 'qr',
-      label: t('qtQr'),
-      meta: t('qtQrMeta'),
-      action: () => setQrOpen(true),
-    },
-    {
-      id: 'update',
-      label: t('qtUpdate'),
-      meta: meshVersion ? `v${meshVersion.replace(/^v/i, '')}` : t('qtUpdateMeta'),
-      action: () => {
-        if (canCheckUpdate) window.dispatchEvent(new CustomEvent('hyperade:open-update'));
-        else jumpTo('general', 'updates');
-      },
-    },
-    {
-      id: 'notify',
-      label: t('qtNotify'),
-      meta: t('qtNotifyMeta'),
-      action: () => jumpTo('general', 'notify'),
-    },
-    {
-      id: 'agents',
-      label: t('qtAgents'),
-      meta: t('qtAgentsMeta'),
-      action: () => jumpTo('agents', 'agents'),
-    },
-    {
-      id: 'appearance',
-      label: t('qtAppearance'),
-      meta: t(presets[theme.preset]?.label ?? 'dark'),
-      action: () => jumpTo('appearance', 'presets'),
-    },
-  ];
+  function renderDeviceConnections(filter?: Set<string>) {
+    const showPair = (!filter || filter.has('pair-hosts')) && canAdd && onOpenPair;
+    const showQr = !filter || filter.has('qr-access');
+    const showSsh = (!filter || filter.has('ssh-hosts')) && canAdd;
+    if (!showPair && !showQr && !showSsh) return null;
+    return <section class="panel settings-group">
+      <header class="settings-group-head">
+        <h2>{t('devicesAndConnections')}</h2>
+      </header>
+      <div class="settings-list">
+        {showPair && <div class="setting-row" data-setting-id="pair-hosts">
+          <div class="setting-row-meta">
+            <strong class="setting-row-title">{t('pairHosts')}</strong>
+            <small class="setting-row-desc">{t('pairHostsDesc')}</small>
+          </div>
+          <div class="setting-row-ctrl">
+            <button type="button" onClick={onOpenPair}>{t('pairHosts')}</button>
+          </div>
+        </div>}
+        {showQr && <div class="setting-row" data-setting-id="qr-access">
+          <div class="setting-row-meta">
+            <strong class="setting-row-title">{t('phone')}</strong>
+            <small class="setting-row-desc">{t('qrAccessDesc')}</small>
+          </div>
+          <div class="setting-row-ctrl">
+            <button type="button" onClick={() => setQrOpen(true)}><Smartphone size={14}/>{t('phone')}</button>
+          </div>
+        </div>}
+        {showSsh && <div class="setting-row" data-setting-id="ssh-hosts">
+          <div class="setting-row-meta">
+            <strong class="setting-row-title">{t('manageSsh')}</strong>
+            <small class="setting-row-desc">{t('sshHostsDesc')}</small>
+          </div>
+          <div class="setting-row-ctrl">
+            <button type="button" onClick={() => setSshOpen(true)}>{t('manageSsh')}</button>
+          </div>
+        </div>}
+      </div>
+    </section>;
+  }
 
   return <section class="theme-page stack" aria-label={t('settingsCenter')}>
     <PageHeading index={t('setupTag')} title={t('settings')}>{t('settingsHint')}</PageHeading>
     <div class="settings-top-tools stack">
-      <div class="settings-quick-tasks" role="group" aria-label={t('quickTasks')}>
-        {quickTasks.map(task => <button key={task.id} type="button" class="quick-task-btn" onClick={task.action}>
-          <strong>{task.label}</strong>
-          <small>{task.meta}</small>
-        </button>)}
-      </div>
       <div class="settings-search">
         <div class="settings-search-box">
           <Search size={15}/>
           <input ref={searchInput} type="search" value={query} aria-label={t('settingsSearchLabel')}
             placeholder={t('settingsSearchPlaceholder')}
-            onInput={event => { setQuery(event.currentTarget.value); setActiveHit(0); }}
+            onInput={event => setQuery(event.currentTarget.value)}
             onKeyDown={event => {
               if (event.key === 'Escape') {
                 event.preventDefault();
                 setQuery('');
-                setActiveHit(0);
-              } else if (event.key === 'ArrowDown' && hits.length) {
-                event.preventDefault();
-                setActiveHit(idx => (idx + 1) % hits.length);
-              } else if (event.key === 'ArrowUp' && hits.length) {
-                event.preventDefault();
-                setActiveHit(idx => (idx - 1 + hits.length) % hits.length);
-              } else if (event.key === 'Enter' && hits.length) {
-                event.preventDefault();
-                selectHit(hits[Math.min(activeHit, hits.length - 1)]);
               }
             }}/>
           {query ? <button type="button" class="settings-search-clear" aria-label={t('settingsSearchClear')}
-            onClick={() => { setQuery(''); setActiveHit(0); searchInput.current?.focus(); }}>×</button>
+            onClick={clearSearch}>×</button>
             : <kbd class="settings-search-kbd" aria-hidden="true">/</kbd>}
         </div>
-        {query.trim() && <div class="settings-search-list" role="listbox" aria-label={t('settingsSearchResults')}>
-          {hits.length ? hits.map((hit, idx) => <button key={hit.id} type="button" role="option"
-            class="settings-search-item" aria-selected={idx === Math.min(activeHit, hits.length - 1)}
-            onMouseEnter={() => setActiveHit(idx)} onClick={() => selectHit(hit)}>
-            <span class="settings-search-item-main">
-              <strong>{hit.title[language]}</strong>
-              <small>{hit.desc[language]}</small>
-            </span>
-            <span class="badge">{sectionLabels[hit.section]}</span>
-          </button>) : <p class="settings-search-empty muted">{t('settingsSearchEmpty')}</p>}
-        </div>}
       </div>
     </div>
     <div class="settings-shell">
       <nav class="settings-sidebar" aria-label={t('sections')}>
-        {settingsNav.map(([id, label]) => <a key={id} href={`#settings/${id}`} aria-current={section === id ? 'page' : undefined}>{label}</a>)}
+        {settingsNav.map(([id, label]) => <a key={id} href={`#settings/${id}`}
+          data-section-alias={sectionAliases[id]}
+          aria-current={!searching && section === id ? 'page' : undefined}
+          onClick={() => { if (query) setQuery(''); }}>{label}</a>)}
       </nav>
       <div ref={content} class="settings-content stack">
-    {!offline && (section === 'general' || section === 'appearance') && readError && <Notice error>{readError}</Notice>}
-    {!offline && feedback?.section === section && <Notice error={!!feedback.error}>{feedback.key ? t(feedback.key) : feedback.message}</Notice>}
-    {section === 'general' && <>
-      <section class="panel stack" data-setting-id="general">
-        <h2>{t('general')}</h2>
-        <label class="field" data-setting-id="language"><span>{t('language')}</span><select disabled={disabled} value={theme.locale}
-          onChange={event => save({ locale: event.currentTarget.value as Locale })}>
-          <option value="auto">{t('auto')}</option>
-          <option value="en">{t('english')}</option>
-          <option value="zh-CN">{t('chinese')}</option>
-        </select></label>
-        <label class="field" data-setting-id="start-tab"><span>{t('startTab')}</span><select disabled={disabled} value={theme.start_tab}
-          onChange={event => save({ start_tab: event.currentTarget.value as ThemeConfig['start_tab'] })}>
-          <option value="auto">{t('autoHome')}</option>
-          <option value="topology">{t('topology')}</option>
-          <option value="commander">{t('commander')}</option>
-        </select></label>
-        <p class="muted">{demo ? t('demoSession') : ready ? t('gatewayConnected') : t('gatewayWaiting')}</p>
-        <div class="row wrap" data-setting-id="access-actions">
-          <button type="button" onClick={() => setQrOpen(true)}><Smartphone size={14}/>{t('phone')}</button>
-          {canAdd && onOpenPair && <button type="button" onClick={onOpenPair}>{t('pairHosts')}</button>}
-          {canAdd && <button type="button" onClick={() => setSshOpen(true)}>{t('manageSsh')}</button>}
-          {canAdd && onReopenOnboarding && <button type="button" onClick={onReopenOnboarding}>{t('reopenOnboarding')}</button>}
-        </div>
-      </section>
-      <div data-setting-id="composer">{canAdd && <ComposerSettings key={epoch}/>}</div>
+    {!offline && (searching || section === 'general' || section === 'appearance') && readError && <Notice error>{readError}</Notice>}
+    {!offline && feedback && (searching || feedback.section === section) && <Notice error={!!feedback.error}>
+      {feedback.key ? t(feedback.key) : feedback.message}
+    </Notice>}
+    {!searching && section === 'general' && <>
+      {renderCoreCard()}
       <div data-setting-id="desktop">{isNative() && <DesktopPreferences/>}</div>
-      {canCheckUpdate && <section class="panel stack" data-setting-id="updates">
-        <h2>{t('updates')}</h2>
-        <label class="row toggle-label"><input type="checkbox" checked={autoUpdate} onChange={event => {
-          const next = event.currentTarget.checked;
-          const saved = saveAutoCheckUpdates(next);
-          if (saved) setAutoUpdate(next);
-          else event.currentTarget.checked = autoUpdate;
-          setUpdateSaved(saved);
-        }}/>{t('autoUpdates')}</label>
-        <small class="muted">{t('updateHint')}</small>
-        {updateSaved !== undefined && <Notice error={!updateSaved}>{t(updateSaved ? 'savedSettings' : 'storageError')}</Notice>}
-      </section>}
       <div data-setting-id="notify"><NotifyPanel demo={demo} ready={ready}/></div>
-      <section class="panel stack" data-setting-id="mcp">
-        <h2>{t('mcpTitle')}</h2>
-        <p class="muted">{t('mcpHint')}</p>
-        <div class="row wrap" role="group" aria-label={t('mcpModeLabel')}>
-          {(['portable', 'source'] as const).map(mode => <button type="button" key={mode} class="pill"
-            aria-pressed={mcpMode === mode} onClick={() => { mcpCopySeq.current += 1; mcpModeRef.current = mode; setMcpMode(mode); setMcpCopy(''); }}>
-            {t(mode === 'portable' ? 'mcpPortable' : 'mcpSource')}
-          </button>)}
+      <details class="settings-advanced" open={expandAdvanced}
+        onToggle={event => setExpandAdvanced(event.currentTarget.open)}>
+        <summary>{t('developerAdvanced')}</summary>
+        <div class="settings-advanced-body stack">
+          <div data-setting-id="composer">{canAdd && <ComposerSettings key={epoch}/>}</div>
+          {renderMcpPanel()}
         </div>
-        <pre class="mcp-config">{mcpConfig}</pre>
-        <div class="row wrap">
-          <button type="button" onClick={() => void copyMcp()}><Files size={14}/>{t('mcpCopy')}</button>
-          {mcpCopy && <small role="status" class="muted">{mcpCopy}</small>}
-        </div>
-        <small class="muted">{t('mcpCwdNote')}</small>
-        <small class="muted">{t('mcpSpawnNote')}</small>
-      </section>
+      </details>
     </>}
-    {section === 'agents' && <div class="stack" data-setting-id="agents">{localSetup || demo
+    {!searching && section === 'appearance' && <>
+      {renderPresetsPanel()}
+      <div class="split-grid">
+        {renderSpritesPanel()}
+        {renderCustomImagesPanel()}
+      </div>
+    </>}
+    {!searching && section === 'compute' && <>
+      {renderDeviceConnections()}
+      {renderComputePanel()}
+    </>}
+    {!searching && section === 'agents' && <div class="stack" data-setting-id="agents">{localSetup || demo
       ? <SetupPanel key="agents" section="agents" ready={ready} demo={demo}/>
       : <Notice>{t('localOnlyHint')}</Notice>}</div>}
-    {section === 'compute' && <section class="panel stack" data-setting-id="compute">
+    {!searching && section === 'extensions' && <>
+      <div data-setting-id="extensions-dirs">{(localSetup || demo) && <SetupPanel key="extensions" section="extensions" ready={ready} demo={demo}/>}</div>
+      <div data-setting-id="extensions-hub"><Suspense fallback={null}>
+        <ExtensionsHub ready={ready} localSetup={localSetup} demo={demo} epoch={epoch}/>
+      </Suspense></div>
+    </>}
+    {searching && renderSearchResults()}
+      </div>
+    </div>
+    {qrOpen && <Suspense fallback={null}><QrModal close={() => setQrOpen(false)}/></Suspense>}
+    {canAdd && sshOpen && <Suspense fallback={null}><SshModal close={() => setSshOpen(false)}
+      onNotice={message => setFeedback({ section: 'compute', message })}/></Suspense>}
+    {computeNode && <Suspense fallback={null}><ComputeModal nodeId={computeNode} close={() => setComputeNode('')}/></Suspense>}
+    {licenseOpen && <Suspense fallback={null}><LicenseModal close={() => setLicenseOpen(false)}/></Suspense>}
+  </section>;
+
+  function renderCoreCard(filter?: Set<string>) {
+    const showLanguage = !filter || filter.has('language');
+    const showStartTab = !filter || filter.has('start-tab');
+    const showUpdates = (!filter || filter.has('updates')) && canCheckUpdate;
+    const showOnboarding = (!filter || filter.has('onboarding')) && canAdd && onReopenOnboarding;
+    if (!showLanguage && !showStartTab && !showUpdates && !showOnboarding) return null;
+    return <section class="panel settings-group" data-setting-id="general">
+      <header class="settings-group-head row spread wrap">
+        <h2>{t('corePreferences')}</h2>
+        <small class="muted">{demo ? t('demoSession') : ready ? t('gatewayConnected') : t('gatewayWaiting')}</small>
+      </header>
+      <div class="settings-list">
+        {showLanguage && <div class="setting-row" data-setting-id="language">
+          <label class="setting-row-meta" for="setting-language">
+            <strong class="setting-row-title">{t('language')}</strong>
+            <small class="setting-row-desc">{t('languageDesc')}</small>
+          </label>
+          <div class="setting-row-ctrl">
+            <select id="setting-language" disabled={disabled} value={theme.locale}
+              onChange={event => save({ locale: event.currentTarget.value as Locale })}>
+              <option value="auto">{t('auto')}</option>
+              <option value="en">{t('english')}</option>
+              <option value="zh-CN">{t('chinese')}</option>
+            </select>
+          </div>
+        </div>}
+        {showStartTab && <div class="setting-row" data-setting-id="start-tab">
+          <label class="setting-row-meta" for="setting-start-tab">
+            <strong class="setting-row-title">{t('startTab')}</strong>
+            <small class="setting-row-desc">{t('startTabDesc')}</small>
+          </label>
+          <div class="setting-row-ctrl">
+            <select id="setting-start-tab" disabled={disabled} value={theme.start_tab}
+              onChange={event => save({ start_tab: event.currentTarget.value as ThemeConfig['start_tab'] })}>
+              <option value="auto">{t('autoHome')}</option>
+              <option value="topology">{t('topology')}</option>
+              <option value="commander">{t('commander')}</option>
+            </select>
+          </div>
+        </div>}
+        {showUpdates && <div class="setting-row" data-setting-id="updates">
+          <label class="setting-row-meta" for="setting-auto-updates">
+            <strong class="setting-row-title">{t('updates')}</strong>
+            <small class="setting-row-desc">{t('updateHint')}</small>
+          </label>
+          <div class="setting-row-ctrl">
+            <button type="button" class="settings-quiet-btn"
+              onClick={() => window.dispatchEvent(new CustomEvent('hyperade:open-update'))}>
+              {t('checkUpdateNow')}
+            </button>
+            <input id="setting-auto-updates" type="checkbox" class="ios-switch" aria-label={t('autoUpdates')}
+              checked={autoUpdate} onChange={event => {
+                const next = event.currentTarget.checked;
+                const saved = saveAutoCheckUpdates(next);
+                if (saved) setAutoUpdate(next);
+                else event.currentTarget.checked = autoUpdate;
+                setUpdateSaved(saved);
+              }}/>
+          </div>
+        </div>}
+        {showOnboarding && <div class="setting-row" data-setting-id="onboarding">
+          <div class="setting-row-meta">
+            <strong class="setting-row-title">{t('onboardingTitle')}</strong>
+            <small class="setting-row-desc">{t('onboardingDesc')}</small>
+          </div>
+          <div class="setting-row-ctrl">
+            {canAdd && onReopenOnboarding && <button type="button" onClick={onReopenOnboarding}>{t('reopenOnboarding')}</button>}
+          </div>
+        </div>}
+      </div>
+      {showUpdates && updateSaved !== undefined && <div class="settings-group-foot">
+        <Notice error={!updateSaved}>{t(updateSaved ? 'savedSettings' : 'storageError')}</Notice>
+      </div>}
+    </section>;
+  }
+
+  function renderMcpPanel() {
+    return <section class="panel stack" data-setting-id="mcp">
+      <h2>{t('mcpTitle')}</h2>
+      <p class="muted">{t('mcpHint')}</p>
+      <div class="row wrap" role="group" aria-label={t('mcpModeLabel')}>
+        {(['portable', 'source'] as const).map(mode => <button type="button" key={mode} class="pill"
+          aria-pressed={mcpMode === mode} onClick={() => { mcpCopySeq.current += 1; mcpModeRef.current = mode; setMcpMode(mode); setMcpCopy(''); }}>
+          {t(mode === 'portable' ? 'mcpPortable' : 'mcpSource')}
+        </button>)}
+      </div>
+      <pre class="mcp-config">{mcpConfig}</pre>
+      <div class="row wrap">
+        <button type="button" onClick={() => void copyMcp()}><Files size={14}/>{t('mcpCopy')}</button>
+        {mcpCopy && <small role="status" class="muted">{mcpCopy}</small>}
+      </div>
+      <small class="muted">{t('mcpCwdNote')}</small>
+      <small class="muted">{t('mcpSpawnNote')}</small>
+    </section>;
+  }
+
+  function renderComputePanel() {
+    return <section class="panel stack" data-setting-id="compute">
       <h2>{t('computeSettings')}</h2>
       <p class="muted">{t('computeSetup')}</p>
       <div class="row wrap">
@@ -395,9 +445,11 @@ export default function ThemeView({ onAddCompute, onOpenColab, onAddPeripheral, 
         {item.kind === 'ephemeral' && item.capabilities?.compute === true &&
           <button type="button" onClick={() => setComputeNode(item.id)}>{t('bind')}</button>}
       </div>)}
-    </section>}
-    {section === 'appearance' && <>
-    <section class="panel stack" data-setting-id="presets">
+    </section>;
+  }
+
+  function renderPresetsPanel() {
+    return <section class="panel stack" data-setting-id="presets">
       <h2>{t('presets')}</h2>
       <div class="preset-grid">
         {choices.map(id => {
@@ -410,78 +462,135 @@ export default function ThemeView({ onAddCompute, onOpenColab, onAddPeripheral, 
           </button>;
         })}
       </div>
-    </section>
-    <div class="split-grid">
-      <section class="panel stack" data-setting-id="sprites">
-        <h2>{t('spritesTitle')}</h2>
-        {commercial ? <Notice>{t('commercial')}</Notice> : <>
-        <div class="sprite-preview"><Portrait theme={theme}/></div>
-        <p class="muted">{t('standardPortraits')}<a href="/theme/sprites/LICENSE.md">{t('license')}</a></p>
-        <label class="row toggle-label"><input type="checkbox" checked={theme.sprite_enabled} disabled={disabled}
-          onChange={event => save({ sprite_enabled: event.currentTarget.checked })}/>{t('showPortrait')}</label>
-        <label class="field"><span>{t('status')}</span><select disabled={disabled} value={theme.sprite_mood}
-          onChange={event => save({ sprite_mood: event.currentTarget.value as SpriteMood })}>
-          <option value="idle">{t('rest')}</option><option value="focus">{t('focus')}</option><option value="happy">{t('happy')}</option>
-        </select></label>
-        </>}
-      </section>
-      <section class="panel stack" data-setting-id="custom-images">
-        <h2>{t('customImages')}</h2>
-        <p class="muted">{t('imageHint')}</p>
-        <label class="field"><span>{t('wallScope')}</span><select disabled={disabled} value={wall}
-          onChange={event => setWall(event.currentTarget.value as Preset | 'global')}>
-          <option value="global">{t('global')}</option>
-          {choices.map(id => <option key={id} value={id}>{t(presets[id].label)}</option>)}
-        </select></label>
-        <div class="wallpaper-preview" style={wallpaper ? { '--art': `url("${wallpaper}")` } : undefined}/>
-        <div class="row wrap">
-          <label class={`file-button ${disabled ? 'file-disabled' : ''}`}><UploadIcon/>{t('uploadWall')}
-            <input type="file" accept={accept} disabled={disabled} onChange={event => {
-              const input = event.currentTarget;
-              const file = input.files?.[0]; if (file) upload(wall === 'global' ? 'wallpaper' : `wallpaper_${wall}`, file); input.value = '';
-            }}/>
+    </section>;
+  }
+
+  function renderSpritesPanel() {
+    return <section class="panel stack" data-setting-id="sprites">
+      <h2>{t('spritesTitle')}</h2>
+      {commercial ? <Notice>{t('commercial')}</Notice> : <>
+      <div class="sprite-preview"><Portrait theme={theme}/></div>
+      <p class="muted">
+        {t('standardPortraits')}
+        <button type="button" class="settings-link-btn" onClick={() => setLicenseOpen(true)}>{t('license')}</button>
+      </p>
+      <div class="settings-list">
+        <label class="setting-row">
+          <span class="setting-row-meta">
+            <strong class="setting-row-title">{t('showPortrait')}</strong>
+            <small class="setting-row-desc">{t('showPortraitDesc')}</small>
+          </span>
+          <span class="setting-row-ctrl">
+            <input type="checkbox" class="ios-switch" checked={theme.sprite_enabled} disabled={disabled}
+              onChange={event => save({ sprite_enabled: event.currentTarget.checked })}/>
+          </span>
+        </label>
+        <div class="setting-row">
+          <label class="setting-row-meta" for="setting-sprite-mood">
+            <strong class="setting-row-title">{t('status')}</strong>
+            <small class="setting-row-desc">{t('spriteMoodDesc')}</small>
           </label>
-          <button type="button" disabled={disabled || !wallpaper} onClick={() =>
-            save(wall === 'global' ? { wallpaper_url: null } : { wallpapers: { [wall]: null } })}>{t('clearWall')}</button>
+          <div class="setting-row-ctrl">
+            <select id="setting-sprite-mood" disabled={disabled} value={theme.sprite_mood}
+              onChange={event => save({ sprite_mood: event.currentTarget.value as SpriteMood })}>
+              <option value="idle">{t('rest')}</option>
+              <option value="focus">{t('focus')}</option>
+              <option value="happy">{t('happy')}</option>
+            </select>
+          </div>
         </div>
-        <small>{t('wallHint')}</small>
-        <label class="field"><span>{t('iconNode')}</span><select value={node?.id ?? ''} disabled={disabled || !node} onChange={event => setSelected(event.currentTarget.value)}>
-          {!node && <option value="">{t('noNodes')}</option>}
-          {nodes.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
-        </select></label>
-        <div class="row wrap">
-          <NodeIcon src={node ? theme.node_icons?.[node.id] ?? node.icon : undefined}/>
-          <label class={`file-button ${disabled || !node ? 'file-disabled' : ''}`}><UploadIcon/>{t('uploadIcon')}
-            <input type="file" accept={accept} disabled={disabled || !node} onChange={event => {
-              const input = event.currentTarget;
-              const file = input.files?.[0]; if (file && node) upload('node_icon', file, node.id); input.value = '';
-            }}/>
-          </label>
-          <button type="button" disabled={disabled || !node || !theme.node_icons?.[node.id]} onClick={() => {
-            if (!node) return;
-            void change(async () => {
-              const icons = { ...getState().theme.node_icons };
-              delete icons[node.id];
-              const next = await writeTheme({ node_icons: icons });
-              if (next.node_icons?.[node.id]) throw new Error(t('discoveredIcon'));
-              return next;
-            }, 'iconCleared');
-          }}>{t('clearIcon')}</button>
-        </div>
-      </section>
-    </div>
-    </>}
-    {section === 'extensions' && <>
-    <div data-setting-id="extensions-dirs">{(localSetup || demo) && <SetupPanel key="extensions" section="extensions" ready={ready} demo={demo}/>}</div>
-    <div data-setting-id="extensions-hub"><Suspense fallback={null}>
-      <ExtensionsHub ready={ready} localSetup={localSetup} demo={demo} epoch={epoch}/>
-    </Suspense></div>
-    </>}
       </div>
-    </div>
-    {qrOpen && <Suspense fallback={null}><QrModal close={() => setQrOpen(false)}/></Suspense>}
-    {canAdd && sshOpen && <Suspense fallback={null}><SshModal close={() => setSshOpen(false)}
-      onNotice={message => setFeedback({ section: 'general', message })}/></Suspense>}
-    {computeNode && <Suspense fallback={null}><ComputeModal nodeId={computeNode} close={() => setComputeNode('')}/></Suspense>}
-  </section>;
+      </>}
+    </section>;
+  }
+
+  function renderCustomImagesPanel() {
+    return <section class="panel stack" data-setting-id="custom-images">
+      <h2>{t('customImages')}</h2>
+      <p class="muted">{t('imageHint')}</p>
+      <label class="field"><span>{t('wallScope')}</span><select disabled={disabled} value={wall}
+        onChange={event => setWall(event.currentTarget.value as Preset | 'global')}>
+        <option value="global">{t('global')}</option>
+        {choices.map(id => <option key={id} value={id}>{t(presets[id].label)}</option>)}
+      </select></label>
+      <div class="wallpaper-preview" style={wallpaper ? { '--art': `url("${wallpaper}")` } : undefined}/>
+      <div class="row wrap">
+        <label class={`file-button ${disabled ? 'file-disabled' : ''}`}><UploadIcon/>{t('uploadWall')}
+          <input type="file" accept={accept} disabled={disabled} onChange={event => {
+            const input = event.currentTarget;
+            const file = input.files?.[0]; if (file) upload(wall === 'global' ? 'wallpaper' : `wallpaper_${wall}`, file); input.value = '';
+          }}/>
+        </label>
+        <button type="button" disabled={disabled || !wallpaper} onClick={() =>
+          save(wall === 'global' ? { wallpaper_url: null } : { wallpapers: { [wall]: null } })}>{t('clearWall')}</button>
+      </div>
+      <small>{t('wallHint')}</small>
+      <label class="field"><span>{t('iconNode')}</span><select value={node?.id ?? ''} disabled={disabled || !node} onChange={event => setSelected(event.currentTarget.value)}>
+        {!node && <option value="">{t('noNodes')}</option>}
+        {nodes.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
+      </select></label>
+      <div class="row wrap">
+        <NodeIcon src={node ? theme.node_icons?.[node.id] ?? node.icon : undefined}/>
+        <label class={`file-button ${disabled || !node ? 'file-disabled' : ''}`}><UploadIcon/>{t('uploadIcon')}
+          <input type="file" accept={accept} disabled={disabled || !node} onChange={event => {
+            const input = event.currentTarget;
+            const file = input.files?.[0]; if (file && node) upload('node_icon', file, node.id); input.value = '';
+          }}/>
+        </label>
+        <button type="button" disabled={disabled || !node || !theme.node_icons?.[node.id]} onClick={() => {
+          if (!node) return;
+          void change(async () => {
+            const icons = { ...getState().theme.node_icons };
+            delete icons[node.id];
+            const next = await writeTheme({ node_icons: icons });
+            if (next.node_icons?.[node.id]) throw new Error(t('discoveredIcon'));
+            return next;
+          }, 'iconCleared');
+        }}>{t('clearIcon')}</button>
+      </div>
+    </section>;
+  }
+
+  function renderSearchResults() {
+    if (!hits.length) {
+      return <div class="panel settings-search-empty-card row spread wrap" role="status">
+        <p class="muted">{t('settingsSearchEmpty')}</p>
+        <button type="button" class="settings-quiet-btn" onClick={clearSearch}>{t('settingsSearchClear')}</button>
+      </div>;
+    }
+    const showAdvGeneral = hitIds.has('composer-stt') || hitIds.has('mcp');
+    const showAgents = hitIds.has('agents-rescan') || hitIds.has('agents-wsl')
+      || hitIds.has('agents-firewall') || hitIds.has('agents-acp');
+    const showCompute = hitIds.has('compute-colab') || hitIds.has('compute-peripheral');
+    return <div class="settings-live-results stack" aria-label={t('settingsSearchResults')}>
+      <div class="settings-search-bar row spread wrap" role="status">
+        <span class="muted">{t('settingsSearchMatched', { count: hits.length })}</span>
+        <button type="button" class="settings-quiet-btn" onClick={clearSearch}>{t('settingsSearchClear')}</button>
+      </div>
+      {renderCoreCard(hitIds)}
+      {hitIds.has('desktop-prefs') && isNative() && <div data-setting-id="desktop"><DesktopPreferences/></div>}
+      {hitIds.has('notify') && <div data-setting-id="notify"><NotifyPanel demo={demo} ready={ready}/></div>}
+      {showAdvGeneral && <details class="settings-advanced" open>
+        <summary>{t('developerAdvanced')}</summary>
+        <div class="settings-advanced-body stack">
+          {hitIds.has('composer-stt') && <div data-setting-id="composer">{canAdd && <ComposerSettings key={epoch}/>}</div>}
+          {hitIds.has('mcp') && renderMcpPanel()}
+        </div>
+      </details>}
+      {renderDeviceConnections(hitIds)}
+      {showCompute && renderComputePanel()}
+      {showAgents && <div class="stack" data-setting-id="agents">{localSetup || demo
+        ? <SetupPanel key="agents-search" section="agents" ready={ready} demo={demo} expandAdvanced={hitIds.has('agents-acp')}/>
+        : <Notice>{t('localOnlyHint')}</Notice>}</div>}
+      {hitIds.has('appearance-presets') && renderPresetsPanel()}
+      {hitIds.has('appearance-sprites') && renderSpritesPanel()}
+      {hitIds.has('appearance-images') && renderCustomImagesPanel()}
+      {hitIds.has('extensions-dirs') && <div data-setting-id="extensions-dirs">
+        {(localSetup || demo) && <SetupPanel key="ext-search" section="extensions" ready={ready} demo={demo}/>}
+      </div>}
+      {hitIds.has('extensions-hub') && <div data-setting-id="extensions-hub">
+        <Suspense fallback={null}><ExtensionsHub ready={ready} localSetup={localSetup} demo={demo} epoch={epoch}/></Suspense>
+      </div>}
+    </div>;
+  }
 }

@@ -141,12 +141,20 @@ export function NotifyPanel({ demo, ready }: { demo: boolean; ready: boolean }) 
   }
 
   return <section class="panel stack">
-    <div class="row spread wrap">
-      <h2>{t('notifications')}</h2>
-      {cfg && <label class="row"><input type="checkbox" checked={cfg.enabled} disabled={disabled}
-        onChange={e => void save({ enabled: e.currentTarget.checked }, e.currentTarget.checked ? t('enabledNotify') : t('pausedNotify'))}/>{t('enableNotify')}</label>}
-    </div>
+    <h2>{t('notifications')}</h2>
     <p class="muted">{t('notifyHint')}</p>
+    {cfg && <div class="settings-list">
+      <label class="setting-row">
+        <span class="setting-row-meta">
+          <strong class="setting-row-title">{t('enableNotify')}</strong>
+          <small class="setting-row-desc">{t('enableNotifyDesc')}</small>
+        </span>
+        <span class="setting-row-ctrl">
+          <input type="checkbox" class="ios-switch" checked={cfg.enabled} disabled={disabled}
+            onChange={e => void save({ enabled: e.currentTarget.checked }, e.currentTarget.checked ? t('enabledNotify') : t('pausedNotify'))}/>
+        </span>
+      </label>
+    </div>}
     {demo && <Notice>{t('notifyDemo')}</Notice>}
     <WebPushSettings active={ready && !demo}/>
     {error && <Notice error>{error}</Notice>}
@@ -196,10 +204,16 @@ export function NotifyPanel({ demo, ready }: { demo: boolean; ready: boolean }) 
           {(type === 'telegram' || type === 'ntfy') && <label class="field"><span>{type === 'telegram' ? t('chatId') : t('topic')}</span>
             <input type="text" required value={extra} disabled={disabled} onInput={e => setExtra(e.currentTarget.value)}/></label>}
         </div>
-        <div class="row spread wrap">
-          <label class="row"><input type="checkbox" checked={allowHttp} disabled={disabled}
-            onChange={e => setAllowHttp(e.currentTarget.checked)}/>{t('privateHttp')}</label>
-          <button type="submit" class="primary" disabled={disabled}>{t('addChannel')}</button>
+        <div class="setting-row setting-row-compact">
+          <label class="setting-row-meta" for="notify-allow-http">
+            <strong class="setting-row-title">{t('privateHttp')}</strong>
+            <small class="setting-row-desc">{t('privateHttpDesc')}</small>
+          </label>
+          <span class="setting-row-ctrl">
+            <input id="notify-allow-http" type="checkbox" class="ios-switch" checked={allowHttp} disabled={disabled}
+              onChange={e => setAllowHttp(e.currentTarget.checked)}/>
+            <button type="submit" class="primary" disabled={disabled}>{t('addChannel')}</button>
+          </span>
         </div>
       </form>
     </>}

@@ -131,7 +131,9 @@ function DescriptionEditor({ ready, epoch, target, descriptions }: {
   </>;
 }
 
-export function SetupPanel({ ready, demo, section }: { ready: boolean; demo: boolean; section: 'agents' | 'extensions' }) {
+export function SetupPanel({ ready, demo, section, expandAdvanced = false }: {
+  ready: boolean; demo: boolean; section: 'agents' | 'extensions'; expandAdvanced?: boolean;
+}) {
   const [manage, setManage] = useState<{ initialAdapter?: string }>();
   const local = useStore(s => s.nodes.find(n => n.transport === 'loopback'));
   const owner = useStore(localOwner);
@@ -242,30 +244,35 @@ export function SetupPanel({ ready, demo, section }: { ready: boolean; demo: boo
     {ready && owner && <FirewallCard key={epoch}/>}
     {manage && <Suspense fallback={null}><AgentManagerModal nodeId={local?.id ?? 'local'} initialAdapter={manage.initialAdapter}
       close={() => { setManage(undefined); void readSetup().then(setState).catch(() => {}); }}/></Suspense>}
-    <AgentDescriptions ready={ready}/>
-    <section class="panel stack">
-      <h2>{t('customAcp')}</h2>
-      <form class="row wrap" onSubmit={event => {
-        event.preventDefault();
-        void run(async () => {
-          applySetupWrite(await changeAcp({ action: 'add', id: id.trim(), display_name: name.trim(), ...parseAcpCommand(command) }));
-          setId(''); setName(''); setCommand('');
-          await refreshMesh();
-        });
-      }}>
-        <label class="field"><span>{t('adapterId')}</span><input required maxLength={32} value={id} onInput={e => setId(e.currentTarget.value)}/></label>
-        <label class="field"><span>{t('displayName')}</span><input required maxLength={100} value={name} onInput={e => setName(e.currentTarget.value)}/></label>
-        <label class="field"><span>{t('commandArgs')}</span><input required placeholder="my-agent --acp" value={command} onInput={e => setCommand(e.currentTarget.value)}/></label>
-        <button class="primary" type="submit" disabled={disabled}>{t('addAcp')}</button>
-      </form>
-      {state?.custom_acp?.map(item => <div class="peer-row row spread wrap" key={item.id}>
-        <span>{item.display_name} <code>{item.id}</code></span>
-        <button type="button" disabled={disabled} onClick={() => void run(async () => {
-          applySetupWrite(await changeAcp({ action: 'remove', id: item.id }));
-          await refreshMesh();
-        })}>{t('remove')}</button>
-      </div>)}
-    </section>
+    <details class="settings-advanced" open={expandAdvanced}>
+      <summary>{t('agentsAdvanced')}</summary>
+      <div class="settings-advanced-body stack">
+        <AgentDescriptions ready={ready}/>
+        <section class="panel stack">
+          <h2>{t('customAcp')}</h2>
+          <form class="row wrap" onSubmit={event => {
+            event.preventDefault();
+            void run(async () => {
+              applySetupWrite(await changeAcp({ action: 'add', id: id.trim(), display_name: name.trim(), ...parseAcpCommand(command) }));
+              setId(''); setName(''); setCommand('');
+              await refreshMesh();
+            });
+          }}>
+            <label class="field"><span>{t('adapterId')}</span><input required maxLength={32} value={id} onInput={e => setId(e.currentTarget.value)}/></label>
+            <label class="field"><span>{t('displayName')}</span><input required maxLength={100} value={name} onInput={e => setName(e.currentTarget.value)}/></label>
+            <label class="field"><span>{t('commandArgs')}</span><input required placeholder="my-agent --acp" value={command} onInput={e => setCommand(e.currentTarget.value)}/></label>
+            <button class="primary" type="submit" disabled={disabled}>{t('addAcp')}</button>
+          </form>
+          {state?.custom_acp?.map(item => <div class="peer-row row spread wrap" key={item.id}>
+            <span>{item.display_name} <code>{item.id}</code></span>
+            <button type="button" disabled={disabled} onClick={() => void run(async () => {
+              applySetupWrite(await changeAcp({ action: 'remove', id: item.id }));
+              await refreshMesh();
+            })}>{t('remove')}</button>
+          </div>)}
+        </section>
+      </div>
+    </details>
     </>}
     {section === 'extensions' && <section class="panel stack">
       <h2>{t('pluginDirs')}</h2>
