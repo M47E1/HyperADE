@@ -57,7 +57,7 @@ export default function UpdateModal({ info: propInfo, checking: parentChecking, 
   }, [checking, local]);
 
   const statusText = { offline: t('githubOffline'), error: t('githubError'), rate_limited: t('rateLimited') };
-  const [applying, setApplying] = useState(false);
+  const [applying, setApplying] = useState<'install' | 'apply' | false>(false);
   const [progress, setProgress] = useState('');
   const [issue, setIssue] = useState('');
   const source = info?.deployment_mode.startsWith('source');
@@ -90,7 +90,7 @@ export default function UpdateModal({ info: propInfo, checking: parentChecking, 
       setIssue(t('desktopTimeout'));
     }, 290_000);
     try {
-      if (prepared) post('install_prepared_update:' + info?.latest_version);
+      if (applying === 'install') post('install_prepared_update:' + info?.latest_version);
       else post('apply_update:' + info?.latest_version);
     }
     catch { setApplying(false); setIssue(t('desktopLost')); }
@@ -99,10 +99,10 @@ export default function UpdateModal({ info: propInfo, checking: parentChecking, 
       window.removeEventListener('hyperade:update-status', result);
       window.removeEventListener('system.update_progress', report);
     };
-  }, [applying, info?.latest_version, prepared]);
+  }, [applying, info?.latest_version]);
 
   const safeRelease = info?.release_url && /^https:\/\/github\.com\/M47E1\/HyperADE\/releases\/tag\/[A-Za-z0-9.+%_-]+$/.test(info.release_url);
-  return <Modal title={t('checkUpdates')} close={close} busy={applying}>
+  return <Modal title={t('checkUpdates')} close={close} busy={Boolean(applying)}>
     <div class="stack">
       <div class="update-versions">
         <div class="update-tile"><small>{t('currentVersion')}</small><strong>{info?.current_version || version || '—'}</strong></div>
@@ -124,13 +124,13 @@ export default function UpdateModal({ info: propInfo, checking: parentChecking, 
       {update && info?.asset && !native && <p class="muted">{t('desktopInstall')}</p>}
       <div class="row wrap">
         {checking && <button type="button" onClick={() => stop(t('updateCancelled'))}>{t('updateCancelCheck')}</button>}
-        <button type="button" disabled={checking || applying} onClick={() => {
+        <button type="button" disabled={checking || Boolean(applying)} onClick={() => {
           setIssue(''); setNotice('');
           if (local === undefined && !parentChecking) recheck();
           else setLocal(new AbortController());
         }}>{t('checkAgain')}</button>
-        {applicable && !notice && <button type="button" class="primary" disabled={checking || applying} onClick={() => {
-          setIssue(''); setProgress(t('desktopWaiting')); setApplying(true);
+        {applicable && !notice && <button type="button" class="primary" disabled={checking || Boolean(applying)} onClick={() => {
+          setIssue(''); setProgress(t('desktopWaiting')); setApplying(prepared ? 'install' : 'apply');
         }}>{prepared ? t('restartToUpdate') : t('installUpdate')}</button>}
         {safeRelease && <a class="update-release" href={info.release_url} target="_blank" rel="noreferrer noopener">{t('releases')}</a>}
       </div>

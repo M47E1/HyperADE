@@ -465,7 +465,7 @@
     clip-path: var(--chamfer-top-6);
   }
 
-  .top-right .chip,.top-right .sprite-quick-pill {
+  .top-right button.chip,.top-right button.sprite-quick-pill {
     clip-path: var(--chamfer-top-4);
   }
 

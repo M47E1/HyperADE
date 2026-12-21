@@ -171,3 +171,81 @@ test('LicenseModal decodes UTF-8 safely, blocks non-https links, and parses real
   const table = blocks.find(b => b.kind === 'table');
   assert.ok(table && table.headers.length === 5 && table.rows.length === 7);
 });
+
+test('ThemeView live search filters out environment-hidden entries so non-desktop tray or read-only STT never render empty bodies', async ctx => {
+  const { h, render } = await import('preact');
+  const { act } = await import('preact/test-utils');
+  const { apiUrl, i18n, routeApiUrl, typesUrl } = await import('./load.mjs');
+  await i18n.withScope('settings', Promise.resolve());
+  await i18n.setLocale('zh-CN');
+  const { t } = i18n;
+  const data = code => 'data:text/javascript;base64,' + Buffer.from(code).toString('base64');
+  const stub = (names, code = '') => data(names.split(' ').map(name => "export const " + name + "='" + name + "';").join('') + code);
+  const stateUrl = data(`
+    export const state = {
+      nodes: [], theme: {}, epoch: 1, demo: false, switching: false, hubOffline: false,
+      mesh: { local_setup: true, can_check_update: true }, native: false,
+    };
+    export const useStore = f => f(state), getState = () => state, mutateTheme = (_, fn) => fn();
+  `);
+  const { state } = await import(stateUrl);
+  const ui = stub('Notice Modal PageHeading NodeIcon', 'export const themeAsset = () => "";');
+  const searchUrl = await moduleUrl('views/settingsSearch.ts', {
+    '../i18n/settings/en': await moduleUrl('i18n/settings/en.ts'),
+    '../i18n/settings/zh-CN': await moduleUrl('i18n/settings/zh-CN.ts'),
+  });
+  const { default: ThemeView } = await import(await moduleUrl('views/ThemeView.tsx', {
+    'preact/jsx-runtime': import.meta.resolve('preact/jsx-runtime'),
+    'preact/hooks': import.meta.resolve('preact/hooks'),
+    'preact/compat': import.meta.resolve('preact/compat'),
+    '../api': apiUrl, '../routeApi': routeApiUrl, '../types': typesUrl, '../state': stateUrl, '../ui': ui,
+    '../native': data(`import { state } from '${stateUrl}'; export const isNative = () => Boolean(state.native);`),
+    '../openIcons': stub('CheckIcon Files Search UploadIcon'),
+    '../IconsExtra': stub('Smartphone'),
+    '../hud': stub('Emblem'),
+    './SetupPanel': stub('SetupPanel'),
+    './NotifyPanel': stub('NotifyPanel'),
+    './DesktopPreferences': stub('ComposerSettings DesktopPreferences'),
+    './settingsSearch': searchUrl,
+    '../updatePreferences': data('export const autoCheckUpdates = () => false, saveAutoCheckUpdates = () => true;'),
+  }, src => src.replace(/import '[^']+\.css';/g, '')));
+
+  const orig = { window: globalThis.window, document: globalThis.document, location: globalThis.location };
+  globalThis.window = new EventTarget();
+  globalThis.document = new EventTarget();
+  globalThis.location = new URL('https://unit.test/#settings');
+  const root = {};
+  ctx.after(() => {
+    act(() => render(null, root));
+    Object.assign(globalThis, orig);
+  });
+
+  let tree;
+  function Probe() { tree = ThemeView({}); return null; }
+  const show = () => { act(() => render(h(Probe), root)); return tree; };
+  const flat = v => Array.isArray(v) ? v.flatMap(flat) : v?.props ? [v, ...flat(v.props.children)] : [];
+  const text = v => Array.isArray(v) ? v.map(text).join('') : v?.props ? text(v.props.children) : typeof v === 'string' ? v : '';
+  const type = value => act(() => {
+    const input = flat(show()).find(n => n.type === 'input' && n.props?.type === 'search');
+    (input.props.onInput ?? input.props.oninput)({ currentTarget: { value } });
+  });
+
+  // Non-desktop searching 'tray': must show empty state, never "找到 1 项" with blank body
+  state.native = false;
+  type('tray');
+  assert.ok(text(show()).includes(t('settingsSearchEmpty')));
+  assert.ok(!flat(show()).some(n => n.props?.class?.includes?.('settings-search-bar')));
+  assert.ok(!flat(show()).some(n => n.props?.['data-setting-id'] === 'desktop'));
+
+  // Non-local (canAdd = false) searching 'STT': must not render empty advanced <details>
+  state.mesh = { local_setup: false, can_check_update: false };
+  type('STT');
+  assert.ok(text(show()).includes(t('settingsSearchEmpty')));
+  assert.ok(!flat(show()).some(n => n.type === 'details' && n.props?.class === 'settings-advanced'));
+
+  // Native desktop searching 'tray': matches and renders DesktopPreferences
+  state.native = true;
+  type('tray');
+  assert.ok(flat(show()).some(n => n.props?.['data-setting-id'] === 'desktop'));
+  assert.ok(flat(show()).some(n => n.type === 'DesktopPreferences'));
+});

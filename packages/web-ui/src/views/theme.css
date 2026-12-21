@@ -307,6 +307,9 @@
     gap: 3px;
     min-width: 0;
     flex: 1;
+  }
+
+  label.setting-row-meta,label.setting-row .setting-row-meta {
     cursor: pointer;
   }
 

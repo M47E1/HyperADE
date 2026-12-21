@@ -51,11 +51,8 @@ function canAutoPrepare(result: UpdateCheck) {
 
 function hasActiveTurns() {
   const state = store.getState();
-  if (store.telemetry(state).running > 0 || state.commanderBusy.size > 0) return true;
-  return state.nodes.some(node => node.adapters.some(adapter => {
-    const status = (adapter as { status?: string }).status;
-    return status === 'working' || status === 'running';
-  }));
+  return store.telemetry(state).running > 0 || state.commanderBusy.size > 0 ||
+    state.pendingApprovals > 0 || state.inboxCount > 0;
 }
 
 export function useTopbarTools({ preset, mobile, disabled, inSettings, openSettings, chooseTheme, setInbox }: SwitchProps & {
@@ -77,6 +74,9 @@ export function useTopbarTools({ preset, mobile, disabled, inSettings, openSetti
   const inboxCount = store.useStore(state => state.inboxCount);
   const request = useRef<AbortController>();
   const preparedRef = useRef('');
+  const directInstallRef = useRef(false);
+  const openRef = useRef(false);
+  openRef.current = open;
   const spriteTimer = useRef<ReturnType<typeof setTimeout>>();
 
   function revealSpritePill() {
@@ -126,7 +126,7 @@ export function useTopbarTools({ preset, mobile, disabled, inSettings, openSetti
 
   useEffect(() => {
     if (!canCheck) {
-      setOpen(false); setBadge(''); setPreparedVersion(''); preparedRef.current = ''; setInfo(undefined); setBusy(false);
+      setOpen(false); setBadge(''); setPreparedVersion(''); preparedRef.current = ''; directInstallRef.current = false; setInfo(undefined); setBusy(false);
       return;
     }
     const available = (event: Event) => {
@@ -140,6 +140,20 @@ export function useTopbarTools({ preset, mobile, disabled, inSettings, openSetti
       } else if (detail?.status === 'prepare_failed') {
         setPreparedVersion('');
         preparedRef.current = '';
+      } else if (detail?.status === 'prepare_skipped') {
+        preparedRef.current = '';
+      } else if (detail?.status === 'cancelled') {
+        directInstallRef.current = false;
+      } else if (detail?.status === 'error') {
+        setPreparedVersion('');
+        preparedRef.current = '';
+        if (directInstallRef.current && !openRef.current) {
+          directInstallRef.current = false;
+          setError(typeof detail.message === 'string' && detail.message ? detail.message : t('installFailed'));
+          setOpen(true);
+        } else {
+          directInstallRef.current = false;
+        }
       }
     };
     const openUpdate = () => { setOpen(true); void check(); };
@@ -198,8 +212,11 @@ export function useTopbarTools({ preset, mobile, disabled, inSettings, openSetti
       aria-haspopup="dialog" title={updatePillLabel} aria-label={updatePillLabel}
       onClick={() => {
         if (readyToRestart && !hasActiveTurns()) {
-          try { post('install_prepared_update:' + preparedVersion); return; } catch { /* Fall back to modal */ }
+          directInstallRef.current = true;
+          try { post('install_prepared_update:' + preparedVersion); return; }
+          catch { directInstallRef.current = false; /* Fall back to modal */ }
         }
+        directInstallRef.current = false;
         setOpen(true);
         void check();
       }}>

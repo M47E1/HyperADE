@@ -30,7 +30,9 @@ internal sealed class ShellWindow : Window
     private readonly ShellPrefs prefs;
     private bool hubOperation;
     private bool updateOperation;
-    private bool prepareOperation;
+    private Task<UpdateOffer?>? prepareTask;
+    private string? prepareVersion;
+    private long prepareSeq;
     private UpdateOffer? preparedOffer;
     private readonly HubRestartWindow autoRestarts = new();
     private string hubStatus = "connected";
@@ -191,7 +193,7 @@ internal sealed class ShellWindow : Window
         using var browser = web;
         attempt = null;
         web = null;
-        preparedOffer = null;
+        ClearPreparedUpdate();
         previous?.Cancel();
         EndRender();
         content.Children.Clear();
@@ -404,15 +406,16 @@ internal sealed class ShellWindow : Window
             if (message.StartsWith(prepareUpdate, StringComparison.Ordinal))
             {
                 string version = message[prepareUpdate.Length..];
-                if (!prepareOperation && !updateOperation && !hubOperation &&
+                if (prepareTask is null && !updateOperation && !hubOperation &&
                     UpdateCoordinator.ValidVersion(version) && backend.OwnsHub && !backend.OwnedHubExited)
                 {
                     if (preparedOffer?.Version == version)
                         await Publish(core, "hyperade:update-status", new { status = "ready", version = preparedOffer.Version });
                     else
                     {
-                        prepareOperation = true;
-                        _ = Dispatcher.BeginInvoke(new Func<Task>(() => PrepareUpdateSilentlyAsync(core, version)));
+                        long seq = ++prepareSeq;
+                        prepareVersion = version;
+                        prepareTask = PrepareUpdateSilentlyAsync(core, version, seq);
                     }
                 }
                 else await Publish(core, "hyperade:update-status", new { status = "prepare_skipped" });
@@ -475,45 +478,80 @@ internal sealed class ShellWindow : Window
 
     private bool pickingExecutable;
 
-    private async Task PrepareUpdateSilentlyAsync(CoreWebView2 core, string version)
+    private void ClearPreparedUpdate()
+    {
+        preparedOffer = null;
+        prepareVersion = null;
+        prepareTask = null;
+        prepareSeq++;
+    }
+
+    private async Task<UpdateOffer?> PrepareUpdateSilentlyAsync(CoreWebView2 core, string version, long seq)
     {
         const string channel = "hyperade:update-status";
+        await Task.Yield();
         try
         {
-            if (stopping.IsCancellationRequested || web?.CoreWebView2 != core || !Trusted(core.Source) ||
-                !backend.OwnsHub || backend.OwnedHubExited || updateOperation || hubOperation)
+            if (prepareSeq != seq || stopping.IsCancellationRequested || web?.CoreWebView2 != core ||
+                !Trusted(core.Source) || !backend.OwnsHub || backend.OwnedHubExited || hubOperation)
             {
-                if (!updateOperation) preparedOffer = null;
-                return;
+                if (prepareSeq == seq && !updateOperation) preparedOffer = null;
+                return null;
             }
             var offer = await backend.PrepareUpdateAsync(version, stopping.Token);
-            if (stopping.IsCancellationRequested || web?.CoreWebView2 != core || !Trusted(core.Source) ||
-                !backend.OwnsHub || backend.OwnedHubExited || updateOperation || hubOperation)
+            if (prepareSeq != seq || stopping.IsCancellationRequested || web?.CoreWebView2 != core ||
+                !Trusted(core.Source) || !backend.OwnsHub || backend.OwnedHubExited || hubOperation)
             {
-                if (!updateOperation) preparedOffer = null;
-                return;
+                if (prepareSeq == seq && !updateOperation) preparedOffer = null;
+                return null;
             }
             preparedOffer = offer;
-            await Publish(core, channel, new { status = "ready", version = offer.Version });
+            if (!updateOperation)
+                await Publish(core, channel, new { status = "ready", version = offer.Version });
+            return offer;
         }
         catch (Exception)
         {
-            if (!updateOperation) preparedOffer = null;
-            if (!stopping.IsCancellationRequested && !updateOperation && !hubOperation)
-                await Publish(core, channel, new { status = "prepare_failed", version });
+            if (prepareSeq == seq && prepareVersion == version)
+            {
+                if (!updateOperation) preparedOffer = null;
+                if (!stopping.IsCancellationRequested && !updateOperation && !hubOperation)
+                    await Publish(core, channel, new { status = "prepare_failed", version });
+            }
+            return null;
         }
-        finally { prepareOperation = false; }
+        finally
+        {
+            if (prepareSeq == seq)
+            {
+                prepareTask = null;
+                prepareVersion = null;
+            }
+        }
+    }
+
+    private async Task<UpdateOffer> ResolveUpdateOfferAsync(string version)
+    {
+        if (preparedOffer is { } ready && ready.Version == version) return ready;
+        if (prepareTask is { } inflight && prepareVersion == version)
+        {
+            var offer = await inflight;
+            if (offer is not null && offer.Version == version) return offer;
+        }
+        return await backend.PrepareUpdateAsync(version, stopping.Token);
     }
 
     private async Task InstallPreparedUpdateAsync(CoreWebView2 core, string version)
     {
-        if (preparedOffer is { } readyOffer && readyOffer.Version == version && backend.OwnsHub && !backend.OwnedHubExited)
+        if ((preparedOffer?.Version == version || (prepareTask is not null && prepareVersion == version)) &&
+            backend.OwnsHub && !backend.OwnedHubExited)
         {
             const string channel = "hyperade:update-status";
             try
             {
                 if (stopping.IsCancellationRequested || !Trusted(core.Source)) return;
                 await Publish(core, channel, new { status = "working" });
+                var readyOffer = await ResolveUpdateOfferAsync(version);
                 if (stopping.IsCancellationRequested || !Trusted(core.Source) || !backend.OwnsHub || backend.OwnedHubExited)
                     throw new InvalidOperationException("本机 Hub 已改变，更新已取消。");
                 await UpdateCoordinator.StartAsync(readyOffer, backend.Origin.Port, stopping.Token);
@@ -522,7 +560,7 @@ internal sealed class ShellWindow : Window
             }
             catch (Exception ex)
             {
-                preparedOffer = null;
+                if (preparedOffer?.Version == version) preparedOffer = null;
                 if (!stopping.IsCancellationRequested)
                     await Publish(core, channel, new { status = "error", message = ex is InvalidOperationException
                         ? ex.Message : "更新文件未能安全暂存或通过复核，当前版本未改变。" });
@@ -548,12 +586,12 @@ internal sealed class ShellWindow : Window
                 "确认更新", MessageBoxButton.OKCancel, MessageBoxImage.Information, MessageBoxResult.Cancel) != MessageBoxResult.OK)
             {
                 await Publish(core, channel, new { status = "cancelled" });
+                if (preparedOffer is { } cached && cached.Version == version)
+                    await Publish(core, channel, new { status = "ready", version = cached.Version });
                 return;
             }
             await Publish(core, channel, new { status = "working" });
-            var offer = preparedOffer is { } ready && ready.Version == version
-                ? ready
-                : await backend.PrepareUpdateAsync(version, stopping.Token);
+            var offer = await ResolveUpdateOfferAsync(version);
             if (stopping.IsCancellationRequested || !Trusted(core.Source) || !backend.OwnsHub || backend.OwnedHubExited)
                 throw new InvalidOperationException("本机 Hub 已改变，更新已取消。");
             await UpdateCoordinator.StartAsync(offer, backend.Origin.Port, stopping.Token);
@@ -602,7 +640,7 @@ internal sealed class ShellWindow : Window
     {
         _ = Dispatcher.BeginInvoke(new Func<Task>(async () =>
         {
-            preparedOffer = null;
+            ClearPreparedUpdate();
             // Startup failures belong to LoadPageAsync, not a second concurrent launch.
             if (IsStopping || hubOperation || backend.ExternalHubOnly || !backend.BrowserVerified ||
                 !backend.OwnedHubExited || web?.CoreWebView2 is not { } core) return;
@@ -629,7 +667,7 @@ internal sealed class ShellWindow : Window
         if (restart && !backend.OwnsHub) return;
         var ct = attempt.Token;
         hubOperation = true;
-        preparedOffer = null;
+        ClearPreparedUpdate();
         try
         {
             if (restart || startManaged) EndRender();

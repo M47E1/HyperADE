@@ -106,7 +106,21 @@ export default function ThemeView({ onAddCompute, onOpenColab, onAddPeripheral, 
   const computeNodes = nodes.filter(item => item.compute || (item.kind === 'ephemeral' && item.capabilities?.compute));
   const wallpaper = themeAsset(wall === 'global' ? theme.wallpaper_url : theme.wallpapers?.[wall]);
   const searching = Boolean(query.trim());
-  const hits = searching ? searchSettings(query, language) : [];
+  function isSearchEntryVisible(id: string) {
+    switch (id) {
+      case 'desktop-prefs': return isNative();
+      case 'updates': return canCheckUpdate;
+      case 'onboarding': return Boolean(canAdd && onReopenOnboarding);
+      case 'composer-stt': return canAdd;
+      case 'pair-hosts': return Boolean(canAdd && onOpenPair);
+      case 'ssh-hosts': return canAdd;
+      case 'compute-colab': return Boolean((canAdd && (onAddCompute || onOpenColab)) || computeNodes.length > 0);
+      case 'compute-peripheral': return Boolean((canAdd && onAddPeripheral) || computeNodes.length > 0);
+      case 'extensions-dirs': return localSetup || demo;
+      default: return true;
+    }
+  }
+  const hits = searching ? searchSettings(query, language).filter(item => isSearchEntryVisible(item.id)) : [];
   const hitIds = new Set(hits.map(item => item.id));
 
   function clearSearch() {
