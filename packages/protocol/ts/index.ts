@@ -65,7 +65,8 @@ export const EVENT_TYPES = [
   "inbox.updated",
   "room.updated",
   "room.paused",
-  "turn.stopped"
+  "turn.stopped",
+  "automation.run_finished"
 ] as const;
 
 export const DEFAULT_LISTEN = "0.0.0.0:18089" as const;
@@ -194,7 +195,7 @@ export type TurnBlock = { turn_id: string } & (
 
 type ThreadOptionalEventType = "heartbeat" | "mesh.updated" | "mesh.peer_paired"
   | "system.update_available" | "system.update_progress" | "drop.clip_added" | "drop.outbox_updated" | "extensions.updated" | "approval.external" | "inbox.updated"
-  | "room.updated" | "room.paused";
+  | "room.updated" | "room.paused" | "automation.run_finished";
 
 export type AgentEvent = {
   seq: number;

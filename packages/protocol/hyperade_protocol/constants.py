@@ -73,6 +73,7 @@ EVENT_TYPES = LEGACY_EVENT_TYPES + (
     "room.updated",
     "room.paused",
     "turn.stopped",
+    "automation.run_finished",
 )
 THREAD_OPTIONAL_EVENTS = get_args(ThreadOptionalEventType)
 

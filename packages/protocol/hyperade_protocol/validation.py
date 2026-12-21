@@ -457,6 +457,19 @@ def validate_agent_event(value: object) -> AgentEvent:
                 _text(payload[key], key, _ROOM_ID)
         if "epoch" in payload and (type(payload["epoch"]) is not int or payload["epoch"] < 1):
             raise ValueError("invalid room epoch")
+    elif event["type"] == "automation.run_finished":
+        payload = event["payload"]
+        for key in ("auto_id", "run_id"):
+            if key in payload:
+                _text(payload[key], key)
+        if "auto_name" in payload and not isinstance(payload["auto_name"], str):
+            raise ValueError("invalid auto_name")
+        if "status" in payload and payload["status"] not in ("ok", "failed", "timeout"):
+            raise ValueError("invalid automation status")
+        if "target_kind" in payload and payload["target_kind"] not in ("thread", "room"):
+            raise ValueError("invalid automation target_kind")
+        if "notify_desktop" in payload and type(payload["notify_desktop"]) is not bool:
+            raise ValueError("invalid notify_desktop")
     return cast(AgentEvent, event)
 
 

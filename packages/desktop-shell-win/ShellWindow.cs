@@ -36,6 +36,7 @@ internal sealed class ShellWindow : Window
     private UpdateOffer? preparedOffer;
     private readonly HubRestartWindow autoRestarts = new();
     private string hubStatus = "connected";
+    private string? pendingNotifyHash;
 
     internal ShellWindow(Backend backend, bool silent, ShellPrefs prefs)
     {
@@ -60,7 +61,7 @@ internal sealed class ShellWindow : Window
             SetTheme(1);
             int rounded = 2; // DWMWCP_ROUND
             DwmSetWindowAttribute(hwnd, 33, ref rounded, sizeof(int));
-            tray = new TrayIcon(HwndSource.FromHwnd(hwnd)!, ActivateShell, ExitShell);
+            tray = new TrayIcon(HwndSource.FromHwnd(hwnd)!, ActivateShell, ExitShell, ActivateFromNotification);
         };
         StateChanged += (_, _) =>
         {
@@ -133,6 +134,28 @@ internal sealed class ShellWindow : Window
         if (hwnd != 0) SetForegroundWindow(hwnd);
     }
 
+    private void ActivateFromNotification()
+    {
+        ActivateShell();
+        string? hash = pendingNotifyHash;
+        pendingNotifyHash = null;
+        if (hash is not null && web?.CoreWebView2 is { } core)
+            _ = Publish(core, "hyperade:navigate-hash", new { hash });
+    }
+
+    private static bool IsSafeNotifyHash(string? hash)
+    {
+        if (string.IsNullOrEmpty(hash) || hash.Length > 200 || hash[0] != '#') return false;
+        for (int i = 1; i < hash.Length; i++)
+        {
+            char c = hash[i];
+            bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+                || c is '_' or '/' or '?' or '=' or '&' or '-';
+            if (!ok) return false;
+        }
+        return true;
+    }
+
     private async void Start(object sender, RoutedEventArgs args)
     {
         Loaded -= Start;
@@ -193,6 +216,7 @@ internal sealed class ShellWindow : Window
         using var browser = web;
         attempt = null;
         web = null;
+        pendingNotifyHash = null;
         ClearPreparedUpdate();
         previous?.Cancel();
         EndRender();
@@ -443,6 +467,32 @@ internal sealed class ShellWindow : Window
                     _ = Dispatcher.BeginInvoke(new Func<Task>(() => ApplyUpdateAsync(core, version)));
                 }
                 else await Publish(core, "hyperade:update-status", new { status = "error", message = "桌面端正忙，或目标版本不受支持。" });
+                return;
+            }
+            const string desktopNotify = "desktop_notify:";
+            if (message.StartsWith(desktopNotify, StringComparison.Ordinal))
+            {
+                if (message.Length <= 2048)
+                {
+                    try
+                    {
+                        using var doc = JsonDocument.Parse(message[desktopNotify.Length..]);
+                        if (doc.RootElement.ValueKind == JsonValueKind.Object)
+                        {
+                            var root = doc.RootElement;
+                            string title = root.TryGetProperty("title", out var t) && t.ValueKind == JsonValueKind.String
+                                ? t.GetString() ?? "" : "";
+                            string body = root.TryGetProperty("body", out var b) && b.ValueKind == JsonValueKind.String
+                                ? b.GetString() ?? "" : "";
+                            bool isError = root.TryGetProperty("error", out var err) && err.ValueKind == JsonValueKind.True;
+                            string? hash = root.TryGetProperty("hash", out var h) && h.ValueKind == JsonValueKind.String
+                                ? h.GetString() : null;
+                            pendingNotifyHash = IsSafeNotifyHash(hash) ? hash : null;
+                            tray?.ShowNotification(title, body, isError);
+                        }
+                    }
+                    catch (JsonException) { }
+                }
                 return;
             }
             switch (message)

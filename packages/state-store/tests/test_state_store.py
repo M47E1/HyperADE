@@ -56,7 +56,7 @@ class StoreTests(unittest.TestCase):
                 for name, value in (("journal_mode", "wal"), ("synchronous", 1), ("foreign_keys", 1),
                                     ("busy_timeout", 5000)):
                     self.assertEqual(db.execute("PRAGMA " + name).fetchone()[0], value)
-                self.assertEqual([row[0] for row in db.execute("SELECT version FROM schema_version")], list(range(1, 17)))
+                self.assertEqual([row[0] for row in db.execute("SELECT version FROM schema_version")], list(range(1, 18)))
             for suffix in ("", "-wal", "-shm"):
                 path = self.root / ("state.db" + suffix)
                 if os.name == "nt":
@@ -84,7 +84,7 @@ class StoreTests(unittest.TestCase):
                 db.executemany("""INSERT INTO room_seats(id, room_id, nickname, node_id, adapter_id, workspace_id, permission_tier)
                                   VALUES (?, 'r', ?, 'local', 'codex', 'ws', ?)""", [(t, t, t) for t in policies])
         with closing(StateStore(path)) as store, store.transaction() as db:
-            self.assertEqual(db.execute("SELECT max(version) FROM schema_version").fetchone()[0], 16)
+            self.assertEqual(db.execute("SELECT max(version) FROM schema_version").fetchone()[0], 17)
             self.assertEqual(worktrees.list_slots(db), [])
             self.assertEqual(rooms.get_seat(db, "r", seat["id"]),
                              dict(seat, execution_policy="default", policy_enforcement="prompt_only"))
@@ -98,6 +98,32 @@ class StoreTests(unittest.TestCase):
             tasks.observe(db, event("thread.updated", execution_policy=[], policy_enforcement="bad"))
             task, = tasks.list_tasks(db)
             self.assertEqual((task["execution_policy"], task["policy_enforcement"]), ("workspace_auto", "enforced"))
+
+    def test_v16_upgrade_adds_automations_schedule_json_without_breaking_cascade(self):
+        from contextlib import closing
+        from unittest.mock import patch
+        from hyperade_state_store import db as store_db
+
+        path = self.root / "v16"
+        with patch.object(store_db, "_MIGRATIONS", store_db._MIGRATIONS[:16]), closing(StateStore(path)) as old:
+            with old.transaction() as db:
+                self.assertEqual(db.execute("SELECT max(version) FROM schema_version").fetchone()[0], 16)
+                cols = {row[1] for row in db.execute("PRAGMA table_info(automations)")}
+                self.assertNotIn("schedule_json", cols)
+                db.execute("""INSERT INTO automations(id, name, enabled, trigger_kind, interval_s, target_kind,
+                              target_json, prompt_template, created_at, updated_at)
+                              VALUES ('a-1', 'Legacy', 1, 'interval', 60, 'room', '{"room_id":"r"}', 'ping', 1, 1)""")
+                db.execute("INSERT INTO automation_runs(run_id, auto_id, started_at) VALUES ('run-1', 'a-1', 2)")
+        with closing(StateStore(path)) as store, store.transaction() as db:
+            self.assertEqual(db.execute("SELECT max(version) FROM schema_version").fetchone()[0], 17)
+            cols = {row[1] for row in db.execute("PRAGMA table_info(automations)")}
+            self.assertIn("schedule_json", cols)
+            row = db.execute("SELECT id, schedule_json FROM automations WHERE id='a-1'").fetchone()
+            self.assertEqual((row["id"], row["schedule_json"]), ("a-1", None))
+            self.assertEqual(db.execute("SELECT count(*) FROM automation_runs WHERE auto_id='a-1'").fetchone()[0], 1)
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+            db.execute("DELETE FROM automations WHERE id='a-1'")
+            self.assertEqual(db.execute("SELECT count(*) FROM automation_runs WHERE auto_id='a-1'").fetchone()[0], 0)
 
     def test_policy_resets_only_for_a_new_turn(self):
         with self.store.transaction() as db:

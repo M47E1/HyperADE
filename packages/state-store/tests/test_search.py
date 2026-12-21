@@ -69,7 +69,7 @@ class SearchTests(unittest.TestCase):
                            ("report [attachment]" + grant,))
             self.assertTrue(legacy.execute("SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?", (grant,)).fetchone())
         with self.upgrade_on_disk(legacy).transaction() as db:
-            self.assertEqual(db.execute("SELECT max(version) FROM schema_version").fetchone()[0], 16)
+            self.assertEqual(db.execute("SELECT max(version) FROM schema_version").fetchone()[0], 17)
             self.assertEqual({r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE tbl_name='messages_index' "
                                                      "AND type='trigger'")}, triggers)
             self.assertEqual(search.query(db, "report")[0]["snippet"], "report [attachment]")
@@ -197,7 +197,7 @@ class SearchTests(unittest.TestCase):
             legacy.execute("""INSERT INTO tasks(node_id,adapter_id,thread_id,state,created_at,updated_at,
                               node_generation,revoked) VALUES ('desk','codex','t','DONE',1,2,'old',1)""")
         with self.upgrade_on_disk(legacy).transaction() as db:
-            self.assertEqual([r[0] for r in db.execute("SELECT version FROM schema_version")], list(range(1, 17)))
+            self.assertEqual([r[0] for r in db.execute("SELECT version FROM schema_version")], list(range(1, 18)))
             self.assertEqual(db.execute("SELECT node_generation FROM events").fetchone()[0], "")
             self.assertIn("node_generation", [r[2] for r in db.execute("PRAGMA index_info(events_activity)")])
             self.assertIn("node_instance_id", [r[1] for r in db.execute("PRAGMA table_info(task_receipts)")])
@@ -216,7 +216,7 @@ class SearchTests(unittest.TestCase):
             search.purge_nodes(db, {"old", "owned"})
             self.assertEqual(dict(db.execute("SELECT node_id, name FROM search_workspaces")), {"old": "Library"})
             self.assertFalse(db.execute("SELECT 1 FROM node_generations").fetchone())
-            self.assertEqual([r[0] for r in db.execute("SELECT version FROM schema_version")], list(range(1, 17)))
+            self.assertEqual([r[0] for r in db.execute("SELECT version FROM schema_version")], list(range(1, 18)))
 
     def test_ssh_index_binding_is_not_a_node_id_or_a_registry_stamp(self):
         db = self.database(WithoutFts)

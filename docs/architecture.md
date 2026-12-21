@@ -40,7 +40,7 @@ flowchart LR
 
 ## Route reference
 
-[v1.2.0](../CHANGELOG.md#120--2026-12-21) retains SQLite schema v16 (upgraded from v15 in v1.1.0). Product milestones, SQLite schema versions and the Node protocol version are independent. The [v0.6.1 smoke checklist](smoke-checklist.md) covers only part of the surface below.
+[v1.2.0](../CHANGELOG.md#120--2026-12-21) retained SQLite schema v16; v1.3 adds SQLite schema v17 (`automations.schedule_json`). Product milestones, SQLite schema versions and the Node protocol version are independent. The [v0.6.1 smoke checklist](smoke-checklist.md) covers only part of the surface below.
 
 | Surface | Routes and scope |
 | --- | --- |
@@ -53,13 +53,13 @@ flowchart LR
 | Room history | `GET /api/rooms/{id}/chronicle` pages through recorded room events (up to 200 per page). Paused rooms remain visible in the room list. |
 | Room seats | `POST /api/rooms/{id}/seats`, `POST /api/rooms/{id}/seats/{seat_id}`, `DELETE /api/rooms/{id}/seats/{seat_id}`. |
 | Room tasks and messages | `GET /api/rooms/{id}/tasks`, `POST /api/rooms/{id}/tasks`, `GET /api/rooms/{id}/messages` (`before_id`, `limit`), `POST /api/rooms/{id}/message`. |
-| Automation management | `GET /api/automations`, `POST /api/automations`, `POST /api/automations/{id}`, `DELETE /api/automations/{id}`, `GET /api/automations/{id}/runs` (`limit`, `offset`). Primary loopback owner only, outside demo mode. [Webhook triggers](#automation) use a separate route. |
+| Automation management | `GET /api/automations`, `POST /api/automations`, `POST /api/automations/{id}`, `DELETE /api/automations/{id}`, `POST /api/automations/{id}/run` (manual test run), `GET /api/automations/{id}/runs` (`limit`, `offset`). Primary loopback owner only, outside demo mode. [Webhook triggers](#automation) use a separate route. |
 | Hub discovery and pairing | `GET /api/mesh/state`, `GET /api/mesh/discover`, `POST /api/mesh/pair`, `POST /api/mesh/unpair` |
 | Hub preferences and demo | `GET/POST /api/theme`, `POST /api/theme/upload`, `GET /theme-custom/{name}`, `POST /api/demo/toggle` |
 | Notifications and phone onboarding | `GET/POST /api/notify/config`, `POST /api/notify/test`, `GET /api/onboarding/qr` (ticket-free IP URL) |
 | PWA Web Push | Under `/api/notify/webpush`: `GET /key`, `POST /subscribe`, `DELETE /subscribe/{id}`. A secure browser context and user permission are required. VAPID identifies the sender; [RFC 8291](https://www.rfc-editor.org/rfc/rfc8291.html) encrypts notification content. The service worker opens the inbox or a validated thread link; it cannot approve requests. |
 | External MCP approvals | `POST /api/approvals/external` (create), `GET /api/approvals/external` (pending), `GET /api/approvals/external/{id}` (optional `?wait=1`), `POST /api/approvals/external/{id}/respond` (`approve` or `deny`), `POST /api/approvals/external/{id}/cancel`. Creation and cancellation require the loopback owner. |
-| Event stream | `GET /api/events?since=N` (SSE). `approval.external` reports external approval changes; `inbox.updated` carries the pending count. Re-fetch the relevant view on `room.updated` or `extensions.updated` (`{reason, version}`); these are not full snapshots. |
+| Event stream | `GET /api/events?since=N` (SSE). `approval.external` reports external approval changes; `inbox.updated` carries the pending count; `automation.run_finished` reports sanitized automation completion metadata (`auto_id`, `auto_name`, `run_id`, `status`, `target_kind`, `notify_desktop`, plus target IDs). Re-fetch the relevant view on `room.updated` or `extensions.updated` (`{reason, version}`); these are not full snapshots. |
 | Setup and Host Node (loopback owner only; blocked over tunnels) | `GET /api/setup/state`, `POST /api/setup/rescan`, `POST /api/setup/custom-acp`, `POST /api/setup/ext-dirs`, `GET /api/mesh/host-node`, `POST /api/mesh/host-node/enable`, `POST /api/mesh/host-node/code`, `POST /api/mesh/host-node/disable` |
 | Windows firewall | `GET /api/setup/firewall` (primary loopback owner only; tunnels get `403`). Read-only inbound rule hints without elevation, not a reachability check. No rule changes. |
 | LAN security | `/api/setup/lan-security` manages `hub.require_encryption` and `hub.lan_pair_cidrs` for the local owner. See [Mesh policy](#aead-v2-message-body-encryption). |
@@ -154,10 +154,12 @@ SQLite schema v14 adds `room_budgets` and `room_wait_edges`. All seats share a b
 
 ### Automation
 
-SQLite schema v15 adds `automations`, `automation_runs` and `webhook_nonces` for rules, run history and replay tracking. Only two triggers are supported:
+SQLite schema v15 adds `automations`, `automation_runs` and `webhook_nonces` for rules, run history and replay tracking; SQLite schema v17 adds nullable `automations.schedule_json` for structured fixed-time schedules and notification routing. Only two triggers are supported:
 
-- `interval` ≥ 60s for scheduled runs.
-- `POST /api/webhooks/{id}` with HMAC-SHA256 verification. `custom_v2` binds the rule ID, timestamp, nonce and raw body; `github` verifies the raw body against `X-Hub-Signature-256`. Tunnel requests get `403` by default. Enabling a tunnel for a rule does not waive authentication.
+- `interval` ≥ 60s for scheduled runs, optionally paired with a `schedule` object (`daily`, `every_days`, `weekdays`, or `interval_only`) evaluated in local wall-clock time. Fixed-time modes catch up missed same-day runs after late boot, skip misfires when created after that day's target time, and auto-fill `interval_s = 86400` when omitted.
+- `POST /api/webhooks/{id}` with HMAC-SHA256 verification. `custom_v2` binds the rule ID, timestamp, nonce and raw body; `github` verifies the raw body against `X-Hub-Signature-256`. Tunnel requests get `403` by default. Enabling a tunnel for a rule does not waive authentication. Webhooks only accept `schedule` notification flags (`mode: "webhook"`, `notify_desktop`, `notify_mobile`), never fixed-time fields.
+
+Owners can trigger an immediate manual test run via `POST /api/automations/{id}/run` (empty body or `{}`), even for disabled, fixed-time or webhook rules. Manual runs record `dedupe_key = "manual"`, still enforce `max_concurrent` and `max_runs_per_hour`, and do not advance `last_triggered_at`. When a run finishes, the Hub dispatches external/mobile notifications only when `notify_mobile` is enabled (legacy rules without `schedule_json` keep mobile dispatch enabled) and broadcasts a sanitized `automation.run_finished` SSE event without prompts, headers or adapter output. On Windows, the desktop shell accepts `desktop_notify:` WebView2 messages to show native tray balloon notifications and navigates back to a validated `#...` route hash via `hyperade:navigate-hash` on balloon click.
 
 Webhook secrets live in private `automations-secrets.json` storage, outside rule records. The `.worktreeinclude` copy policy excludes that file. Only explicit `inject_memory=true` allows local workspace `SOUL.md` and `MEMORY.md` to enter the prompt as redacted reference text (16 KiB total). Treat webhook content as untrusted input. Automation never pushes or merges automatically.
 

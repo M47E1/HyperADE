@@ -30,7 +30,7 @@ ThreadEventType = Literal[
 ThreadOptionalEventType = Literal[
     "heartbeat", "mesh.updated", "mesh.peer_paired", "system.update_available", "system.update_progress",
     "drop.clip_added", "drop.outbox_updated", "extensions.updated", "approval.external", "inbox.updated",
-    "room.updated", "room.paused",
+    "room.updated", "room.paused", "automation.run_finished",
 ]
 EventType = ThreadEventType | ThreadOptionalEventType
 

@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing, contextmanager
+from datetime import datetime
 import hmac
 import json
 import os
@@ -26,6 +27,7 @@ from hyperade_hub_gateway.server import GatewayServer, Handler
 from hyperade_loopback_auth.fs import read_private, write_private
 from hyperade_node_agent import NodeApp
 from hyperade_ops_dx.memory_files import load_workspace_memory
+from hyperade_protocol import validate_agent_event
 from hyperade_state_store import StateStore, db as store_db, rooms
 from test_hub_gateway import TOKEN, directory_link, request, running
 from test_second_look_route import _make_adapter
@@ -1406,6 +1408,267 @@ class AutomationTests(unittest.TestCase):
             self.assertEqual(len(adapter._captured), 2)
             push.assert_not_called()
             merge.assert_not_called()
+
+    def test_schedule_validation_modes_and_legacy_fidelity(self):
+        self.hub.automations.stop()
+        self.now = datetime(2026, 6, 10, 8, 0).timestamp()
+        # Legacy rule without schedule must not expose schedule or schedule_json.
+        legacy = self.create(id="legacy-int", trigger_kind="interval", interval_s=120, webhook_mode=None, secret=None)
+        self.assertNotIn("schedule", legacy)
+        self.assertNotIn("schedule_json", legacy)
+
+        # Daily defaults time to 09:00 and auto-fills interval_s=86400; strips None irrelevant fields.
+        daily = self.create(id="daily-rule", trigger_kind="interval", interval_s=None, webhook_mode=None, secret=None,
+                            schedule={"mode": "daily", "every_days": None, "days": None, "anchor_date": None})
+        self.assertNotIn("schedule_json", daily)
+        self.assertEqual(daily["interval_s"], 86400)
+        self.assertEqual(daily["schedule"], {"mode": "daily", "time": "09:00",
+                                             "notify_desktop": True, "notify_mobile": False})
+
+        # every_days auto-fills anchor_date from local clock date and preserves explicit interval_s >= 60.
+        every = self.create(id="every-rule", trigger_kind="interval", interval_s=3600, webhook_mode=None, secret=None,
+                            schedule={"mode": "every_days", "time": "07:30", "every_days": 3, "notify_mobile": True})
+        self.assertEqual(every["interval_s"], 3600)
+        self.assertEqual(every["schedule"], {"mode": "every_days", "time": "07:30", "every_days": 3,
+                                             "anchor_date": "2026-06-10", "notify_desktop": True, "notify_mobile": True})
+
+        # weekdays deduplicates and sorts days ascending.
+        wk = self.create(id="wk-rule", trigger_kind="interval", interval_s=None, webhook_mode=None, secret=None,
+                         schedule={"mode": "weekdays", "time": "18:45", "days": [5, 1, 3, 1], "notify_desktop": False})
+        self.assertEqual(wk["interval_s"], 86400)
+        self.assertEqual(wk["schedule"], {"mode": "weekdays", "time": "18:45", "days": [1, 3, 5],
+                                          "notify_desktop": False, "notify_mobile": False})
+
+        # interval_only keeps interval_s requirement and stores only mode + notify flags.
+        io = self.create(id="io-rule", trigger_kind="interval", interval_s=300, webhook_mode=None, secret=None,
+                         schedule={"mode": "interval_only", "notify_desktop": True, "notify_mobile": True})
+        self.assertEqual(io["schedule"], {"mode": "interval_only", "notify_desktop": True, "notify_mobile": True})
+
+        # webhook allows notify-only schedule (mode omitted -> auto "webhook").
+        wh = self.create(id="wh-rule", schedule={"notify_desktop": False, "notify_mobile": True})
+        self.assertEqual(wh["schedule"], {"mode": "webhook", "notify_desktop": False, "notify_mobile": True})
+
+        # Adversarial / invalid schedule inputs rejected with 400.
+        base_int = dict(id="bad-rule", trigger_kind="interval", interval_s=None, webhook_mode=None, secret=None)
+        for bad in (
+            base_int | {"schedule": "daily"},
+            base_int | {"schedule": ["daily"]},
+            base_int | {"schedule": {"mode": "daily", "extra": 1}},
+            base_int | {"schedule": {"mode": "daily", "notify_desktop": 1}},
+            base_int | {"schedule": {"mode": "daily", "notify_mobile": "false"}},
+            base_int | {"schedule": {"mode": "cron"}},
+            base_int | {"schedule": {"mode": "daily", "time": "24:00"}},
+            base_int | {"schedule": {"mode": "daily", "time": "9:00"}},
+            base_int | {"schedule": {"mode": "daily", "time": "12:60"}},
+            base_int | {"schedule": {"mode": "daily", "every_days": 2}},
+            base_int | {"schedule": {"mode": "daily", "days": [1]}},
+            base_int | {"schedule": {"mode": "daily", "anchor_date": "2026-06-10"}},
+            base_int | {"schedule": {"mode": "every_days", "every_days": 0}},
+            base_int | {"schedule": {"mode": "every_days", "every_days": 366}},
+            base_int | {"schedule": {"mode": "every_days", "every_days": True}},
+            base_int | {"schedule": {"mode": "every_days", "every_days": 2, "anchor_date": "2026-02-30"}},
+            base_int | {"schedule": {"mode": "every_days", "every_days": 2, "anchor_date": "2026-6-10"}},
+            base_int | {"schedule": {"mode": "every_days", "every_days": 2, "days": [1]}},
+            base_int | {"schedule": {"mode": "weekdays", "days": []}},
+            base_int | {"schedule": {"mode": "weekdays", "days": [0]}},
+            base_int | {"schedule": {"mode": "weekdays", "days": [8]}},
+            base_int | {"schedule": {"mode": "weekdays", "days": [True]}},
+            base_int | {"schedule": {"mode": "weekdays", "days": [1], "every_days": 2}},
+            base_int | {"schedule": {"mode": "weekdays", "days": [1], "anchor_date": "2026-06-10"}},
+            base_int | {"schedule": {"mode": "interval_only"}},
+            base_int | {"interval_s": 60, "schedule": {"mode": "interval_only", "time": "09:00"}},
+            {"id": "bad-wh", "schedule": {"mode": "daily", "time": "09:00"}},
+            {"id": "bad-wh", "schedule": {"time": "09:00"}},
+            {"id": "bad-wh", "schedule": {"time": None}},
+            {"id": "bad-wh", "schedule": {"days": [1]}},
+            {"id": "bad-wh", "schedule": {"every_days": 2}},
+            {"id": "bad-wh", "schedule": {"anchor_date": "2026-06-10"}},
+        ):
+            with self.subTest(bad=bad.get("schedule")):
+                self.api("POST", ROOT, RULE | bad, status=400)
+
+    def test_fixed_time_due_catchup_no_misfire_every_days_and_weekdays(self):
+        self.hub.automations.stop()
+
+        def ts(y, m, d, hh, mm):
+            return datetime(y, m, d, hh, mm).timestamp()
+
+        # 1. Night creation at 23:00 for daily 09:00 must NOT misfire; catches up on late boot at 09:35 next day.
+        self.now = ts(2026, 6, 1, 23, 0)
+        self.create(id="daily-a", trigger_kind="interval", interval_s=None, webhook_mode=None, secret=None,
+                    schedule={"mode": "daily", "time": "09:00"})
+        self.tick()
+        self.now = ts(2026, 6, 1, 23, 30)
+        self.tick()
+        self.now = ts(2026, 6, 2, 8, 59)
+        self.tick()
+        self.assertEqual(self.api("GET", ROOT + "/daily-a/runs")["runs"], [])
+        self.dispatch.assert_not_called()
+
+        # Late boot at 09:35 catches up today's 09:00 run once.
+        self.now = ts(2026, 6, 2, 9, 35)
+        self.tick()
+        self.wait_for(lambda: len(self.api("GET", ROOT + "/daily-a/runs")["runs"]) == 1
+                      and self.api("GET", ROOT + "/daily-a/runs")["runs"][0]["status"] == "ok")
+        self.now = ts(2026, 6, 2, 10, 0)
+        self.tick()
+        self.assertEqual(len(self.api("GET", ROOT + "/daily-a/runs")["runs"]), 1)
+
+        # Next day 09:00 runs again.
+        self.now = ts(2026, 6, 3, 9, 0)
+        self.tick()
+        self.wait_for(lambda: len(self.api("GET", ROOT + "/daily-a/runs")["runs"]) == 2
+                      and self.api("GET", ROOT + "/daily-a/runs")["runs"][0]["status"] == "ok")
+        self.api("DELETE", ROOT + "/daily-a")
+
+        # 2. every_days=3 anchored at 2026-06-10 09:00.
+        self.now = ts(2026, 6, 9, 8, 0)
+        self.create(id="every-a", trigger_kind="interval", interval_s=None, webhook_mode=None, secret=None,
+                    schedule={"mode": "every_days", "time": "09:00", "every_days": 3, "anchor_date": "2026-06-10"})
+        for day, expected_count in ((9, 0), (10, 1), (11, 1), (12, 1), (13, 2)):
+            self.now = ts(2026, 6, day, 9, 0)
+            self.tick()
+            self.wait_for(lambda n=expected_count: len(self.api("GET", ROOT + "/every-a/runs")["runs"]) == n
+                          and (n == 0 or self.api("GET", ROOT + "/every-a/runs")["runs"][0]["status"] == "ok"))
+        self.api("DELETE", ROOT + "/every-a")
+
+        # 3. weekdays=[1, 3, 5] (Mon/Wed/Fri) at 10:30 (2026-06-01 is Monday).
+        self.now = ts(2026, 6, 1, 8, 0)
+        self.create(id="wk-a", trigger_kind="interval", interval_s=None, webhook_mode=None, secret=None,
+                    schedule={"mode": "weekdays", "time": "10:30", "days": [1, 3, 5]})
+        for day, expected_count in ((1, 1), (2, 1), (3, 2), (4, 2), (5, 3), (6, 3), (7, 3)):
+            self.now = ts(2026, 6, day, 10, 30)
+            self.tick()
+            self.wait_for(lambda n=expected_count: len(self.api("GET", ROOT + "/wk-a/runs")["runs"]) == n
+                          and self.api("GET", ROOT + "/wk-a/runs")["runs"][0]["status"] == "ok")
+
+    def test_manual_run_disabled_fixed_webhook_guards_and_no_last_triggered_advance(self):
+        self.hub.automations.stop()
+        self.now = datetime(2026, 6, 1, 8, 30).timestamp()
+        # 404 on unknown rule, 405 on GET, 400 on extra fields, 401/403 on unauthorized callers.
+        self.api("POST", ITEM + "/run", {}, status=404)
+        self.api("GET", ITEM + "/run", status=405)
+        self.api("POST", ITEM + "/run", {"unexpected": 1}, status=400)
+        self.api("POST", ITEM + "/run", {}, auth=False, status=401)
+        server, remote = self.tunnel()
+        self.api("POST", ITEM + "/run", {}, server=server, auth=False, headers=remote, status=403)
+        self.api("POST", ITEM + "/run", {}, headers={"Authorization": "Bearer scoped"}, status=403)
+
+        # Disabled fixed-time rule: manual run works with empty body (no Content-Type) and does not advance last_triggered_at.
+        self.create(id="daily-m", enabled=False, trigger_kind="interval", interval_s=None,
+                    webhook_mode=None, secret=None, cooldown_s=3600, max_runs_per_hour=3,
+                    schedule={"mode": "daily", "time": "09:00"})
+        code, _, raw = request(self.primary.server_port, "POST", ROOT + "/daily-m/run", None, None, auth=True)
+        self.assertEqual(code, 202, raw)
+        run1 = json.loads(raw)
+        self.wait_for(lambda: self.api("GET", ROOT + "/daily-m/runs")["runs"][0]["status"] == "ok")
+        rows = self.api("GET", ROOT + "/daily-m/runs")["runs"]
+        self.assertEqual((rows[0]["run_id"], rows[0]["dedupe_key"]), (run1["run_id"], "manual"))
+        rule = {r["id"]: r for r in self.api("GET", ROOT)["automations"]}["daily-m"]
+        self.assertIsNone(rule["last_triggered_at"])
+
+        # Enabling the rule before 09:00 still lets the 09:00 scheduled run fire (not swallowed by manual test).
+        self.api("POST", ROOT + "/daily-m", {"enabled": True})
+        self.now = datetime(2026, 6, 1, 9, 0).timestamp()
+        self.tick()
+        self.wait_for(lambda: len(self.api("GET", ROOT + "/daily-m/runs")["runs"]) == 2
+                      and self.api("GET", ROOT + "/daily-m/runs")["runs"][0]["status"] == "ok")
+
+        # Manual run ignores cooldown_s=3600, still enforces max_concurrent and max_runs_per_hour.
+        entered, release = Event(), Event()
+
+        def hold(*args, **kwargs):
+            entered.set()
+            release.wait(5)
+
+        self.hub.automations.room_dispatch = hold
+        self.api("POST", ROOT + "/daily-m/run", {}, status=202)
+        self.assertTrue(entered.wait(3))
+        self.assertEqual(self.api("POST", ROOT + "/daily-m/run", {}, status=429)["error"], "max_concurrent")
+        release.set()
+        self.wait_for(lambda: self.api("GET", ROOT + "/daily-m/runs")["runs"][0]["status"] == "ok")
+        # 3 runs already within the hour -> 4th hits max_runs_per_hour.
+        self.assertEqual(self.api("POST", ROOT + "/daily-m/run", {}, status=429)["error"], "max_runs_per_hour")
+
+        # Manual run also works on a disabled webhook rule without secret.
+        self.hub.automations.room_dispatch = self.dispatch
+        self.create(id="wh-m", enabled=False, secret=None)
+        self.api("POST", ROOT + "/wh-m/run", {}, status=202)
+        self.wait_for(lambda: len(self.api("GET", ROOT + "/wh-m/runs")["runs"]) == 1
+                      and self.api("GET", ROOT + "/wh-m/runs")["runs"][0]["status"] == "ok")
+
+    def test_finish_notification_tiering_and_sanitized_sse_event(self):
+        self.hub.automations.stop()
+        mobile = Mock()
+
+        def auto_events():
+            with self.hub.store.transaction() as db:
+                rows = db.execute(
+                    "SELECT seq, payload_json FROM events WHERE type='automation.run_finished' ORDER BY seq"
+                ).fetchall()
+            out = []
+            for row in rows:
+                ev = json.loads(row["payload_json"])
+                ev["seq"] = row["seq"]
+                validate_agent_event(ev)
+                out.append(ev)
+            return out
+
+        with patch.object(self.hub.notify_store, "dispatch_event", mobile):
+            # 1. Legacy rule (no schedule_json) -> mobile dispatched + SSE emitted with notify_desktop=True.
+            self.create(id="legacy-n", name="Legacy Job", prompt_template="SECRET_PROMPT_LEAK_CHECK")
+            self.api("POST", ROOT + "/legacy-n/run", {}, status=202)
+            self.wait_for(lambda: len(auto_events()) == 1)
+            self.assertEqual(mobile.call_count, 1)
+            ev1 = auto_events()[0]
+            self.assertEqual((ev1["node_id"], ev1["adapter_id"]), ("hub", "system"))
+            self.assertEqual(ev1["payload"]["auto_id"], "legacy-n")
+            self.assertEqual(ev1["payload"]["auto_name"], "Legacy Job")
+            self.assertEqual(ev1["payload"]["status"], "ok")
+            self.assertEqual(ev1["payload"]["target_kind"], "room")
+            self.assertEqual(ev1["payload"]["room_id"], "r-1")
+            self.assertIs(ev1["payload"]["notify_desktop"], True)
+            raw1 = json.dumps(ev1)
+            self.assertNotIn("SECRET_PROMPT_LEAK_CHECK", raw1)
+            self.assertNotIn(KEY, raw1)
+
+            # 2. Scheduled rule with notify_mobile=False, notify_desktop=True -> no mobile push, SSE notify_desktop=True.
+            self.create(id="desk-only", name="Desktop Only", trigger_kind="interval", interval_s=None,
+                        webhook_mode=None, secret=None,
+                        schedule={"mode": "daily", "time": "09:00", "notify_desktop": True, "notify_mobile": False})
+            self.api("POST", ROOT + "/desk-only/run", {}, status=202)
+            self.wait_for(lambda: len(auto_events()) == 2)
+            self.assertEqual(mobile.call_count, 1)
+            ev2 = auto_events()[1]
+            self.assertEqual(ev2["payload"]["auto_id"], "desk-only")
+            self.assertIs(ev2["payload"]["notify_desktop"], True)
+
+            # 3. Scheduled rule with notify_mobile=True, notify_desktop=False -> mobile pushed, SSE notify_desktop=False.
+            self.create(id="mob-only", name="Mobile Only", trigger_kind="interval", interval_s=None,
+                        webhook_mode=None, secret=None,
+                        schedule={"mode": "daily", "time": "09:00", "notify_desktop": False, "notify_mobile": True})
+            self.api("POST", ROOT + "/mob-only/run", {}, status=202)
+            self.wait_for(lambda: len(auto_events()) == 3)
+            self.assertEqual(mobile.call_count, 2)
+            ev3 = auto_events()[2]
+            self.assertEqual(ev3["payload"]["auto_id"], "mob-only")
+            self.assertIs(ev3["payload"]["notify_desktop"], False)
+
+            # 4. Thread target includes node_id / adapter_id / bound thread_id in automation.run_finished.
+            self.create(id="thr-n", name="Thread Job", trigger_kind="interval", interval_s=None,
+                        webhook_mode=None, secret=None, target_kind="thread",
+                        target={"node_id": self.hub.local_id, "adapter_id": "codex", "workspace_id": "ws-1"},
+                        schedule={"mode": "daily", "time": "09:00", "notify_desktop": True, "notify_mobile": False})
+            run, _, _ = self.hub.automations._reserve("thr-n", None, b"", False, manual=True)
+            run.task = automations._Turn(1, 1, "thread-bound-42", "turn-1", 0)
+            self.hub.automations._finish(run, "ok")
+            ev4 = auto_events()[-1]
+            self.assertEqual(ev4["payload"]["target_kind"], "thread")
+            self.assertEqual(ev4["payload"]["node_id"], self.hub.local_id)
+            self.assertEqual(ev4["payload"]["adapter_id"], "codex")
+            self.assertEqual(ev4["payload"]["thread_id"], "thread-bound-42")
+            self.assertIs(ev4["payload"]["notify_desktop"], True)
+            self.assertEqual(mobile.call_count, 2)
 
 
 class MemoryTests(unittest.TestCase):

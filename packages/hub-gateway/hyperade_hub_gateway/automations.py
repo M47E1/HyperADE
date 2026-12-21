@@ -3,6 +3,7 @@
 from collections.abc import Callable
 from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass
+from datetime import date, datetime
 import hmac
 import inspect
 import json
@@ -15,7 +16,7 @@ from threading import Event, Lock, Thread
 from time import monotonic, time
 from urllib.parse import quote
 
-from hyperade_adapter_base import AdapterError
+from hyperade_adapter_base import AdapterError, utc_now
 from hyperade_drop.fs import Directory, is_plain_local
 from hyperade_loopback_auth.fs import private_directory, read_private, write_private
 from hyperade_ops_dx.export_thread import _redact
@@ -29,6 +30,7 @@ from .remote import reply
 ROOT = "/api/automations"
 _ID = r"[a-z0-9][a-z0-9_-]{0,47}"
 ITEM = re.compile(ROOT + "/(" + _ID + ")")
+_RUN = re.compile(ITEM.pattern + "/run")
 _RUNS = re.compile(ITEM.pattern + "/runs")
 WEBHOOK = re.compile("/api/webhooks/(" + _ID + ")")
 WEBHOOK_LIMIT = 256 << 10
@@ -44,8 +46,13 @@ _SIGNATURE = re.compile(r"sha256=[a-f0-9]{64}")
 _PLACEHOLDER = re.compile(r"\{\{(auto_name|event|body_preview)\}\}")
 _MENTION = re.compile(r"(?<![a-z0-9_@])@([a-z0-9][a-z0-9-]{0,31})(?![a-z0-9-])")
 _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\ud800-\udfff]")
+_TIME_HHMM = re.compile(r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$")
+_ISO_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_SCHEDULE_KEYS = frozenset({"mode", "time", "every_days", "anchor_date", "days", "notify_desktop", "notify_mobile"})
+_SCHEDULE_TIMING_KEYS = frozenset({"time", "every_days", "anchor_date", "days"})
 _DEFAULTS = dict(enabled=False, interval_s=None, webhook_mode=None, allow_tunnel=False,
-                 cooldown_s=60, max_concurrent=1, max_runs_per_hour=10, timeout_s=1800)
+                 cooldown_s=60, max_concurrent=1, max_runs_per_hour=10, timeout_s=1800,
+                 schedule_json=None)
 _FIELDS = (*_DEFAULTS, "name", "trigger_kind", "target_kind", "target_json", "prompt_template")
 
 
@@ -108,7 +115,139 @@ def _workspace(node, workspace):
     return root, False
 
 
-def _validate(rule, local_id):
+def _parse_schedule(raw):
+    if raw is None:
+        return None
+    if isinstance(raw, dict):
+        return raw
+    try:
+        parsed = decode_json(raw)
+    except (ValueError, RecursionError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _validate_schedule(rule, now):
+    raw = rule.get("schedule_json")
+    if isinstance(raw, str):
+        try:
+            raw = decode_json(raw)
+        except (ValueError, RecursionError):
+            raise _InvalidField("schedule", "schedule must be a valid JSON object") from None
+    if raw is None:
+        rule["schedule_json"] = None
+        return None
+    if not isinstance(raw, dict):
+        raise _InvalidField("schedule", "schedule must be a JSON object")
+    if raw.keys() - _SCHEDULE_KEYS:
+        raise _InvalidField("schedule", "Unexpected schedule fields")
+    notify_desktop = raw.get("notify_desktop", True)
+    notify_mobile = raw.get("notify_mobile", False)
+    if type(notify_desktop) is not bool:
+        raise _InvalidField("schedule.notify_desktop", "notify_desktop must be a boolean")
+    if type(notify_mobile) is not bool:
+        raise _InvalidField("schedule.notify_mobile", "notify_mobile must be a boolean")
+
+    if rule.get("trigger_kind") == "webhook":
+        mode = raw.get("mode", "webhook")
+        if mode != "webhook" or (raw.keys() & _SCHEDULE_TIMING_KEYS):
+            raise _InvalidField("schedule", "Webhook schedule only supports mode webhook and notify flags")
+        normalized = {"mode": "webhook", "notify_desktop": notify_desktop, "notify_mobile": notify_mobile}
+        rule["schedule_json"] = encode_json(normalized).decode()
+        return normalized
+
+    mode = raw.get("mode")
+    if mode not in ("daily", "every_days", "weekdays", "interval_only"):
+        raise _InvalidField("schedule.mode", "schedule.mode must be daily, every_days, weekdays, or interval_only")
+    if mode == "interval_only":
+        if any(raw.get(key) is not None for key in _SCHEDULE_TIMING_KEYS):
+            raise _InvalidField("schedule", "interval_only mode does not accept timing fields")
+        normalized = {"mode": "interval_only", "notify_desktop": notify_desktop, "notify_mobile": notify_mobile}
+        rule["schedule_json"] = encode_json(normalized).decode()
+        return normalized
+
+    time_val = "09:00" if raw.get("time") is None else raw["time"]
+    if not isinstance(time_val, str) or not _TIME_HHMM.fullmatch(time_val):
+        raise _InvalidField("schedule.time", "schedule.time must match HH:MM (00:00-23:59)")
+    if mode == "daily":
+        if any(raw.get(key) is not None for key in ("every_days", "days", "anchor_date")):
+            raise _InvalidField("schedule", "daily mode does not accept every_days, days, or anchor_date")
+        normalized = {"mode": "daily", "time": time_val, "notify_desktop": notify_desktop, "notify_mobile": notify_mobile}
+    elif mode == "every_days":
+        if raw.get("days") is not None:
+            raise _InvalidField("schedule", "every_days mode does not accept days")
+        every_days = raw.get("every_days")
+        if type(every_days) is not int or not 1 <= every_days <= 365:
+            raise _InvalidField("schedule.every_days", "schedule.every_days must be an integer between 1 and 365")
+        anchor_date = raw.get("anchor_date")
+        if anchor_date is None:
+            anchor_date = datetime.fromtimestamp(now).strftime("%Y-%m-%d")
+        else:
+            if not isinstance(anchor_date, str) or not _ISO_DATE.fullmatch(anchor_date):
+                raise _InvalidField("schedule.anchor_date", "schedule.anchor_date must be YYYY-MM-DD")
+            try:
+                date.fromisoformat(anchor_date)
+            except ValueError:
+                raise _InvalidField("schedule.anchor_date", "schedule.anchor_date must be a valid calendar date") from None
+        normalized = {
+            "mode": "every_days", "time": time_val, "every_days": every_days, "anchor_date": anchor_date,
+            "notify_desktop": notify_desktop, "notify_mobile": notify_mobile,
+        }
+    else:
+        if raw.get("every_days") is not None or raw.get("anchor_date") is not None:
+            raise _InvalidField("schedule", "weekdays mode does not accept every_days or anchor_date")
+        days = raw.get("days")
+        if not isinstance(days, list) or not days or any(type(d) is not int or not 1 <= d <= 7 for d in days):
+            raise _InvalidField("schedule.days", "schedule.days must be a non-empty list of integers 1..7")
+        normalized = {
+            "mode": "weekdays", "time": time_val, "days": sorted(set(days)),
+            "notify_desktop": notify_desktop, "notify_mobile": notify_mobile,
+        }
+    rule["schedule_json"] = encode_json(normalized).decode()
+    return normalized
+
+
+def _is_due(row, now):
+    last = row["last_triggered_at"]
+    sched = _parse_schedule(row["schedule_json"])
+    if not sched or sched.get("mode") == "interval_only":
+        return now - (row["created_at"] if last is None else last) >= row["interval_s"]
+    mode = sched.get("mode")
+    if mode not in ("daily", "every_days", "weekdays"):
+        return False
+    dt = datetime.fromtimestamp(now)
+    today = dt.date()
+    if mode == "every_days":
+        try:
+            anchor = date.fromisoformat(sched["anchor_date"])
+            step = sched["every_days"]
+        except (KeyError, TypeError, ValueError):
+            return False
+        if type(step) is not int or step < 1:
+            return False
+        delta = (today - anchor).days
+        if delta < 0 or delta % step != 0:
+            return False
+    elif mode == "weekdays":
+        days = sched.get("days")
+        if not isinstance(days, list) or dt.isoweekday() not in days:
+            return False
+    time_str = sched.get("time", "09:00")
+    if not isinstance(time_str, str) or not _TIME_HHMM.fullmatch(time_str):
+        return False
+    hh, mm = int(time_str[:2]), int(time_str[3:5])
+    today_target = dt.replace(hour=hh, minute=mm, second=0, microsecond=0).timestamp()
+    if now < today_target:
+        return False
+    if last is not None and last >= today_target:
+        return False
+    if last is None and row["created_at"] > today_target:
+        return False
+    return True
+
+
+def _validate(rule, local_id, now=None):
+    now = time() if now is None else now
     if (not isinstance(rule.get("name"), str) or not rule["name"].strip()
             or len(rule["name"]) > _NAME_LIMIT or _CONTROL.search(rule["name"])):
         raise _InvalidField("name", f"name must be nonblank, at most {_NAME_LIMIT} characters and free of controls")
@@ -123,14 +262,18 @@ def _validate(rule, local_id):
         if type(rule[key]) not in (bool, int) or rule[key] not in (0, 1):
             raise _InvalidField(key, f"{key} must be a boolean or 0/1")
     if rule.get("trigger_kind") == "interval":
-        _integer(rule, "interval_s", 60)
         if rule["webhook_mode"] is not None:
             raise _InvalidField("webhook_mode", "webhook_mode must be null for interval rules")
+        sched = _validate_schedule(rule, now)
+        if sched and sched["mode"] in ("daily", "every_days", "weekdays") and rule["interval_s"] is None:
+            rule["interval_s"] = 86400
+        _integer(rule, "interval_s", 60)
     elif rule.get("trigger_kind") == "webhook":
         if rule["interval_s"] is not None:
             raise _InvalidField("interval_s", "interval_s must be null for webhook rules")
         if rule["webhook_mode"] not in ("custom_v2", "github"):
             raise _InvalidField("webhook_mode", "webhook_mode must be custom_v2 or github")
+        _validate_schedule(rule, now)
     else:
         raise _InvalidField("trigger_kind", "trigger_kind must be interval or webhook; cron is not supported")
 
@@ -170,6 +313,9 @@ def _validate(rule, local_id):
 def _public(row, keys):
     item = dict(row)
     item["target"] = decode_json(item.pop("target_json"))
+    raw_schedule = item.pop("schedule_json", None)
+    if raw_schedule is not None:
+        item["schedule"] = decode_json(raw_schedule)
     secret = {"configured": keys is not None and item["id"] in keys}
     if keys is None and item["trigger_kind"] == "webhook":
         secret.update(degraded=True, error=_SECRET_UNAVAILABLE)
@@ -379,11 +525,16 @@ class Automations:
                 raise _error(409, "secret_revision_conflict")
             return publish()
 
-    def manage(self, method, path, query, patch):
+    def manage(self, method, path, query, patch, *, epoch=None):
+        run_match = _RUN.fullmatch(path)
         runs = _RUNS.fullmatch(path)
         item = ITEM.fullmatch(path)
         if query and not runs:
             raise ValueError("Unexpected query")
+        if method == "POST" and run_match:
+            if patch:
+                raise _InvalidField("automation", "Unexpected automation fields")
+            return self.submit(run_match[1], self.hub.mode_epoch() if epoch is None else epoch, manual=True)
         if method == "GET" and path == ROOT:
             keys, version = self._secrets()
             with self.hub.store.transaction() as db:
@@ -428,6 +579,8 @@ class Automations:
             raise _InvalidField("secret", f"secret must be {_SECRET_MIN}-{_SECRET_MAX} characters without controls")
         if "target" in patch and "target_json" not in patch:
             patch["target_json"] = patch.pop("target")
+        if "schedule" in patch and "schedule_json" not in patch:
+            patch["schedule_json"] = patch.pop("schedule")
         if "cron" in patch:
             raise _InvalidField("cron", "cron is not supported; use trigger_kind interval or webhook")
         if patch.keys() - set(_FIELDS):
@@ -439,7 +592,7 @@ class Automations:
         # A pure off switch never edits or resolves a legacy target. All other writes validate as usual.
         disabling_only = old is not None and supplied == "" and len(patch) == 1 and patch.get("enabled") is False
         if not disabling_only:
-            target = _validate(rule, self.hub.local_id)
+            target = _validate(rule, self.hub.local_id, now)
             if rule["target_kind"] == "thread":
                 if target.get("thread_id"):
                     self._thread_target(target)  # May project a thread; no store lock here.
@@ -508,7 +661,7 @@ class Automations:
                     self._save(keys, pending, staged, {auto_id: entry["expected_updated_at"]})
             return None if damaged and not publish else keys
 
-    def _reserve(self, auto_id, headers, body, tunnel):
+    def _reserve(self, auto_id, headers, body, tunnel, *, manual=False):
         key = version = None
         if headers is not None:
             try:
@@ -518,19 +671,22 @@ class Automations:
             except (OSError, ValueError, AdapterError, sqlite3.Error):
                 raise _error(403, "forbidden") from None
         with self._lock:
-            admitted = self._admit(auto_id, headers, body, tunnel, key, version)
+            admitted = self._admit(auto_id, headers, body, tunnel, key, version, manual=manual)
             if admitted:
                 run = admitted[0]
                 self._running[run.run_id] = run
             return admitted
 
-    def _admit(self, auto_id, headers, body, tunnel, key, version):
+    def _admit(self, auto_id, headers, body, tunnel, key, version, *, manual=False):
         with self.hub.store.transaction() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT * FROM automations WHERE id=?", (auto_id,)).fetchone()
             now = self.clock()
             nonce = None
-            if headers is not None:
+            if manual:
+                if not row:
+                    raise _error(404, "not_found")
+            elif headers is not None:
                 if (not row or row["enabled"] != 1 or row["trigger_kind"] != "webhook"
                         or tunnel and row["allow_tunnel"] != 1):
                     raise _error(403, "forbidden")
@@ -540,13 +696,13 @@ class Automations:
             elif not row or row["enabled"] != 1 or row["trigger_kind"] != "interval":
                 return None
             last = row["last_triggered_at"]
-            if headers is None and now - (row["created_at"] if last is None else last) < row["interval_s"]:
+            if not manual and headers is None and not _is_due(row, now):
                 return None  # Another poller or an owner edit won the race.
 
             db.execute("DELETE FROM webhook_nonces WHERE expires_at <= ?", (now,))
             if headers is not None and db.execute("SELECT count(*) FROM webhook_nonces").fetchone()[0] >= _NONCE_LIMIT:
                 raise _error(429, "nonce_store_full")
-            if nonce is not None:
+            if headers is not None and nonce is not None:
                 # At exactly ts+300 the signature is still valid but its nonce
                 # can already have been swept. Check receipts over its entire window.
                 if expires == now and db.execute("""SELECT 1 FROM automation_runs
@@ -557,7 +713,7 @@ class Automations:
                     db.execute("INSERT INTO webhook_nonces VALUES (?, ?, ?)", (auto_id, nonce, expires))
                 except sqlite3.IntegrityError:
                     raise _error(409, "replay_detected") from None
-            if last is not None and now - last < row["cooldown_s"]:
+            if not manual and last is not None and now - last < row["cooldown_s"]:
                 raise _error(429, "cooldown")
             running = db.execute("SELECT count(*) FROM automation_runs WHERE auto_id=? AND status='running'",
                                  (auto_id,)).fetchone()[0]
@@ -572,14 +728,16 @@ class Automations:
             run_id = secrets.token_hex(6)
             task_id = f"auto-{auto_id[:8].lower()}-{run_id}" if row["target_kind"] == "thread" else None
             run = _Run(run_id, auto_id, task_id, now + row["timeout_s"])
-            db.execute("UPDATE automations SET last_triggered_at=? WHERE id=?", (now, auto_id))
+            if not manual:
+                db.execute("UPDATE automations SET last_triggered_at=? WHERE id=?", (now, auto_id))
+            dedupe_key = "manual" if manual else nonce
             db.execute("""INSERT INTO automation_runs(run_id,auto_id,worktree_task_id,dedupe_key,started_at)
-                          VALUES (?,?,?,?,?)""", (run_id, auto_id, run.worktree_task_id, nonce, now))
+                          VALUES (?,?,?,?,?)""", (run_id, auto_id, run.worktree_task_id, dedupe_key, now))
         return run, row, key
 
-    def submit(self, auto_id, epoch, *, headers=None, body=b"", tunnel=False):
+    def submit(self, auto_id, epoch, *, headers=None, body=b"", tunnel=False, manual=False):
         with self.hub.write_scope(expected_epoch=epoch, allow_demo=False):
-            admitted = self._reserve(auto_id, headers, body, tunnel)
+            admitted = self._reserve(auto_id, headers, body, tunnel, manual=manual)
             if admitted is None:
                 return
             run, rule, key = admitted
@@ -612,7 +770,8 @@ class Automations:
             raise _error(503, "hub_closing")
         with self.hub.store.transaction() as db:
             if not db.execute("""SELECT 1 FROM automation_runs r JOIN automations a ON a.id=r.auto_id
-                                 WHERE r.run_id=? AND r.status='running' AND a.enabled=1""",
+                                 WHERE r.run_id=? AND r.status='running'
+                                   AND (a.enabled=1 OR r.dedupe_key='manual')""",
                               (run.run_id,)).fetchone():
                 raise _error(409, "run_cancelled")
 
@@ -780,6 +939,7 @@ class Automations:
 
     def _finish(self, run, status, reason=None, *, deadline_checked=False):
         # Never persist adapter output, exceptions, prompts or incoming headers.
+        auto_meta = None
         with self._lock:
             if self._running.get(run.run_id) is not run:
                 return
@@ -792,6 +952,19 @@ class Automations:
                 changed = db.execute("""UPDATE automation_runs SET status=?, finished_at=?, summary=?
                                         WHERE run_id=? AND status='running'""",
                                      (status, now, summary, run.run_id)).rowcount
+                if changed:
+                    auto_row = db.execute(
+                        "SELECT name, target_kind, target_json, schedule_json FROM automations WHERE id=?",
+                        (run.auto_id,),
+                    ).fetchone()
+                    if auto_row is not None:
+                        auto_meta = (
+                            auto_row["name"],
+                            auto_row["target_kind"],
+                            auto_row["target_json"],
+                            auto_row["schedule_json"],
+                            run.task.thread_id if run.task is not None else None,
+                        )
             drain = status == "timeout" and (
                 run.task is not None or (run.room is not None and not run.room_status) or run.dispatching
             )
@@ -800,14 +973,53 @@ class Automations:
                 self._enqueue_drain(run)
             del self._running[run.run_id]
         if changed and not self.hub.demo_mode and not self.hub.closed.is_set():
-            try:
-                self.hub.notify_store.dispatch_event({
-                    "type": "turn.completed" if status == "ok" else "turn.failed",
-                    "node_id": "hub", "adapter_id": "automation",
-                    "payload": {"turn_id": run.run_id, "title": "HyperADE automation", "summary": summary},
-                })
-            except Exception:
-                pass  # The run is final even if the notification queue is unavailable.
+            notify_desktop, notify_mobile = True, True
+            auto_name, target_kind, target_json, schedule_json, bound_thread_id = auto_meta or ("", None, None, None, None)
+            if schedule_json is not None:
+                sched = _parse_schedule(schedule_json) or {}
+                notify_desktop = bool(sched.get("notify_desktop", True))
+                notify_mobile = bool(sched.get("notify_mobile", False))
+            if notify_mobile:
+                try:
+                    self.hub.notify_store.dispatch_event({
+                        "type": "turn.completed" if status == "ok" else "turn.failed",
+                        "node_id": "hub", "adapter_id": "automation",
+                        "payload": {"turn_id": run.run_id, "title": "HyperADE automation", "summary": summary},
+                    })
+                except Exception:
+                    pass  # The run is final even if the notification queue is unavailable.
+            if auto_meta is not None and getattr(self.hub, "log", None) is not None:
+                payload = {
+                    "auto_id": run.auto_id,
+                    "auto_name": auto_name[:200],
+                    "run_id": run.run_id,
+                    "status": status,
+                    "target_kind": target_kind,
+                    "notify_desktop": bool(notify_desktop),
+                }
+                with suppress(ValueError, RecursionError):
+                    target = decode_json(target_json) if target_json else {}
+                    if isinstance(target, dict):
+                        if target_kind == "thread":
+                            if target.get("node_id"):
+                                payload["node_id"] = target["node_id"]
+                            if target.get("adapter_id"):
+                                payload["adapter_id"] = target["adapter_id"]
+                            thread_id = bound_thread_id or target.get("thread_id")
+                            if thread_id:
+                                payload["thread_id"] = thread_id
+                        elif target_kind == "room" and target.get("room_id"):
+                            payload["room_id"] = target["room_id"]
+                try:
+                    self.hub.log.add({
+                        "type": "automation.run_finished",
+                        "ts": utc_now(),
+                        "node_id": "hub",
+                        "adapter_id": "system",
+                        "payload": payload,
+                    })
+                except Exception:
+                    pass
         if cancel_now:
             self._cancel(run)
 
@@ -1009,8 +1221,13 @@ class Automations:
                         probe.append(run)
                         run.next_probe = now + run.probe_step
                         run.probe_step = min(run.probe_step * 2.0, 60.0)
-                due = db.execute("""SELECT id FROM automations WHERE enabled=1 AND trigger_kind='interval'
-                                    AND coalesce(last_triggered_at, created_at)+interval_s <= ?""", (now,)).fetchall()
+                candidates = db.execute(
+                    """SELECT id, interval_s, last_triggered_at, created_at, schedule_json
+                       FROM automations WHERE enabled=1 AND trigger_kind='interval'
+                       AND (schedule_json IS NOT NULL OR coalesce(last_triggered_at, created_at)+interval_s <= ?)""",
+                    (now,),
+                ).fetchall()
+                due = [row["id"] for row in candidates if _is_due(row, now)]
             for run in probe:
                 if self._probe_thread(run):
                     with self._lock:
@@ -1018,9 +1235,9 @@ class Automations:
                             del self._draining[run.run_id]
             for run, status in finished:
                 self._finish(run, status, deadline_checked=True)
-            for row in due:
+            for auto_id in due:
                 try:
-                    self.submit(row[0], epoch)
+                    self.submit(auto_id, epoch)
                 except AdapterError:
                     continue  # A tripped breaker or unavailable target must not starve other rules.
 
@@ -1103,11 +1320,20 @@ def handle_management(handler, hub, path, url, *, scoped, epoch):
         raise ValueError("Unexpected automation path")
     patch = None
     if handler.command == "POST":
-        handler._require_json()
-        patch = object_body(handler._body(64 << 10))
+        if _RUN.fullmatch(path):
+            size = handler._length()
+            if size == 0:
+                handler._body_read = True
+                patch = {}
+            else:
+                handler._require_json()
+                patch = object_body(handler._body(64 << 10))
+        else:
+            handler._require_json()
+            patch = object_body(handler._body(64 << 10))
     try:
         with hub.write_scope(expected_epoch=epoch, allow_demo=False):
-            return hub.automations.manage(handler.command, path, url.query, patch)
+            return hub.automations.manage(handler.command, path, url.query, patch, epoch=epoch)
     except _InvalidField as exc:
         return reply({"error": exc.code, "field": exc.field, "message": exc.reason}, exc.status)
     except (OSError, sqlite3.Error):

@@ -21,7 +21,7 @@ from hyperade_protocol.listeners import BorrowedListener
 THREAD_OPTIONAL_EVENTS = (
     "heartbeat", "mesh.updated", "mesh.peer_paired", "system.update_available", "system.update_progress",
     "drop.clip_added", "drop.outbox_updated", "extensions.updated", "approval.external", "inbox.updated",
-    "room.updated", "room.paused",
+    "room.updated", "room.paused", "automation.run_finished",
 )
 
 
@@ -497,6 +497,15 @@ class ValidationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             p.validate_agent_event(stopped)
         self.assertEqual(p.validate_agent_event(dict(stopped, thread_id="th"))["type"], "turn.stopped")
+        finished = dict(frame, type="automation.run_finished", payload={
+            "auto_id": "daily-1", "auto_name": "Daily", "run_id": "abcdef012345",
+            "status": "ok", "target_kind": "room", "notify_desktop": True, "room_id": "r-1",
+        })
+        self.assertEqual(p.validate_agent_event(finished), finished)
+        for invalid in ({"status": "running"}, {"target_kind": "other"}, {"notify_desktop": 1},
+                        {"auto_id": ""}, {"run_id": ""}, {"auto_name": 123}):
+            with self.subTest(auto_invalid=invalid), self.assertRaises(ValueError):
+                p.validate_agent_event(dict(finished, payload=invalid))
 
     def test_wave_1b_blocks_and_optional_meta(self):
         self.assertTrue({"turn.block", "turn.metrics", "turn.checkpoint", "drop.clip_added", "drop.outbox_updated"}

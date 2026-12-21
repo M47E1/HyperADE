@@ -8,18 +8,19 @@ internal sealed class TrayIcon : IDisposable
     private const int Callback = 0x8001; // WM_APP + 1
     private const int Add = 0, Modify = 1, Delete = 2, SetVersion = 4;
     private readonly HwndSource source;
-    private readonly Action show, exit;
+    private readonly Action show, exit, balloonClick;
     private readonly int taskbarCreated = RegisterWindowMessage("TaskbarCreated");
     private readonly nint icon;
     private readonly bool ownsIcon;
     private NotifyData data;
     internal bool Available { get; private set; }
 
-    internal TrayIcon(HwndSource source, Action show, Action exit)
+    internal TrayIcon(HwndSource source, Action show, Action exit, Action? balloonClick = null)
     {
         this.source = source;
         this.show = show;
         this.exit = exit;
+        this.balloonClick = balloonClick ?? show;
         nint extracted = 0;
         string? exe = Environment.ProcessPath;
         if (!string.IsNullOrEmpty(exe) && ExtractIconExW(exe, 0, 0, out extracted, 1) > 0 && extracted != 0)
@@ -51,14 +52,22 @@ internal sealed class TrayIcon : IDisposable
         else source.Dispatcher.BeginInvoke(show);
     }
 
-    internal bool ShowBackgroundTip()
+    internal bool ShowBackgroundTip() =>
+        ShowNotification("HyperADE", "HyperADE 已转入后台运行。点击系统托盘图标可恢复窗口。");
+
+    internal bool ShowNotification(string title, string info, bool isError = false)
     {
         if (!Available) return false;
+        string safeTitle = string.IsNullOrWhiteSpace(title) ? "HyperADE" : title.Trim();
+        if (safeTitle.Length > 60) safeTitle = safeTitle[..60];
+        string safeInfo = (info ?? "").Trim();
+        if (safeInfo.Length > 240) safeInfo = safeInfo[..240];
+        if (safeInfo.Length == 0) safeInfo = safeTitle;
         var tip = data;
         tip.Flags = 0x10; // NIF_INFO
-        tip.InfoTitle = "HyperADE";
-        tip.Info = "HyperADE 已转入后台运行。点击系统托盘图标可恢复窗口。";
-        tip.InfoFlags = 1; // NIIF_INFO
+        tip.InfoTitle = safeTitle;
+        tip.Info = safeInfo;
+        tip.InfoFlags = isError ? 3 : 1; // NIIF_ERROR : NIIF_INFO
         return ShellNotify(Modify, ref tip);
     }
 
@@ -73,6 +82,9 @@ internal sealed class TrayIcon : IDisposable
             case 0x401: // NIN_KEYSELECT
             case 0x203: // WM_LBUTTONDBLCLK
                 source.Dispatcher.BeginInvoke(show);
+                break;
+            case 0x405: // NIN_BALLOONUSERCLICK
+                source.Dispatcher.BeginInvoke(balloonClick);
                 break;
             case 0x007B: // WM_CONTEXTMENU
                 if (GetCursorPos(out var cursor)) OpenMenu(hwnd, cursor.X, cursor.Y);

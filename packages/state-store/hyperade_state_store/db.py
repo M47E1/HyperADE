@@ -326,6 +326,9 @@ _MIGRATIONS = (
             WHEN 'auto_edit' THEN 'workspace_auto' WHEN 'full_access' THEN 'full_access'
             ELSE 'default' END""",
     ),
+    (
+        "ALTER TABLE automations ADD COLUMN schedule_json TEXT",
+    ),
 )
 
 

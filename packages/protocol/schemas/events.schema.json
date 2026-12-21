@@ -38,7 +38,8 @@
         "inbox.updated",
         "room.updated",
         "room.paused",
-        "turn.stopped"
+        "turn.stopped",
+        "automation.run_finished"
       ]
     },
     "thread_id": {"type": "string", "minLength": 1},
@@ -46,7 +47,7 @@
   },
   "if": {
     "properties": {
-      "type": {"enum": ["heartbeat", "mesh.updated", "mesh.peer_paired", "system.update_available", "system.update_progress", "drop.clip_added", "drop.outbox_updated", "extensions.updated", "approval.external", "inbox.updated", "room.updated", "room.paused"]}
+      "type": {"enum": ["heartbeat", "mesh.updated", "mesh.peer_paired", "system.update_available", "system.update_progress", "drop.clip_added", "drop.outbox_updated", "extensions.updated", "approval.external", "inbox.updated", "room.updated", "room.paused", "automation.run_finished"]}
     }
   },
   "else": {"required": ["thread_id"]},
@@ -72,6 +73,16 @@
       "room_id": {"type": "string", "pattern": "^[a-z0-9_-]+$"},
       "seat_id": {"type": "string", "pattern": "^[a-z0-9_-]+$"},
       "epoch": {"type": "integer", "minimum": 1}
+    }}}}
+  }, {
+    "if": {"properties": {"type": {"const": "automation.run_finished"}}},
+    "then": {"properties": {"payload": {"properties": {
+      "auto_id": {"$ref": "#/$defs/name"},
+      "auto_name": {"type": "string"},
+      "run_id": {"$ref": "#/$defs/name"},
+      "status": {"type": "string", "enum": ["ok", "failed", "timeout"]},
+      "target_kind": {"type": "string", "enum": ["thread", "room"]},
+      "notify_desktop": {"type": "boolean"}
     }}}}
   }],
   "$defs": {

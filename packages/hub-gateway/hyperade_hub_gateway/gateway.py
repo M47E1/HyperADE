@@ -663,7 +663,8 @@ class Gateway(SetupOnboarding):
                     (node_id IN ('hub','system') AND adapter_id IS 'system' AND type='mesh.updated')
                     OR (node_id='hub' AND adapter_id IS 'system' AND type IN (
                         'mesh.peer_paired','system.update_available','system.update_progress',
-                        'drop.clip_added','extensions.updated','inbox.updated','room.updated','room.paused'))
+                        'drop.clip_added','extensions.updated','inbox.updated','room.updated','room.paused',
+                        'automation.run_finished'))
                     OR (node_id='hub' AND adapter_id IS 'mcp' AND type='approval.external')))
                 UNION SELECT node_id, node_generation FROM tasks WHERE revoked=0"""):
             if not gen or gen != ssh_ids.get(node_id):

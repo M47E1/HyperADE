@@ -335,7 +335,7 @@ class V1CompatibilityTests(unittest.TestCase):
     def test_event_thread_requirement_and_payload_extensions(self):
         optional = """heartbeat mesh.updated mesh.peer_paired system.update_available system.update_progress
                       drop.clip_added drop.outbox_updated extensions.updated approval.external inbox.updated
-                      room.updated room.paused""".split()
+                      room.updated room.paused automation.run_finished""".split()
         required = """thread.updated turn.started turn.delta turn.approval_required turn.artifact turn.completed
                       turn.failed turn.block turn.metrics turn.checkpoint turn.stopped""".split()
         self.assertCountEqual(self.schemas["events"]["properties"]["type"]["enum"], optional + required)
@@ -344,6 +344,8 @@ class V1CompatibilityTests(unittest.TestCase):
             "inbox.updated": dict(pending_count=2),
             "room.updated": dict(room_id="r", seat_id="s", epoch=1),
             "room.paused": dict(room_id="r", epoch=2),
+            "automation.run_finished": dict(auto_id="a-1", auto_name="Daily", run_id="r-1",
+                                            status="ok", target_kind="room", notify_desktop=True),
         }
         for kind in optional + required:
             with self.subTest(event=kind):
@@ -380,6 +382,9 @@ class V1CompatibilityTests(unittest.TestCase):
             ("events", "$", dict(EVENT, ts="2023-02-29T12:00:00Z")),
             ("events", "$", dict(EVENT, type="inbox.updated", payload={"pending_count": -1})),
             ("events", "$", dict(EVENT, type="room.paused", payload={"epoch": False})),
+            ("events", "$", dict(EVENT, type="automation.run_finished", payload={"status": "running"})),
+            ("events", "$", dict(EVENT, type="automation.run_finished", payload={"notify_desktop": 1})),
+            ("events", "$", dict(EVENT, type="automation.run_finished", payload={"target_kind": "other"})),
             ("events", "$", dict(BLOCK_EVENT, type="turn.checkpoint", payload={"seq": 0})),
             ("events", "$", dict(BLOCK_EVENT, payload=dict(UPSERT, future=True))),
             ("events", "$", dict(BLOCK_EVENT, payload=dict(UPSERT, block=TEXT))),
