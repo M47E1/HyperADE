@@ -1,5 +1,31 @@
 # Changelog
 
+## [1.3.0] — 2026-12-22
+
+#### Project Edge & permanent UI signatures
+
+- **Chamfer craft & UI signatures.** Unified chamfer geometry and `1px` top-light closed micro-bevel craft across the main workspace, modals and extension panels, with mirrored top-bar chamfers and zero left accent borders site-wide.
+- **Minimal top bar & watermark.** Kept the top bar minimal (`🔍 Start`, three permanent `v8` `-14°` skewed theme swatches, and `⚙`) alongside a permanent bottom-right `Hyper ADE · v1.3.0` corner watermark that auto-deduplicates where local footers show the version.
+
+#### `🔍 Start` command hub, onboarding & Swarm naming
+
+- **`🔍 Start` command hub.** Consolidated quick actions, device/compute connection, theme/sprite toggles and bottom-anchored global search into `🔍 Start`, hiding quick cards while typing a query.
+- **Onboarding & Swarm naming.** Streamlined first-run onboarding to 3 screens × 2 items, and renamed multi-agent room navigation to `Swarm (Beta)` / `蜂群（测试中）` (`Swarm` / `蜂群` on mobile).
+
+#### Daily Automation Console (SQLite schema v17)
+
+- **Fixed-time schedules.** Lossless SQLite migration to schema v17 adding `automations.schedule_json`, paired with visual zero-JSON cascading forms supporting daily, every-N-days and weekday fixed-time schedules (default `09:00`), late-boot same-day catch-up and same-evening creation misfire protection.
+- **Manual runs & native alerts.** Added `POST /api/automations/{id}/run` one-click manual test runs, sanitized `automation.run_finished` SSE events, Windows native tray balloon notifications with route navigation on click, and mobile notification unlock gated on phone connectivity.
+
+#### Unified File & Text Drop (`Unified Drop`)
+
+- **Unified Drop bay.** Merged resumable chunked file uploads, page-level `Ctrl+V` smart paste (guarded when dialogs are open) and an inline quick-text compose bar (auto-converting payloads over 64 KiB into `.txt` uploads) into one drop bay, with unified file and text history and search.
+
+#### Settings Center, silent auto-update, proxy SSOT & adapters
+
+- **Settings & silent auto-update.** Redesigned Settings Center with Codex/iOS-style single-column grouped rows, live bilingual search filtering and an in-app UTF-8 license modal; enabled background silent update checks and preparation by default.
+- **Proxy SSOT, Windows git & adapters.** Unified safe system proxy resolution in `hyperade_notify.proxy` (bypassing slow stdlib reverse-DNS `proxy_bypass`), fixed Windows `git status` spawning with `stdin=DEVNULL` and `CREATE_NO_WINDOW`, passed through real stream token usage and refined 429 quota classification in adapters, and updated `info-feed` chamfer geometry and module registry hashes.
+
 ## [1.2.0] — 2026-12-21
 
 #### Project Beacon

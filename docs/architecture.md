@@ -40,7 +40,7 @@ flowchart LR
 
 ## Route reference
 
-[v1.2.0](../CHANGELOG.md#120--2026-12-21) retained SQLite schema v16; v1.3 adds SQLite schema v17 (`automations.schedule_json`). Product milestones, SQLite schema versions and the Node protocol version are independent. The [v0.6.1 smoke checklist](smoke-checklist.md) covers only part of the surface below.
+[v1.3.0](../CHANGELOG.md#130--2026-12-22) upgrades SQLite schema from v16 to v17 (`automations.schedule_json`). Product milestones, SQLite schema versions and the Node protocol version are independent. The [v0.6.1 smoke checklist](smoke-checklist.md) covers only part of the surface below.
 
 | Surface | Routes and scope |
 | --- | --- |
