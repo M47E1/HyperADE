@@ -142,6 +142,15 @@ test('Cloudflare, Notify, and SSH prompt builders are environment-aware and pres
   assert.match(sshPrompt, /2222/);
   assert.match(sshPrompt, /Python 3\.10/);
   assert.match(sshPrompt, /"host":"gpu\.lab"/);
+
+  // Inputs containing quotes/backslashes produce valid JSON examples via JSON.stringify.
+  const cfEscaped = ar.buildCloudflareAgentPrompt({ localPort: 18091, hostname: 'bad"host\\x' });
+  assert.equal(ar.parseAgentConfigJson(cfEscaped)?.public_hostname, 'bad"host\\x');
+  const sshEscaped = ar.buildSshAgentPrompt({ host: 'h"1\\b', user: 'u"2', port: 2200 });
+  assert.deepEqual(
+    { host: ar.parseAgentConfigJson(sshEscaped)?.host, user: ar.parseAgentConfigJson(sshEscaped)?.user },
+    { host: 'h"1\\b', user: 'u"2' },
+  );
 });
 
 test('Cloudflare, Notify, and SSH JSON parsers validate types, port bounds, and aliases strictly', () => {

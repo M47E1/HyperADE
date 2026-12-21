@@ -104,6 +104,15 @@ test('cooldown tracks expiry, notifies listeners, persists auto-switch, picks he
     assert.equal(cooldown.isRateLimitError(ok), false, String(ok));
   }
 
+  // extractRetryAtMs handles retry_at (seconds), retry_after_s, nested ApiError.data, and ignores past/invalid values
+  assert.equal(cooldown.extractRetryAtMs({ retry_at: (now + 45_000) / 1000 }, now), now + 45_000);
+  assert.equal(cooldown.extractRetryAtMs({ retry_at: (now - 5_000) / 1000, retry_after_s: 30 }, now), undefined);
+  assert.equal(cooldown.extractRetryAtMs({ retry_after_s: 90 }, now), now + 90_000);
+  assert.equal(cooldown.extractRetryAtMs({ data: { retry_after_s: 120 } }, now), now + 120_000);
+  assert.equal(cooldown.extractRetryAtMs({ data: { retry_at: (now + 60_000) / 1000 } }, now), now + 60_000);
+  assert.equal(cooldown.extractRetryAtMs({ retry_after_s: 0 }, now), undefined);
+  assert.equal(cooldown.extractRetryAtMs(null, now), undefined);
+
   // localStorage auto-switch toggle
   assert.equal(cooldown.getAutoSwitchOn429(), false);
   cooldown.setAutoSwitchOn429(true);
@@ -428,6 +437,41 @@ test('CommanderView declutters header & sidebar, unblocks non-Git send, adds sel
   assert.match(cmd, /t\('cmdRateRelayBtn'/);
   assert.match(cmd, /t\('cmdRateAutoSwitch'\)/);
   assert.match(cmd, /class="cmd-relay-banner"/);
+  assert.match(cmd, /extractRetryAtMs\(error\)/);
+  assert.match(cmd, /markAdapterCooldown\(target\.node, target\.adapter, live\.retryAtMs\)/);
+  assert.match(cmd, /pendingRelayRef\.current = undefined/);
+  assert.match(cmd, /workspaceList === undefined/);
   assert.match(opsCss, /\.cmd-rate-card\s*\{/);
   assert.doesNotMatch(opsCss, /border-(?:left|inline-start)\s*:/i);
+});
+
+test('state.ts turn.failed propagates retry_at and retry_after_s to adapter cooldown', async ctx => {
+  setupGlobals(ctx);
+  cooldown.resetCooldowns();
+  ctx.after(() => cooldown.resetCooldowns());
+
+  const stateMod = await import(await moduleUrl('state.ts', {
+    './api': apiUrl,
+    './types': typesUrl,
+    './cooldown': cooldownUrl,
+  }, src => src + '\nexport { applyEvent, applyMesh };'));
+
+  stateMod.applyMesh({
+    demo: false,
+    self: { id: 'desk', name: 'Desk', adapters: [{ id: 'codex', online: true }] },
+    nodes: [{ id: 'desk', name: 'Desk', online: true, adapters: [{ id: 'codex', online: true }] }],
+  });
+
+  const target = { node: 'desk', adapter: 'codex' };
+  const key = stateMod.threadKey(target, 't-429');
+  const retryAtSec = Math.floor(Date.now() / 1000) + 180;
+  stateMod.applyEvent({
+    seq: 1, ts: new Date().toISOString(), node_id: 'desk', adapter_id: 'codex', thread_id: 't-429',
+    type: 'turn.failed',
+    payload: { code: 'rate_limited', error: 'HTTP 429', retry_after_s: 180, retry_at: retryAtSec },
+  }, false, target, 't-429', key);
+
+  const live = stateMod.getThreadState(stateMod.getState(), key);
+  assert.equal(live.retryAtMs, retryAtSec * 1000);
+  assert.equal(cooldown.getAdapterCooldown('desk', 'codex')?.until, retryAtSec * 1000);
 });

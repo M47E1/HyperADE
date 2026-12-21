@@ -337,7 +337,7 @@ test('Commander offers a friendly rate-limit relay card on quota errors with the
     "const live={error,detail:{quota_hint,title:'Title',messages:[]}}, target={node:'desk',adapter:'codex'}, busy=false;",
     "const node={id:'desk',online,adapters:[{id:'codex',online:true},{id:'other',online:false},{id:'opencode',online:true}]}, offlineHint='offline';",
     "const label='Codex', activeWorkspaceId='w', activeWorkspaceName='Workspace', selection={workspace:'w'}, listedThread=null, primaryTargetKey='k';",
-    "const earlier=[], rows=[], draft='', activeRateHit=undefined, autoSwitch429=false, relayedThreads={}, workspaceList=[], activeWorkspace=undefined;",
+    "const earlier=[], rows=[], draft='', activeRateHit=undefined, autoSwitch429=false, relayedThreads={}, workspaceList=[], workspaceError='', activeWorkspace=undefined, matchWorkspace=()=>undefined;",
     "const pendingRelayRef={}, lastPromptRef={}, X='i', useMemo=fn=>fn(), useEffect=()=>{}, toggleAutoSwitch429=()=>{}, setRateLimitHit=()=>{}, setActionError=()=>{}, setShowChat=()=>{};",
     "const selectCommander=onSelect, onOpenHandoff=()=>{}, targetFresh=true, blocked=false, readiness='', unbound=false, hint='', uploading=false, setDraft=()=>{}, sendPrompt=()=>{};",
     "const threadKey=(t,id)=>t.node+':'+t.adapter+':'+id, getState=()=>({selection:{}});",

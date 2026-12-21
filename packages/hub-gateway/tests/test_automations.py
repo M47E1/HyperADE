@@ -1920,8 +1920,124 @@ class AutomationTests(unittest.TestCase):
         self.api("POST", ROOT + "/brief", {}, status=405)
         self.api("DELETE", ROOT + "/brief", status=405)
         self.api("GET", ROOT + "/brief", auth=False, status=401)
+        # Bearer/scoped token must stay blocked even on loopback owner requests.
+        for auth in (True, False):
+            self.api("GET", ROOT + "/brief", headers={"Authorization": "Bearer scoped"}, auth=auth, status=403)
+        # Tunnel access: unauthenticated -> 401; authenticated owner GET -> 200; Bearer & writes -> 403.
         server, remote = self.tunnel()
+        self.api("GET", ROOT + "/brief", server=server, auth=False, headers={"Host": remote["Host"]}, status=401)
+        self.api("GET", ROOT + "/brief", server=server, auth=False,
+                 headers=remote | {"Cf-Access-Jwt-Assertion": "wrong"}, status=401)
+        tunnel_brief = self.api("GET", ROOT + "/brief?hours=24", server=server, auth=False, headers=remote, status=200)
+        self.assertEqual(tunnel_brief["rules_count"], 2)
+        self.assertEqual([r["run_id"] for r in tunnel_brief["runs"]], ["new-2", "new-1"])
+        self.api("GET", ROOT + "/brief", server=server, auth=False,
+                 headers=remote | {"Authorization": "Bearer scoped"}, status=403)
+        self.api("POST", ROOT + "/brief", {}, server=server, auth=False, headers=remote, status=403)
+        self.api("DELETE", ROOT + "/brief", server=server, auth=False, headers=remote, status=403)
+        # Demo mode blocks brief on both loopback and authenticated tunnel.
+        self.hub.toggle_demo(True)
+        self.api("GET", ROOT + "/brief", status=403)
         self.api("GET", ROOT + "/brief", server=server, auth=False, headers=remote, status=403)
+
+    def test_thread_id_only_rule_429_fallback_without_workspace_preserves_rate_limited(self):
+        ws = self.root / "ws-no-ws"
+        ws.mkdir()
+        primary = _make_adapter("local", "codex", ws)
+        backup = _make_adapter("local", "claude-code", ws)
+        orig_primary_ws, orig_backup_ws = primary.list_workspaces, backup.list_workspaces
+        primary.list_workspaces = Mock(return_value=[])
+        backup.list_workspaces = Mock(return_value=[])
+        primary.get_thread.return_value = {
+            "id": "th-only-1", "title": "Thread Only", "workspace_id": None, "running": False, "messages": [],
+        }
+
+        def fail_429(req):
+            raise AdapterError(429, "rate_limited", "Primary quota exhausted")
+
+        primary.start_turn.side_effect = fail_429
+        app = NodeApp("local", data_dir=self.root / "node-fb-nows", private_seed=os.urandom(32), embedded=True,
+                      drop_enabled=False, adapters={"codex": primary, "claude-code": backup}, auto_probe=False)
+        self.start(EmbeddedNode(app))
+        self.hub.automations.stop()
+
+        # Direct _thread_target defensive guard: missing both workspace_id and thread_id -> 400 (not KeyError).
+        with self.assertRaises(AdapterError) as missing:
+            self.hub.automations._thread_target({"node_id": "local", "adapter_id": "codex"})
+        self.assertEqual((missing.exception.status, missing.exception.code), (400, "workspace_required"))
+
+        self.create(
+            id="fb-tid-only", trigger_kind="interval", interval_s=None, webhook_mode=None, secret=None,
+            target_kind="thread",
+            target={"node_id": "local", "adapter_id": "codex", "thread_id": "th-only-1"},
+            schedule={"mode": "daily", "time": "09:00", "fallback_on_429": True},
+            timeout_s=60,
+        )
+        # Dispatch-time 429 on thread_id-only rule without workspace_id skips fallback and preserves rate_limited.
+        self.api("POST", ROOT + "/fb-tid-only/run", {}, status=202)
+        self.wait_for(lambda: self.api("GET", ROOT + "/fb-tid-only/runs")["runs"][0]["status"] != "running")
+        row1 = self.api("GET", ROOT + "/fb-tid-only/runs")["runs"][0]
+        self.assertEqual(row1["status"], "failed")
+        self.assertEqual(row1["digest"]["error_code"], "rate_limited")
+        self.assertNotIn("fallback_from", row1["digest"])
+        self.assertEqual(len(backup._captured), 0)
+
+        # Execution-time 429 on thread_id-only rule without workspace_id skips fallback in tick() too.
+        primary.start_turn.side_effect = _make_adapter("local", "codex", ws).start_turn.side_effect
+        res2 = self.api("POST", ROOT + "/fb-tid-only/run", {}, status=202)
+        self.wait_for(lambda: self.hub.automations._running.get(res2["run_id"])
+                      and self.hub.automations._running[res2["run_id"]].task is not None)
+        bound_tid = self.hub.automations._running[res2["run_id"]].task.thread_id
+        self.hub._publish(dict(node_id="local", adapter_id="codex", thread_id=bound_tid,
+                               type="turn.failed", payload={"turn_id": "turn-1", "code": "rate_limited", "message": "HTTP 429"}),
+                          demo=False)
+        lock_states = []
+        orig_pick = self.hub.automations._pick_fallback_adapter
+
+        def spy_pick(primary_adapter, sched):
+            lock_states.append(self.hub.automations._lock.locked())
+            return orig_pick(primary_adapter, sched)
+
+        with patch.object(self.hub.automations, "_pick_fallback_adapter", side_effect=spy_pick):
+            self.tick()
+        self.assertEqual(lock_states, [False])
+        row2 = self.api("GET", ROOT + "/fb-tid-only/runs")["runs"][0]
+        self.assertEqual(row2["run_id"], res2["run_id"])
+        self.assertEqual(row2["status"], "failed")
+        self.assertEqual(row2["digest"]["error_code"], "rate_limited")
+        self.assertNotIn("fallback_from", row2["digest"])
+        self.assertEqual(len(backup._captured), 0)
+
+        # When the thread DOES resolve a non-git workspace_id, dispatch-time 429 resolves it and succeeds on backup.
+        primary.list_workspaces, backup.list_workspaces = orig_primary_ws, orig_backup_ws
+        primary.get_thread.return_value = {
+            "id": "th-only-1", "title": "Thread Only", "workspace_id": str(ws), "running": False, "messages": [],
+        }
+        primary.start_turn.side_effect = fail_429
+        backup.get_thread.return_value["messages"] = [{"role": "assistant", "text": "Resolved ws fallback ok"}]
+        res3 = self.api("POST", ROOT + "/fb-tid-only/run", {}, status=202)
+        self.wait_for(lambda: len(backup._captured) == 1)
+        self.assertEqual(backup._captured[0].workspace_id, str(ws))
+        self.assertIsNone(backup._captured[0].thread_id)
+        self.wait_for(lambda: self.hub.automations._running.get(res3["run_id"])
+                      and self.hub.automations._running[res3["run_id"]].task is not None)
+        self.hub._publish(dict(node_id="local", adapter_id="claude-code", thread_id="local-claude-code-rev-1",
+                               type="turn.completed", payload={"turn_id": "turn-1", "status": "completed"}), demo=False)
+        self.tick()
+        row3 = self.api("GET", ROOT + "/fb-tid-only/runs")["runs"][0]
+        self.assertEqual(row3["status"], "ok")
+        self.assertEqual(row3["digest"]["fallback_from"], "codex")
+        self.assertEqual(row3["digest"]["target_adapter"], "claude-code")
+
+    def test_excerpt_from_db_respects_turn_start_seq_for_messages_index(self):
+        with self.hub.store.transaction() as db:
+            db.execute("INSERT INTO search_threads(node_id, adapter_id, thread_id, title) VALUES ('local', 'codex', 'th-seq', 'T')")
+            st_id = db.execute("SELECT id FROM search_threads WHERE thread_id='th-seq'").fetchone()[0]
+            db.execute("INSERT INTO messages_index(thread, slot, body, seq) VALUES (?, 'reply:1', 'Previous turn reply', 10)", (st_id,))
+            turn = automations._Turn(task_id=1, turn_count=2, thread_id="th-seq", turn_id=None, start_seq=10)
+            self.assertIsNone(automations._excerpt_from_db(db, "local", "codex", "th-seq", turn))
+            db.execute("INSERT INTO messages_index(thread, slot, body, seq) VALUES (?, 'reply:2', 'Current turn reply', 15)", (st_id,))
+            self.assertEqual(automations._excerpt_from_db(db, "local", "codex", "th-seq", turn), "Current turn reply")
 
 
 class MemoryTests(unittest.TestCase):

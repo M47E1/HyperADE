@@ -778,7 +778,8 @@ class Handler(BaseHTTPRequestHandler):
                     self._drain_reject()
                     return self._deny(403, "forbidden")
                 return self._send(automations.handle_webhook(self, hub, webhook[1], tunnel=tunnel, epoch=epoch))
-            if management and (not loop or not self._primary_local(peer) or "Authorization" in self.headers):
+            is_brief_get = path == automations.BRIEF and self.command == "GET"
+            if management and ((not is_brief_get and (not loop or not self._primary_local(peer))) or "Authorization" in self.headers):
                 self._drain_reject()
                 return self._deny(403, "forbidden")
             access = access_exp = None

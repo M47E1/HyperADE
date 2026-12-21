@@ -3,7 +3,7 @@ import { lazy, memo, Suspense } from 'preact/compat';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { ApiError, errorText, post, segment } from '../api';
 import {
-  buildRelayPrompt, formatCooldownTime, getAdapterCooldown, getAutoSwitchOn429,
+  buildRelayPrompt, extractRetryAtMs, formatCooldownTime, getAdapterCooldown, getAutoSwitchOn429,
   isAdapterCooling, isRateLimitError, markAdapterCooldown, pickHealthyFallbackAdapter,
   setAutoSwitchOn429, subscribeCooldown,
 } from '../cooldown';
@@ -478,7 +478,10 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
   const [rateLimitHit, setRateLimitHit] = useState<{ targetKey: string; prompt: string; until: number }>();
   const activeRateHit = rateLimitHit?.targetKey === primaryTargetKey ? rateLimitHit : undefined;
   const [relayedThreads, setRelayedThreads] = useState<Record<string, string>>({});
-  const pendingRelayRef = useRef<{ node: string; adapter: string; workspace: string; prompt: string; toLabel: string; auto: boolean }>();
+  const pendingRelayRef = useRef<{
+    node: string; adapter: string; workspace: string; prompt: string; toLabel: string; auto: boolean;
+    fromNode: string; fromAdapter: string; fromThread: string; arrived?: boolean;
+  }>();
   const lastPromptRef = useRef<{ targetKey: string; prompt: string }>();
   useEffect(() => {
     if (!moreOpen || typeof window === 'undefined' || typeof document === 'undefined') return;
@@ -868,7 +871,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
       if (isCurrent()) {
         if (kind === 'send' && !demo && isRateLimitError(error)) {
           retryId.current = undefined;
-          const entry = markAdapterCooldown(target.node, target.adapter);
+          const entry = markAdapterCooldown(target.node, target.adapter, extractRetryAtMs(error));
           const fallback = pickHealthyFallbackAdapter(node, target.adapter);
           if (!meta?.isRelay && getAutoSwitchOn429() && fallback) {
             startRelay(fallback, true, meta?.prompt ?? draft);
@@ -1573,9 +1576,12 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
       onUpdatePane(currentExtra.paneId, {
         nodeId: dest.node, adapterId: dest.adapter, threadId: next, workspaceId: ws, raceMeta: undefined,
       });
-    } else if (dest.node !== target.node || dest.adapter !== target.adapter) {
-      selectCommander({ ...dest, workspace: ws, thread: next });
-    } else choose(next, ws);
+    } else {
+      pendingRelayRef.current = undefined;
+      if (dest.node !== target.node || dest.adapter !== target.adapter) {
+        selectCommander({ ...dest, workspace: ws, thread: next });
+      } else choose(next, ws);
+    }
   };
 
 
@@ -1633,13 +1639,14 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
   });
   const quota = live.detail?.quota_hint;
   const quotaError = !demo && !!thread && quota?.is_quota_error;
-  const liveRateLimited = !demo && Boolean((!running && quotaError) || (live.error && isRateLimitError(live.error)));
+  const liveRateLimited = !demo && Boolean((!running && quotaError) || (live.error && (isRateLimitError(live.error) || live.retryAtMs !== undefined)));
   useEffect(() => {
     if (!liveRateLimited) return;
-    if (!getAdapterCooldown(target.node, target.adapter)) {
-      markAdapterCooldown(target.node, target.adapter);
+    const existing = getAdapterCooldown(target.node, target.adapter);
+    if (!existing || (live.retryAtMs && live.retryAtMs > Date.now() && existing.until !== live.retryAtMs)) {
+      markAdapterCooldown(target.node, target.adapter, live.retryAtMs);
     }
-  }, [liveRateLimited, target.node, target.adapter]);
+  }, [liveRateLimited, live.retryAtMs, target.node, target.adapter]);
   const suggestions = quotaError ? quota.suggested_adapters : [];
   const quotaFallbackAdapter = node.online !== false
     ? suggestions.find(id => node.adapters.some(a => a.id === id && a.online !== false))
@@ -1678,6 +1685,9 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
       prompt: relayPrompt,
       toLabel,
       auto,
+      fromNode: target.node,
+      fromAdapter: target.adapter,
+      fromThread: thread,
     };
     setRateLimitHit(undefined);
     setActionError('');
@@ -1687,8 +1697,39 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
 
   useEffect(() => {
     const pending = pendingRelayRef.current;
-    if (!pending || !targetFresh || demo) return;
-    if (pending.node !== target.node || pending.adapter !== target.adapter || thread) return;
+    if (!pending) return;
+    if (demo) { pendingRelayRef.current = undefined; return; }
+    const atDest = pending.node === target.node && pending.adapter === target.adapter && !thread;
+    if (!atDest) {
+      const atOrigin = pending.fromNode === target.node && pending.fromAdapter === target.adapter && pending.fromThread === thread;
+      if (pending.arrived || !atOrigin) pendingRelayRef.current = undefined;
+      return;
+    }
+    pending.arrived = true;
+    if (!targetFresh) return;
+    if (pending.workspace) {
+      if (workspaceList === undefined) {
+        if (!workspaceError) return;
+        pending.workspace = '';
+        if (selection.workspace) {
+          selectCommander({ node: pending.node, adapter: pending.adapter, workspace: '', thread: '' });
+          return;
+        }
+      } else {
+        const matched = matchWorkspace(pending.workspace);
+        if (!matched) {
+          pending.workspace = '';
+          if (selection.workspace) {
+            selectCommander({ node: pending.node, adapter: pending.adapter, workspace: '', thread: '' });
+            return;
+          }
+        } else if (matched.id !== selection.workspace) {
+          pending.workspace = matched.id;
+          selectCommander({ node: pending.node, adapter: pending.adapter, workspace: matched.id, thread: '' });
+          return;
+        }
+      }
+    }
     if (blocked || readiness || unbound || hint || uploading) return;
     pendingRelayRef.current = undefined;
     setDraft(pending.prompt);
@@ -1698,7 +1739,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
         setRelayedThreads(prev => ({ ...prev, [threadKey(pending, latest.thread)]: pending.toLabel }));
       }
     }, undefined, { isRelay: true, toLabel: pending.toLabel });
-  }, [targetFresh, demo, target.node, target.adapter, thread, blocked, readiness, unbound, hint, uploading]);
+  }, [targetFresh, demo, target.node, target.adapter, thread, selection.workspace, workspaceList, workspaceError, matchWorkspace, blocked, readiness, unbound, hint, uploading]);
 
   const rateLimitCard = showRateCard && <div class="cmd-rate-card" role="alert">
     <div class="cmd-rate-head">
@@ -1718,7 +1759,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
       </label>
     </div>
   </div>;
-  const threadAlert = live.error && !isRateLimitError(live.error) && <div class="cmd-alert">
+  const threadAlert = live.error && !isRateLimitError(live.error) && live.retryAtMs === undefined && <div class="cmd-alert">
     <span role="alert">{isOfflineError(live.error) ? offlineHint : live.error}</span>
   </div>;
   const globalSearchButton = <button type="button" class="war-mini-btn" style={{ display: 'inline-flex', flexShrink: 0 }}
@@ -2012,7 +2053,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
               : <label class="cmd-project">
                   <FolderKanban size={16}/><span>{t('existingProject')}</span>
                   <select aria-label={t('pickProject')} value={selection.workspace} disabled={Boolean(busy)}
-                    onChange={e => selectCommander({ ...target, workspace: e.currentTarget.value, thread: '' })}>
+                    onChange={e => { pendingRelayRef.current = undefined; selectCommander({ ...target, workspace: e.currentTarget.value, thread: '' }); }}>
                     <option value="">{workspaces.length ? t('defaultWorkspace') : t('noProjects')}</option>
                     {workspaces.map(w => <option key={w.id} value={w.id} title={w.path}>{w.path ? `${w.name} — ${w.path}` : w.name}</option>)}
                   </select>
@@ -2038,7 +2079,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
         <div class="cmd-dock">
           {invalidWorkspace && <div class="cmd-alert">
             <span role="alert">{t('cmdInvalidWorkspace')}</span>
-            <button type="button" class="cmd-quota-switch" onClick={() => selectCommander({ ...target, workspace: '', thread: '' })}>{t('cmdFallbackDefaultDir')}</button>
+            <button type="button" class="cmd-quota-switch" onClick={() => { pendingRelayRef.current = undefined; selectCommander({ ...target, workspace: '', thread: '' }); }}>{t('cmdFallbackDefaultDir')}</button>
           </div>}
           {unbound && <div class="row wrap">
             <span role="alert">{t('cmdUnbound')}</span>
@@ -2048,7 +2089,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
               {workspaces.map(w => <option key={w.id} value={w.id} title={w.path}>{w.path ? `${w.name} — ${w.path}` : w.name}</option>)}
             </select>
             {capabilities.workspaces && <button type="button" disabled={blocked} onClick={() => openProject(true)}>+ {t('newProject')}</button>}
-            <button type="button" onClick={() => selectCommander({ ...target, workspace: '', thread: '' })}>{t('cmdFallbackDefaultDir')}</button>
+            <button type="button" onClick={() => { pendingRelayRef.current = undefined; selectCommander({ ...target, workspace: '', thread: '' }); }}>{t('cmdFallbackDefaultDir')}</button>
           </div>}
           {exportFile && <div class="cmd-alert" role="status">{t('cmdExportReady', { file: exportFile })}</div>}
           {treeNotice && <div class="cmd-alert">

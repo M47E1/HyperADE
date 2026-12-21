@@ -1,6 +1,7 @@
 import { t } from './i18n';
 import { lazyRecovery, useSyncExternalStore } from './kit';
 import { apiFetch, controlTurn, errorText, frameEvents, readExtensions, readMesh, readTheme, readThread, toggleDemo, watchEvents } from './api';
+import { extractRetryAtMs, isRateLimitError, markAdapterCooldown } from './cooldown';
 import { loadFleetSeats, pickFleetSeat, reconcileFleetSeats, saveFleetSeats, swapFleetSeatsState, togglePinSeatState } from './fleetSeats';
 import { hasAvailableAgents, isAvailableAgent } from './onboarding';
 import type { FleetSeatsState } from './fleetSeats';
@@ -35,6 +36,7 @@ export interface LiveThread {
   prompt?: string;
   request?: string;
   error?: string;
+  retryAtMs?: number;
   messages: StreamMessage[];
   blocks?: ContentBlock[];
   metrics?: TurnMeta;
@@ -49,7 +51,7 @@ export function visibleMessages(history: Message[] | undefined, prompt: string |
   return mergeText(history?.filter(row => row.text.trim()), prompt, messages);
 }
 
-const emptyTurn = { messages: [], blocks: undefined, metrics: undefined, checkpoint: undefined, error: '' };
+const emptyTurn = { messages: [], blocks: undefined, metrics: undefined, checkpoint: undefined, error: '', retryAtMs: undefined };
 const resetTurn = { ...emptyTurn, turn: undefined, prompt: undefined, request: undefined };
 const blankThread: LiveThread = { version: 0, revision: 0, ...emptyTurn, approvals: [], dismissed: [], artifacts: [] };
 export interface Selection { node: string; adapter: AdapterId | ''; workspace: string; thread: string; intent?: 'new' | 'diff' | 'chat' }
@@ -701,6 +703,10 @@ function applyEvent(event: AgentEvent, replay: boolean, target: AgentTarget, id:
       setRunning(next, false);
       next.approvals = [];
       next.error = type === 'turn.completed' ? '' : statusError(p);
+      next.retryAtMs = type === 'turn.failed' ? extractRetryAtMs(p) : undefined;
+      if (!replay && !current.demo && type === 'turn.failed' && isRateLimitError({ code: p.code, message: next.error })) {
+        markAdapterCooldown(target.node, target.adapter, next.retryAtMs);
+      }
       if (isText(p.text) && p.text && next.messages.length <= 1) next.messages = [{ id: next.messages[0]?.id ?? 'stream', text: p.text }];
       next.revision++;
       refreshList = true;

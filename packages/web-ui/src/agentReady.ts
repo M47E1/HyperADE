@@ -244,7 +244,14 @@ export function buildCloudflareAgentPrompt(opts: {
     '3. Guide me step by step (or verify the values). Once ready, reply with ONLY the standard JSON below so I can paste it straight into HyperADE:',
     '',
     '```json',
-    `{"public_hostname":"${hostname || 'mobile.example.com'}","local_port":${port},"team_domain":"your-team.cloudflareaccess.com","aud":"your-application-aud","tunnel_token":"your-tunnel-token","allowed_email":"you@example.com"}`,
+    JSON.stringify({
+      public_hostname: hostname || 'mobile.example.com',
+      local_port: port,
+      team_domain: 'your-team.cloudflareaccess.com',
+      aud: 'your-application-aud',
+      tunnel_token: 'your-tunnel-token',
+      allowed_email: 'you@example.com',
+    }),
     '```',
   );
   return lines.join('\n');
@@ -447,7 +454,12 @@ export function buildSshAgentPrompt(opts: {
     '4. Once verified, reply with ONLY the standard JSON below so I can paste it straight into HyperADE:',
     '',
     '```json',
-    `{"host":"${host || 'dev-box'}","port":${port},"user":"${user || ''}","name":"${host || 'Lab Host'}"}`,
+    JSON.stringify({
+      host: host || 'dev-box',
+      port,
+      user: user || '',
+      name: host || 'Lab Host',
+    }),
     '```',
   ].join('\n');
 }

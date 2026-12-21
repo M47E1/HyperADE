@@ -478,9 +478,9 @@ def _excerpt_from_db(db, node_id, adapter_id, thread_id, turn=None):
     idx = db.execute("""SELECT m.body FROM messages_index m
                         JOIN search_threads st ON st.id=m.thread
                         WHERE st.node_id=? AND st.adapter_id=? AND st.thread_id=?
-                          AND m.slot LIKE 'reply:%'
+                          AND m.slot LIKE 'reply:%' AND m.seq > ?
                         ORDER BY m.seq DESC, m.id DESC LIMIT 1""",
-                     (node_id, adapter_id, thread_id)).fetchone()
+                     (node_id, adapter_id, thread_id, start_seq)).fetchone()
     return _clean_excerpt(idx["body"]) if idx else None
 
 
@@ -984,15 +984,19 @@ class Automations:
         if node is None:
             raise _error(404, "target_unavailable")
         workspace = target.get("workspace_id")
-        if not workspace and isinstance(node, EmbeddedNode):
-            detail_path = path.removesuffix("/turns") + "/threads/" + quote(target["thread_id"], safe="")
-            _, detail = hub.read_agent(node_id, node, detail_path)
-            if not detail:
-                raise _error(404, "thread_not_found")
-            workspace = detail.get("workspace_id")
-            if not workspace and node.app.list_workspaces(adapter):
-                # Never let an adapter silently fall back to a default checkout.
-                raise _error(409, "workspace_required")
+        if not workspace:
+            tid = target.get("thread_id")
+            if not tid:
+                raise _error(400, "workspace_required")
+            if isinstance(node, EmbeddedNode):
+                detail_path = path.removesuffix("/turns") + "/threads/" + quote(tid, safe="")
+                _, detail = hub.read_agent(node_id, node, detail_path)
+                if not detail:
+                    raise _error(404, "thread_not_found")
+                workspace = detail.get("workspace_id")
+                if not workspace and node.app.list_workspaces(adapter):
+                    # Never let an adapter silently fall back to a default checkout.
+                    raise _error(409, "workspace_required")
         root, git = _workspace(node, workspace)
         if workspace and not root:
             raise _error(404, "workspace_not_found")
@@ -1018,6 +1022,21 @@ class Automations:
             if isinstance(meta, dict) and meta.get("online") is not False:
                 online.append(aid)
         return online
+
+    def _resolve_thread_workspace(self, target):
+        node_id, adapter, tid = target.get("node_id"), target.get("adapter_id"), target.get("thread_id")
+        if not (node_id and adapter and tid):
+            return None
+        try:
+            detail_path = f"/api/nodes/{node_id}/agents/{adapter}/threads/{quote(tid, safe='')}"
+            node, route = self.hub.route_node("GET", detail_path, "")
+            if node is None or not isinstance(node, EmbeddedNode):
+                return None
+            _, detail = self.hub.read_agent(node_id, node, route)
+            ws = detail.get("workspace_id") if isinstance(detail, dict) else None
+            return ws if isinstance(ws, str) and ws.strip() else None
+        except Exception:
+            return None
 
     def _pick_fallback_adapter(self, primary_adapter, sched):
         online = [aid for aid in self._local_online_adapters() if aid != primary_adapter]
@@ -1121,19 +1140,21 @@ class Automations:
                             primary = target.get("adapter_id")
                             fallback = self._pick_fallback_adapter(primary, schedule)
                             if fallback:
-                                fb_target = _fallback_target(target, fallback)
-                                with self._lock:
-                                    if self._running.get(run.run_id) is not run:
-                                        raise TimeoutError
-                                    run.fallback_used = True
-                                    run.fallback_from = primary
-                                    run.effective_adapter = fallback
-                                    run.task = None
-                                    run.projection = None
-                                    if run.worktree_task_id and not run.worktree_task_id.endswith("-fb"):
-                                        run.worktree_task_id = f"{run.worktree_task_id}-fb"
-                                self._thread(run, epoch, fb_target, prompt)
-                                return
+                                resolved_ws = target.get("workspace_id") or self._resolve_thread_workspace(target)
+                                fb_target = _fallback_target(target, fallback, resolved_workspace=resolved_ws)
+                                if fb_target.get("workspace_id") or fb_target.get("thread_id"):
+                                    with self._lock:
+                                        if self._running.get(run.run_id) is not run:
+                                            raise TimeoutError
+                                        run.fallback_used = True
+                                        run.fallback_from = primary
+                                        run.effective_adapter = fallback
+                                        run.task = None
+                                        run.projection = None
+                                        if run.worktree_task_id and not run.worktree_task_id.endswith("-fb"):
+                                            run.worktree_task_id = f"{run.worktree_task_id}-fb"
+                                    self._thread(run, epoch, fb_target, prompt)
+                                    return
                         raise
                 args = (target["room_id"], prompt, run.run_id)
                 self._begin_dispatch(run)
@@ -1573,7 +1594,7 @@ class Automations:
     def tick(self, epoch=None):
         if epoch is None:
             epoch = self.hub.mode_epoch()
-        finished, probe, fallbacks = [], [], []
+        finished, probe, fb_candidates, fallbacks = [], [], [], []
         with self.hub.write_scope(expected_epoch=epoch, allow_demo=False):
             with self._lock, self.hub.store.transaction() as db:
                 now = self.clock()
@@ -1592,21 +1613,12 @@ class Automations:
                                     turn_row = self._turn_row(db, run)
                                     target = decode_json(auto_row["target_json"])
                                     primary = (turn_row["adapter_id"] if turn_row else None) or run.effective_adapter or target.get("adapter_id")
-                                    fallback = self._pick_fallback_adapter(primary, sched)
-                                    if fallback:
-                                        resolved_ws = turn_row["workspace_id"] if turn_row else None
-                                        fb_target = _fallback_target(target, fallback, resolved_workspace=resolved_ws)
-                                        run.fallback_used = True
-                                        run.fallback_from = primary
-                                        run.effective_adapter = fallback
-                                        run.task = None
-                                        run.projection = None
-                                        run.dispatching = True
-                                        if run.worktree_task_id and not run.worktree_task_id.endswith("-fb"):
-                                            run.worktree_task_id = f"{run.worktree_task_id}-fb"
-                                        fallbacks.append((run, run.epoch if run.epoch is not None else epoch,
-                                                          fb_target, run.prompt, sched))
-                                        continue
+                                    resolved_ws = turn_row["workspace_id"] if turn_row else None
+                                    fb_candidates.append((
+                                        run, run.epoch if run.epoch is not None else epoch,
+                                        target, primary, resolved_ws, run.prompt, sched,
+                                    ))
+                                    continue
                             finished.append((run, status, "rate_limited" if is_quota else None))
                         else:
                             finished.append((run, status, None))
@@ -1631,6 +1643,32 @@ class Automations:
                     (now,),
                 ).fetchall()
                 due = [row["id"] for row in candidates if _is_due(row, now)]
+            for run, fb_epoch, target, primary, resolved_ws, fb_prompt, fb_sched in fb_candidates:
+                fallback = self._pick_fallback_adapter(primary, fb_sched)
+                fb_target = None
+                if fallback:
+                    ws = target.get("workspace_id") or resolved_ws or self._resolve_thread_workspace(target)
+                    candidate_target = _fallback_target(target, fallback, resolved_workspace=ws)
+                    if candidate_target.get("workspace_id") or candidate_target.get("thread_id"):
+                        fb_target = candidate_target
+                if not fb_target:
+                    finished.append((run, "failed", "rate_limited"))
+                    continue
+                with self._lock:
+                    if self._running.get(run.run_id) is not run or run.fallback_used:
+                        continue
+                    if self.clock() >= run.deadline:
+                        finished.append((run, "timeout", "timeout"))
+                        continue
+                    run.fallback_used = True
+                    run.fallback_from = primary
+                    run.effective_adapter = fallback
+                    run.task = None
+                    run.projection = None
+                    run.dispatching = True
+                    if run.worktree_task_id and not run.worktree_task_id.endswith("-fb"):
+                        run.worktree_task_id = f"{run.worktree_task_id}-fb"
+                    fallbacks.append((run, fb_epoch, fb_target, fb_prompt, fb_sched))
             for run in probe:
                 if self._probe_thread(run):
                     with self._lock:

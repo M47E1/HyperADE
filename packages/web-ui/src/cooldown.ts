@@ -110,6 +110,29 @@ const RATE_LIMIT_RE = new RegExp(
   'i',
 );
 
+export function extractRetryAtMs(source: unknown, now = Date.now()): number | undefined {
+  if (!source || typeof source !== 'object') return undefined;
+  const obj = source as Record<string, unknown>;
+  const nested = obj.data && typeof obj.data === 'object' ? obj.data as Record<string, unknown> : undefined;
+  const readNum = (key: string): number | undefined => {
+    for (const src of nested ? [obj, nested] : [obj]) {
+      const value = src[key];
+      if (typeof value === 'number' && Number.isFinite(value) && value > 0) return value;
+    }
+    return undefined;
+  };
+  const retryAt = readNum('retry_at');
+  if (retryAt !== undefined) {
+    const ms = retryAt > 1e12 ? retryAt : Math.round(retryAt * 1000);
+    return ms > now ? ms : undefined;
+  }
+  const retryAfterS = readNum('retry_after_s');
+  if (retryAfterS !== undefined) {
+    return Math.round(now + retryAfterS * 1000);
+  }
+  return undefined;
+}
+
 export function isRateLimitError(errOrText: unknown): boolean {
   if (errOrText == null) return false;
   if (typeof errOrText === 'string') return RATE_LIMIT_RE.test(errOrText);

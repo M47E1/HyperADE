@@ -22,7 +22,7 @@ export function errorText(error: unknown) {
   return error instanceof Error ? error.message : t('requestFailed');
 }
 
-type ErrorBody = { message?: unknown; error?: unknown; dirty_paths?: string[]; pre_restore_seq?: number };
+type ErrorBody = { message?: unknown; error?: unknown; dirty_paths?: string[]; pre_restore_seq?: number; retry_after_s?: unknown; retry_at?: unknown };
 export class ApiError extends Error {
   constructor(readonly status: number, readonly detail: string | undefined, readonly code?: unknown, readonly data?: ErrorBody) {
     super(detail ?? t('httpError', { status }));
