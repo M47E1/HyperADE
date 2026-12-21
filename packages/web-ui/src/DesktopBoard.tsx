@@ -14,6 +14,8 @@ import { AgentCard, MicroAgentCard } from './UnitCards';
 import { spriteFamily } from './types';
 import { themeAsset } from './uiCore';
 
+const nodeLabel = (node: TopologyNode, local: boolean) => !local && node.name.trim().toLowerCase() === 'local node'
+  ? node.name + ' · ' + (node.tailscale_ip || node.id) : node.name;
 function HardwareTag({ node }: { node: TopologyNode }) {
   const ttl = formatTtl(node.ephemeral?.expires_at);
   return <div class="device-telemetry">
@@ -33,7 +35,7 @@ function Device({ node, local, icon, widget, label, children }: {
     <span class={'device-icon' + (cloud ? ' is-cloud' : '')}>
       {src && failed !== src ? <img src={src} alt="" onError={() => setFailed(src)}/> : <Glyph size={24}/>}
     </span>
-    <div class="device-name"><small>{tag}</small><h2>{node.name}</h2>{children}</div>
+    <div class="device-name"><small>{tag}</small><h2>{nodeLabel(node, local)}</h2>{children}</div>
     {widget ?? <HardwareTag node={node}/>}
   </header>;
 }
@@ -105,6 +107,7 @@ export function DesktopBoard({ data, onPair, onQr, onColab, onCompute, onManage,
 
   const leftNode = data.fleetMode ? data.seatLeft : local;
   const rightNode = data.fleetMode ? data.seatRight : data.remotes[0];
+  const route = data.fleetMode && leftNode && rightNode && `${nodeLabel(leftNode, leftNode === local)} ⇄ ${nodeLabel(rightNode, rightNode === local)}`;
   const remoteHeaderExt = !data.demo ? extensionSlots(data.extensions, { kind: 'topology_header_widget', local: false }) : [];
   const remoteAfterExt = !data.demo ? extensionSlots(data.extensions, { kind: 'topology_node_card', local: false, position: 'after_agents' }) : [];
   const hasRemoteExt = remoteHeaderExt.length > 0 || remoteAfterExt.length > 0;
@@ -291,7 +294,7 @@ export function DesktopBoard({ data, onPair, onQr, onColab, onCompute, onManage,
           aria-pressed={isLeft || isRight}
           onClick={() => focusFleetNode(node.id)}>
           <i class={'f-dot' + (!online ? ' off' : cloud ? ' cloud' : '')}/>
-          <strong>{node.name}</strong>
+          <strong>{nodeLabel(node, node === local)}</strong>
           {isLeft && <span class="f-tag f-seat">{t('left')}</span>}
           {isRight && <span class="f-tag f-seat">{t('right')}</span>}
           <span class="f-tag">{tag}</span>
@@ -350,7 +353,7 @@ export function DesktopBoard({ data, onPair, onQr, onColab, onCompute, onManage,
               <div>
                 <small>{single ? t('coreTag') : data.fleetMode ? t('seatLink') : t('relay')}</small>
                 <b>{busy ? t('liveRoute') : single ? t('directReady') : data.meshOnline ? t('idleRoute') : t('waitLink')}</b>
-                <em>{data.fleetMode && leftNode && rightNode ? `${leftNode.name} ⇄ ${rightNode.name}` : t('nodesOnline', { online: data.online, total: data.nodes.length })}</em>
+                <em>{route || t('nodesOnline', { online: data.online, total: data.nodes.length })}</em>
               </div>
               <span className="chan-leds" aria-hidden="true"><i className={data.ready ? '' : 'off'}/><i className={data.meshOnline ? '' : 'off'}/><i className={busy ? '' : 'off'}/></span>
             </div>
@@ -358,13 +361,13 @@ export function DesktopBoard({ data, onPair, onQr, onColab, onCompute, onManage,
               {patchExtSlots.length > 0 ? <>
                 <ExtensionHost kind="patch_bay_item" extensions={data.extensions}/>
                 <a className="transit-node" href="#commander"><Terminal/><div><strong>{data.fleetMode ? t('cmdNodes', { count: data.nodes.length }) : t('commander')}</strong><small>{t('commanderTag')}</small></div><ArrowUpRight size={14}/></a>
-                <a className="transit-node" href="#drop"><Send/><div><strong>{t('drop')}</strong><small>{data.fleetMode && leftNode && rightNode ? `${leftNode.name} ⇄ ${rightNode.name}` : t('stream')}</small></div><ArrowUpRight size={14}/></a>
+                <a className="transit-node" href="#drop"><Send/><div><strong>{t('drop')}</strong><small>{route || t('stream')}</small></div><ArrowUpRight size={14}/></a>
               </> : <>
                 <button type="button" className="transit-node" disabled={pairDisabled} onClick={onPair}>
                   <Radio/><div><strong>{single ? t('addSecond') : t('discoveryHint')}</strong><small>{single ? t('channels') : t('pairTag')}</small></div><ArrowUpRight size={14}/>
                 </button>
                 <a className="transit-node" href="#commander"><Terminal/><div><strong>{data.fleetMode ? t('cmdNodes', { count: data.nodes.length }) : t('commander')}</strong><small>{t('commanderTag')}</small></div><ArrowUpRight size={14}/></a>
-                <a className="transit-node" href="#drop"><Send/><div><strong>{t('drop')}</strong><small>{single ? t('localDrop') : data.fleetMode && leftNode && rightNode ? `${leftNode.name} ⇄ ${rightNode.name}` : t('peerDrop')}</small></div><ArrowUpRight size={14}/></a>
+                <a className="transit-node" href="#drop"><Send/><div><strong>{t('drop')}</strong><small>{single ? t('localDrop') : route || t('peerDrop')}</small></div><ArrowUpRight size={14}/></a>
               </>}
             </div>
             <div className="module-foot">

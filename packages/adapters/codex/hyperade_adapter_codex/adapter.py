@@ -9,7 +9,7 @@ from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import Condition, Lock, Thread
-from time import monotonic
+from time import monotonic, sleep
 from typing import ClassVar
 from uuid import uuid4
 
@@ -163,6 +163,7 @@ class CodexAdapter:
         self._homes, self._rooms, self._room_threads = RoomHomes(), set(), OrderedDict()
         self.turn_items = {}
         self.pages, self.generation, self.workspace_ids = {}, 0, {}
+        self._last_pages = OrderedDict()
         roots = workspace_roots if workspace_roots is not None else os.environ.get("CODEX_WORKSPACE_ROOTS", "").split(os.pathsep)
         self.roots = tuple(os.path.abspath(p) for p in roots if p)
         self.thread_roots, self.model_cache = {}, None
@@ -196,6 +197,7 @@ class CodexAdapter:
                 connections = ()
                 if exe != self.exe:
                     connections = self._detach_connections()
+                    self._last_pages.clear()
                     self.model_cache = None
                     self._invalidate()
                 self.exe, self._explicit_exe = exe, value
@@ -366,23 +368,71 @@ class CodexAdapter:
     def list_threads(self, *, cursor=None, limit=40):
         if type(limit) is not int or limit < 1 or (cursor is not None and not isinstance(cursor, str)):
             raise AdapterError(400, "invalid_request", "Invalid pagination")
-        conn, key = self._connection(), (cursor, limit)
-        with self.state_lock:
-            cached = self.pages.get(key)
-            if cached and cached[0] > monotonic():
-                return deepcopy(cached[1])
-            generation = self.generation
-            rooms = {tid: self._listed(row) for tid, row in reversed(self._room_threads.items())}
-        rows, next_cursor = self._thread_page(conn, rooms, cursor, limit)
+        key, conn = (cursor, limit), None
+        for retry in (False, True):
+            if retry:
+                sleep(min(0.25, self.timeout * 0.05))
+            timeout = min(self.timeout, 8.0) if retry else self.timeout
+            deadline = monotonic() + timeout
+            try:
+                if not conn or not conn.alive:
+                    conn = self._connection(deadline=deadline)
+                with self.state_lock:
+                    cached = self.pages.get(key)
+                    if cached and cached[0] > monotonic():
+                        return deepcopy(cached[1])
+                    generation = self.generation
+                    rooms = {tid: self._listed(row) for tid, row in reversed(self._room_threads.items())}
+                rows, next_cursor = self._thread_page(conn, rooms, cursor, limit, timeout, deadline)
+                break
+            except AdapterError as exc:
+                if exc.code not in ("timed_out", "disconnected"):
+                    raise
+                if not retry:
+                    continue
+                with self.state_lock:
+                    # A submission may own the resident before turn/started arrives.
+                    retire = (exc.code == "timed_out" and conn is not None and conn is self.conn
+                              and not self.submit_lock.locked()
+                              and all(owner is not conn for owner, _ in self.active.values()))
+                    if retire:
+                        self.conn = None
+                    page = self._fallback_page(key)
+                if retire:
+                    conn.close()
+                if page is None:
+                    raise
+                return page
         with self.state_lock:
             page = {"threads": rows, "next_cursor": next_cursor, "has_more": next_cursor is not None}
+            if conn is self.conn and not self.closed:
+                self._last_pages[key] = (monotonic(), page)
+                self._last_pages.move_to_end(key)
+                if len(self._last_pages) > 64:
+                    self._last_pages.popitem(last=False)
             if generation == self.generation:
                 if len(self.pages) >= 64:
                     self.pages.pop(next(iter(self.pages)))
                 self.pages[key] = (monotonic() + 5, page)
             return deepcopy(page)
 
-    def _thread_page(self, conn, rooms, cursor, limit):
+    def _fallback_page(self, key):
+        # Called under state_lock. Cached membership is useful; stale liveness is not.
+        last = self._last_pages.get(key)
+        if self.closed or not last or monotonic() - last[0] > 300:
+            return None
+        page = deepcopy(last[1])
+        for index, row in enumerate(page["threads"]):
+            tid = row["id"]
+            if tid in self._room_threads:
+                page["threads"][index] = self._listed(self._room_threads[tid])
+            elif tid in self.active:
+                row["running"] = True
+            else:
+                row.pop("running", None)
+        return page
+
+    def _thread_page(self, conn, rooms, cursor, limit, timeout, deadline):
         # Private homes are invisible to thread/list. Page the newest Room summaries
         # first, then the resident's native cursors, excluding shadowed IDs throughout.
         rows = []
@@ -402,7 +452,8 @@ class CodexAdapter:
             seen.add(cursor)
             slots = limit - len(rows)
             result = conn.call("thread/list", {"sortKey": "updated_at", "sortDirection": "desc",
-                                              "limit": slots or limit, "cursor": cursor})
+                                              "limit": slots or limit, "cursor": cursor},
+                               keep_alive_on_timeout=True, timeout=timeout, deadline=deadline)
             native = [row for row in result["data"] if row["id"] not in rooms]
             if not slots and native:
                 # Look ahead past duplicate-only pages without consuming the next native row.

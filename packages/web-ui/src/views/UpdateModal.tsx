@@ -1,5 +1,6 @@
 import { t } from '../i18n';
-import { useEffect, useState } from 'preact/hooks';
+import { useEffect, useRef, useState } from 'preact/hooks';
+import { apiFetch, errorText } from '../api';
 import { native, post } from '../native';
 import { Modal, Notice } from '../ui';
 import './updateModal.css';
@@ -9,6 +10,7 @@ export interface UpdateCheck {
   current_version: string;
   latest_version: string | null;
   update_available: boolean;
+  timed_out?: boolean;
   deployment_mode: string;
   release_notes?: string;
   release_url?: string;
@@ -16,9 +18,44 @@ export interface UpdateCheck {
   asset: { name: string; size: number } | null;
 }
 
-export default function UpdateModal({ info, checking, error, recheck, close }: {
+export default function UpdateModal({ info: propInfo, checking: parentChecking, error, recheck, close }: {
   info?: UpdateCheck; checking: boolean; error: string; recheck: () => void; close: () => void;
 }) {
+  const [version, setVersion] = useState('');
+  const [localInfo, setLocalInfo] = useState<UpdateCheck>();
+  const [notice, setNotice] = useState('');
+  // undefined follows the parent; after cancelling, only local requests drive this modal.
+  const [local, setLocal] = useState<AbortController | null>();
+  const checking = local === undefined ? parentChecking : !!local;
+  const frozenInfo = useRef(propInfo);
+  if (local === undefined) frozenInfo.current = propInfo;
+  const info = localInfo ?? frozenInfo.current;
+  useEffect(() => {
+    if (info?.current_version) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    void apiFetch<{ version?: string }>('/api/health', { signal })
+      .then(data => { if (!signal.aborted && data.version) setVersion(data.version); }, () => {});
+    return () => controller.abort();
+  }, [info?.current_version]);
+
+  function stop(message: string) {
+    local?.abort();
+    setLocal(null);
+    setNotice(message);
+  }
+  useEffect(() => {
+    if (!checking) return;
+    const timer = setTimeout(() => stop(t('updateTimeout')), 10_000);
+    if (local) {
+      const { signal } = local;
+      void apiFetch<UpdateCheck>('/api/system/update/check?force=1', { signal }).then(result => {
+        if (!signal.aborted) { setLocalInfo(result); setLocal(null); }
+      }, err => { if (!signal.aborted) stop(errorText(err)); });
+    }
+    return () => { clearTimeout(timer); local?.abort(); };
+  }, [checking, local]);
+
   const statusText = { offline: t('githubOffline'), error: t('githubError'), rate_limited: t('rateLimited') };
   const [applying, setApplying] = useState(false);
   const [progress, setProgress] = useState('');
@@ -64,13 +101,14 @@ export default function UpdateModal({ info, checking, error, recheck, close }: {
   return <Modal title={t('checkUpdates')} close={close} busy={applying}>
     <div class="stack">
       <div class="update-versions">
-        <div class="update-tile"><small>{t('currentVersion')}</small><strong>{info?.current_version ?? '—'}</strong></div>
+        <div class="update-tile"><small>{t('currentVersion')}</small><strong>{info?.current_version || version || '—'}</strong></div>
         <div class="update-tile"><small>{t('latestVersion')}</small><strong>{info?.latest_version ?? '—'}</strong></div>
       </div>
-      {checking && <Notice>{t('checkingGit')}</Notice>}
-      {info?.status === 'ok' && !update && <Notice>{t('upToDate')}</Notice>}
-      {info && info.status !== 'ok' && <Notice>{statusText[info.status]}</Notice>}
-      {(error || issue) && <Notice error>{issue || error}</Notice>}
+      {checking ? <Notice>{t('checkingGit')}</Notice> : notice ? <Notice>{notice}</Notice> :
+        info?.timed_out ? <Notice>{t('updateTimeout')}</Notice> :
+        info?.status === 'ok' ? !update && <Notice>{t('upToDate')}</Notice> :
+        info && <Notice>{statusText[info.status]}</Notice>}
+      {(issue || (local === undefined && error)) && <Notice error>{issue || error}</Notice>}
       {update && info?.release_notes && <div class="update-notes update-tile">{info.release_notes}</div>}
       {update && <div class="update-tile row spread wrap"><span>SHA-256</span>
         <span>{progress || (info?.sha256_status === 'manifest_available' ? t('manifestReady')
@@ -80,8 +118,13 @@ export default function UpdateModal({ info, checking, error, recheck, close }: {
         : t('manualUpdate')}</p>}
       {update && info?.asset && !native && <p class="muted">{t('desktopInstall')}</p>}
       <div class="row wrap">
-        <button type="button" disabled={checking || applying} onClick={() => { setIssue(''); recheck(); }}>{t('checkAgain')}</button>
-        {applicable && <button type="button" class="primary" disabled={checking || applying} onClick={() => {
+        {checking && <button type="button" onClick={() => stop(t('updateCancelled'))}>{t('updateCancelCheck')}</button>}
+        <button type="button" disabled={checking || applying} onClick={() => {
+          setIssue(''); setNotice('');
+          if (local === undefined && !parentChecking) recheck();
+          else setLocal(new AbortController());
+        }}>{t('checkAgain')}</button>
+        {applicable && !notice && <button type="button" class="primary" disabled={checking || applying} onClick={() => {
           setIssue(''); setProgress(t('desktopWaiting')); setApplying(true);
         }}>{t('installUpdate')}</button>}
         {safeRelease && <a class="update-release" href={info.release_url} target="_blank" rel="noreferrer noopener">{t('releases')}</a>}

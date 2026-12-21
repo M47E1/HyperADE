@@ -8,11 +8,14 @@ import {
 import { t } from '../i18n';
 import { readWorkspaces, startTurn } from '../routeApi';
 import { beginWrite, eventVersion, getState, saveReceipt, useStore } from '../state';
-import { agentDisplay, type Workspace } from '../types';
+import { agentDisplay, probeLabel, type MeshAdapter, type ProbeStatus, type Workspace } from '../types';
 import { Modal, Notice } from '../ui';
 
 const hex = (bytes: number) =>
   Array.from(crypto.getRandomValues(new Uint8Array(bytes)), n => n.toString(16).padStart(2, '0')).join('');
+
+const isReady = (adapter: MeshAdapter) => adapter.online !== false &&
+  !['needs_login', 'error', 'not_installed'].includes(adapter.probe_status ?? '');
 
 interface ComboOption {
   key: string;
@@ -22,6 +25,8 @@ interface ComboOption {
   adapterLabel: string;
   label: string;
   online: boolean;
+  ready: boolean;
+  probeStatus?: ProbeStatus;
 }
 
 interface TargetOutcome {
@@ -48,23 +53,27 @@ export default function FanoutModal({
     if (demo) return [];
     const rows: ComboOption[] = [];
     for (const node of eligibleHostNodes(nodes, selfId)) {
+      const nodeName = node.id !== selfId && node.transport !== 'loopback' && node.name.trim().toLowerCase() === 'local node'
+        ? node.name + ' · ' + (node.tailscale_ip || node.id) : node.name;
       for (const adapter of node.adapters) {
         const adapterLabel = agentDisplay(adapter.id, adapter.display_name);
         rows.push({
           key: JSON.stringify([node.id, adapter.id]),
           nodeId: node.id,
-          nodeName: node.name,
+          nodeName,
           adapterId: adapter.id,
           adapterLabel,
-          label: `${node.name} · ${adapterLabel}`,
+          label: `${nodeName} · ${adapterLabel}`,
           online: adapter.online !== false,
+          probeStatus: adapter.probe_status,
+          ready: isReady(adapter),
         });
       }
     }
     return rows;
   }, [nodes, selfId, demo]);
 
-  const onlineCount = useMemo(() => options.filter(o => o.online).length, [options]);
+  const readyCount = options.filter(o => o.ready).length;
   const [checked, setChecked] = useState<string[]>([]);
   const [wsCache, setWsCache] = useState<Record<string, Workspace[]>>({});
   const [wsLoading, setWsLoading] = useState<Record<string, boolean>>({});
@@ -111,7 +120,7 @@ export default function FanoutModal({
     for (const key of checked) {
       if (wsCache[key] || inflight.current.has(key)) continue;
       const option = options.find(o => o.key === key);
-      if (!option || !option.online) continue;
+      if (!option?.ready) continue;
       const abort = new AbortController();
       inflight.current.set(key, abort);
       setWsLoading(prev => ({ ...prev, [key]: true }));
@@ -142,7 +151,7 @@ export default function FanoutModal({
     setChecked(prev => {
       if (prev.includes(key)) return prev.filter(item => item !== key);
       const option = options.find(o => o.key === key);
-      if (!option?.online || prev.length >= 3) return prev;
+      if (!option?.ready || prev.length >= 3) return prev;
       return [...prev, key];
     });
     setOutcomes(prev => {
@@ -156,10 +165,10 @@ export default function FanoutModal({
   }
 
   const selectedOptions = checked.map(key => options.find(o => o.key === key)).filter((o): o is ComboOption => Boolean(o));
-  const selectedOffline = selectedOptions.length !== checked.length || selectedOptions.some(o => !o.online);
+  const selectedOffline = selectedOptions.length !== checked.length || selectedOptions.some(o => !o.ready);
   const readyWorkspaces = selectedOptions.every(o =>
     !wsLoading[o.key] && Boolean(wsChoice[o.key]) && (wsCache[o.key] ?? []).some(w => w.id === wsChoice[o.key]));
-  const canLaunch = !demo && !locked && onlineCount >= 2 && checked.length >= 2 && checked.length <= 3 &&
+  const canLaunch = !demo && !locked && readyCount >= 2 && checked.length >= 2 && checked.length <= 3 &&
     !selectedOffline && Boolean(prompt.trim()) && readyWorkspaces;
 
   async function launch() {
@@ -172,7 +181,7 @@ export default function FanoutModal({
     const allOnline = selectedOptions.every(option => {
       const host = latestHosts.find(h => h.id === option.nodeId);
       const adapter = host?.adapters.find(a => a.id === option.adapterId);
-      return Boolean(adapter && adapter.online !== false);
+      return adapter && isReady(adapter);
     });
     if (!allOnline) {
       if (mountedRef.current) {
@@ -278,8 +287,8 @@ export default function FanoutModal({
   return <Modal title={t('fanoutTitle')} close={close} busy={launching}>
     <form class="stack cmd-fanout-form" onSubmit={event => { event.preventDefault(); void launch(); }}>
       {demo && <Notice error>{t('handoffErrForbidden')}</Notice>}
-      {!demo && onlineCount < 2 && <Notice>{t('fanoutNoTargets')}</Notice>}
-      {!demo && onlineCount >= 2 && <>
+      {!demo && readyCount < 2 && <Notice>{t('fanoutNoTargets')}</Notice>}
+      {!demo && options.length > 0 && <>
         <div class="cmd-warn-banner" role="status">
           <strong>{t('fanoutQuotaWarn', { count: Math.max(checked.length, 2) })}</strong>
         </div>
@@ -287,7 +296,7 @@ export default function FanoutModal({
           <span class="muted">{t('fanoutPickCount', { count: checked.length })}</span>
           {options.map(option => {
             const isChecked = checked.includes(option.key);
-            const disabled = locked || (!isChecked && (!option.online || checked.length >= 3));
+            const disabled = locked || (!isChecked && (!option.ready || checked.length >= 3));
             const rows = wsCache[option.key] ?? [];
             const outcome = outcomes[option.key];
             return <div key={option.key} class={'cmd-fanout-item' + (isChecked ? ' is-selected' : '')}>
@@ -297,7 +306,8 @@ export default function FanoutModal({
                   <strong>{option.nodeName}</strong>
                   <span class="badge">{option.adapterLabel}</span>
                 </span>
-                {!option.online && <span class="badge">{t('offline')}</span>}
+                {!option.online ? <span class="badge">{t('offline')}</span> :
+                  option.probeStatus && option.probeStatus !== 'ready' && <span class="badge">{t(probeLabel[option.probeStatus])}</span>}
               </label>
               {isChecked && <div class="cmd-fanout-ws">
                 <select aria-label={t('fanoutWorkspace', { label: option.label })} value={wsChoice[option.key] ?? ''}
@@ -305,7 +315,9 @@ export default function FanoutModal({
                   onChange={e => setWsChoice(prev => ({ ...prev, [option.key]: e.currentTarget.value }))}>
                   {wsLoading[option.key] && <option value="">{t('handoffLoadingWorkspaces')}</option>}
                   {!wsLoading[option.key] && !rows.length && <option value="">{t('handoffNoWorkspaces')}</option>}
-                  {rows.map(ws => <option key={ws.id} value={ws.id}>{ws.name}</option>)}
+                  {rows.map(ws => <option key={ws.id} value={ws.id}>{ws.name}{
+                    rows.some(w => w !== ws && w.name.toLowerCase() === ws.name.toLowerCase()) && ' · ' + (ws.path || ws.id)
+                  }</option>)}
                 </select>
                 {wsError[option.key] && <small class="cmd-fanout-err" role="alert">{wsError[option.key]}</small>}
               </div>}
