@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [1.1.0] — 2026-12-21
+
 #### Project Aegis
 
 - **Execution policy.** Keep host defaults or choose `read_only`, `workspace_auto` or `full_access` per turn. Commander distinguishes enforced read-only from prompt-only guidance. The new `claude-acp` preset is separate from native Claude Code.

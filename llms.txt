@@ -1,4 +1,4 @@
-# HyperADE 1.0.2 (2026-12-21)
+# HyperADE 1.1.0 (2026-12-21)
 
 > Local-first command deck for coding CLIs on trusted, single-operator machines. Python 3.10+ standard-library core (`dependencies = []`), zero product telemetry, no Docker or Electron. Windows has a native WebView2 shell; macOS and Linux use the CLI + PWA. Maintained languages: `en` and `zh-CN`.
 
@@ -10,7 +10,7 @@
 - The [Hub](packages/hub-gateway/README.md) serves UI, API and SSE on `127.0.0.1:18089` by default. Verify the loopback listener with the nonce/proof handshake before sending credentials. Do not expose it on the public internet.
 - The [Node Agent](packages/node-agent/README.md) runs embedded or standalone (default `127.0.0.1:18090`). Adapters use existing Codex, Claude Code, Universal ACP (including `agy-acp`), Pi RPC and DSH interfaces. Do not change CLI settings or read CLI credentials or private state databases. Visible history does not confer control of a running turn.
 - [Mesh](docs/architecture.md#mesh-authenticate-once-then-mac-each-request) pairs machines, not Hub databases. Ed25519/X25519 establishes a session; directional HMAC-SHA256 authenticates requests. Prefer a protected link such as Tailscale. The first LAN pairing exchange is HTTP, not encrypted. AEAD v2 encrypts subsequent message bodies, not URLs or headers.
-- [Local state](packages/state-store/README.md) uses SQLite schema v15, independent of the release and Node protocol versions. `GET /api/events?since=N` replays bounded SSE history. Treat `room.updated` and `extensions.updated` (`{reason, version}`) as refresh signals, not the underlying data.
+- [Local state](packages/state-store/README.md) uses SQLite schema v16, independent of the release and Node protocol versions. `GET /api/events?since=N` replays bounded SSE history. Treat `room.updated` and `extensions.updated` (`{reason, version}`) as refresh signals, not the underlying data.
 
 ## Launch and diagnostics
 

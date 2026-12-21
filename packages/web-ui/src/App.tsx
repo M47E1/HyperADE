@@ -373,7 +373,7 @@ export default function App() {
     + (mobile ? ' is-mobile' : '') + (native ? ' desktop-shell' : '')} data-wallpaper={Boolean(wallpaper)}>
     <a href="#main" class="skip-link" onClick={event => { event.preventDefault(); document.getElementById('main')?.focus(); }}>{t('skip')}</a>
     <header class={native ? 'top native-top' : 'top'} onMouseDown={e => titleMouse(e, 'drag')} onDblClick={e => titleMouse(e, 'maximize')}>
-      <a class="brand" href="#topology"><img src="/pick.svg" alt=""/><b>Hyper <span>ADE</span></b><small>v1.0.2</small></a>
+      <a class="brand" href="#topology"><img src="/pick.svg" alt=""/><b>Hyper <span>ADE</span></b><small>v1.1.0</small></a>
       {!mobile && nav}
       <div class="top-right">
         {showShortcut && <button type="button" class="chip" aria-haspopup="dialog" aria-keyshortcuts="Control+k Meta+k"

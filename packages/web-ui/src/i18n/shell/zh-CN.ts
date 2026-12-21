@@ -148,7 +148,7 @@ export default {
   "board": "板状",
   "cloud": "云状",
   "meshTag": "开放核心 // 组网 ·",
-  "footer": "Hyper ADE　·　v1.0.2",
+  "footer": "Hyper ADE　·　v1.1.0",
   "runtime": "OpenAI 兼容运行时",
   "localHarness": "本机代理席",
   "coreTag": "本机核心",

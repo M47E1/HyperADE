@@ -11,7 +11,7 @@
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/Python-3.10%2B_stdlib_(0_deps)-3776ab" alt="Python 3.10+ 纯标准库" /></a>
   <a href="docs/architecture.md"><img src="https://img.shields.io/badge/Zero-Docker_%26_Electron-0f766e" alt="零 Docker 零 Electron" /></a>
   <a href="docs/packaging.md"><img src="https://img.shields.io/badge/Platform-Windows_%7C_macOS_%7C_Linux-334155" alt="全平台支持" /></a>
-  <a href="CHANGELOG.md#102--2026-12-21"><img src="https://img.shields.io/badge/Release-v1.0.2-2563eb" alt="v1.0.2（2026-12-21）" /></a>
+  <a href="CHANGELOG.md#110--2026-12-21"><img src="https://img.shields.io/badge/Release-v1.1.0-2563eb" alt="v1.1.0（2026-12-21）" /></a>
 </p>
 
 <p align="center">
@@ -52,7 +52,7 @@
 - **桌面与手机共用一套指挥台：** 跟进多机会话、审阅改动、处理 CLI 提供的审批。高危请求绝不因超时放行。Git 写操作仅向本机桌面的所有者开放。
 - **私有组网与 100 GiB Drop v2：** Tailscale 上 1-RTT Ed25519 + X25519 互认；分块流式互传支持断点续传、原子不覆盖落盘、HTML/图片沙箱预览及 Drop → Commander 媒体交接。
 - **轻量运行时：** Python 3.10+ 核心（`dependencies = []`）与 Windows WPF/WebView2 桌面壳。Windows Lite ZIP 必须 `< 3.00 MiB`，不含系统运行时。Lite 默认使用 `-I -S -B` 启动，无需第三方 Python 包。
-- **[可选加密功能](docs/architecture.md#aead-v2-message-body-encryption)：** 需要 Web Push 或 LAN AEAD v2 时，运行 `hyperade crypto enable` 将 `cryptography>=42,<45` 安装到私有虚拟环境，用 `hyperade crypto status` 查看状态。v1.0.2 的 `HyperADEShell.exe`、`install.sh` 和 Homebrew 启动器以及 `hyperade up`、`hyperade hub` 均会在验证该环境后使用 `-I -B` 启动 Hub。v1.0.0 用户请参阅[源码安装说明](docs/packaging.md#optional-crypto)。
+- **[可选加密功能](docs/architecture.md#aead-v2-message-body-encryption)：** 需要 Web Push 或 LAN AEAD v2 时，运行 `hyperade crypto enable` 将 `cryptography>=42,<45` 安装到私有虚拟环境，用 `hyperade crypto status` 查看状态。v1.1.0 的 `HyperADEShell.exe`、`install.sh` 和 Homebrew 启动器以及 `hyperade up`、`hyperade hub` 均会在验证该环境后使用 `-I -B` 启动 Hub。v1.0.0 用户请参阅[源码安装说明](docs/packaging.md#optional-crypto)。
 
 ### 主流方案客观对照
 
@@ -75,7 +75,7 @@
 
 ## 能力矩阵
 
-下表按开发里程碑分组，版本号不代表已发布标签。[v1.0.2](CHANGELOG.md#102--2026-12-21)（2026-12-21）沿用 [v1.0.0](CHANGELOG.md#100--2026-12-20) 的 SQLite 架构 v15。界面仅维护简体中文（`zh-CN`）和英语（`en`）。
+下表按开发里程碑分组，版本号不代表已发布标签。[v1.1.0](CHANGELOG.md#110--2026-12-21)（2026-12-21）将 SQLite 架构从 v15 升级到 v16。界面仅维护简体中文（`zh-CN`）和英语（`en`）。
 
 | 版本 | 工作流 | 能力与边界 |
 | --- | --- | --- |
@@ -94,9 +94,9 @@
 | v0.7.0 | 桌面入口与模块 | Windows 提供 Full / Lite 安装器；macOS 与 Linux 通过桌面快捷方式打开浏览器。原有 5 个可选模块之外增加 `quota-panel`、`bot-bridge`。 |
 | v0.8.0 | 多 Agent 任务室 | 独立账本记录席位、任务、消息和实时输出。权限检查与轮次上限约束无人干预时的执行。 |
 | v0.8.0 | 任务室协作 | Git 仓库中的非只读席位使用独立工作树；只读席位及符合条件的本机非 Git 工作区可沿用原工作区。`divide` 用于分工实现与复核。`independent` 模式下，只有未用 `@` 指定席位的提问才会先盲答再合成。 |
-| v0.8.0 | [Room MCP](docs/architecture.md#room-mcp) | 5 个工具仅支持 stdio，限制提问次数并检测循环等待。`structuredContent` 均为对象，席位列表返回 `{"peers": [...]}`。v1.0.2 为 `claude-code` 和 `codex` 按轮注入临时 `--room-only` 配置，不改用户设置。 |
+| v0.8.0 | [Room MCP](docs/architecture.md#room-mcp) | 5 个工具仅支持 stdio，限制提问次数并检测循环等待。`structuredContent` 均为对象，席位列表返回 `{"peers": [...]}`。v1.1.0 为 `claude-code` 和 `codex` 按轮注入临时 `--room-only` 配置，不改用户设置。 |
 | v0.8.0 | 自动化 | 支持定时 `interval` ≥ 60s 和 `custom_v2` / `github` Webhook，使用 HMAC-SHA256 验签。仅显式开启后才脱敏注入本机工作区的 `SOUL.md` / `MEMORY.md`（合计最多 16 KiB）。不自动推送或合并。 |
-| v0.9.0 | SVG 地图与 Chronicle 脉络 | 地图显示席位互动；Chronicle 将里程碑按 5 分钟（5m）分组，结束超过 30 分钟（30m）的组默认折叠。v1.0.2 从房间事件记录分页读取，每页最多 200 条。 |
+| v0.9.0 | SVG 地图与 Chronicle 脉络 | 地图显示席位互动；Chronicle 将里程碑按 5 分钟（5m）分组，结束超过 30 分钟（30m）的组默认折叠。v1.1.0 从房间事件记录分页读取，每页最多 200 条。 |
 | v0.9.0 | 11 个官方可选模块 | 加入 `design-picker`、`issue-tracker`、`cloud-vm-recipes`、`model-gateway` 后共 11 个，均按需安装、默认关闭。 |
 | v0.9.0 | LAN AEAD v2 | 首次配对经 HTTP 明文交换配对码与节点身份信息，仅限可信私网。两端均须启用可选加密功能。配对后的 LAN Mesh 会话强制使用 AEAD v2（RFC 8439 ChaCha20-Poly1305）加密请求与响应消息体，不允许回退到 v1。 |
 
@@ -153,7 +153,7 @@ macOS 和 Linux 当前提供 **CLI + PWA**。用 `hyperade desktop install` 创�
 
 *支持参数：`-Edition full|lite`、`-Commercial`、`-Commercial:$false`、`-Version <tag>`、`-InstallDir <目录>`、`-SkipShortcut`。*
 
-手动下载时请核对 [GitHub Releases](https://github.com/M47E1/HyperADE/releases/latest) 的版本标签。v1.0.2 构建生成 8 份应用安装包，另有[独立模块归档和目录](modules/README.md)：
+手动下载时请核对 [GitHub Releases](https://github.com/M47E1/HyperADE/releases/latest) 的版本标签。v1.1.0 构建生成 8 份应用安装包，另有[独立模块归档和目录](modules/README.md)：
 
 - **Windows Full / Lite Setup EXE（2 份）：** 仅提供标准版。直接运行安装程序，没有 `-commercial` Setup EXE。
 - **Windows Full / Lite 便携 ZIP（4 份）：** Full 和 Lite 均提供标准版及 `-commercial` 版。解压后运行 `HyperADEShell.exe`。
@@ -249,7 +249,7 @@ python3 scripts/hyperade.py --build-ui up --open，必要时使用脚本绝对�
 
 ## 验证与实测数据
 
-[v0.6.1 真机烟雾清单](docs/smoke-checklist.md)只覆盖 v1.0.2 的部分能力。Web UI 首屏 JS + CSS 的 gzip 体积是发布硬门槛，必须 `< 61,440 B`（`< 60 KiB`），由 `scripts/audit_compliance.py --check-bundle` 强制校验。请在候选构建上运行 `scripts/bench_baseline.py`，记录提交和环境，不要把历史基准当作本次实测。
+[v0.6.1 真机烟雾清单](docs/smoke-checklist.md)只覆盖 v1.1.0 的部分能力。Web UI 首屏 JS + CSS 的 gzip 体积是发布硬门槛，必须 `< 61,440 B`（`< 60 KiB`），由 `scripts/audit_compliance.py --check-bundle` 强制校验。请在候选构建上运行 `scripts/bench_baseline.py`，记录提交和环境，不要把历史基准当作本次实测。
 
 ## 开源许可与可选立绘说明
 

@@ -40,7 +40,7 @@ flowchart LR
 
 ## Route reference
 
-The unreleased changes since [v1.0.2](../CHANGELOG.md#102--2026-12-21) advance SQLite from v15 to v16. Product milestones, SQLite schema versions and the Node protocol version are independent. The [v0.6.1 smoke checklist](smoke-checklist.md) covers only part of the surface below.
+[v1.1.0](../CHANGELOG.md#110--2026-12-21) advances SQLite from v15 to v16. Product milestones, SQLite schema versions and the Node protocol version are independent. The [v0.6.1 smoke checklist](smoke-checklist.md) covers only part of the surface below.
 
 | Surface | Routes and scope |
 | --- | --- |
