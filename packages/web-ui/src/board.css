@@ -8,7 +8,8 @@
     height: 34px;
     padding: 3px 9px;
     margin-bottom: 6px;
-    background: color-mix(in srgb,var(--panel) 88%,transparent);
+    background: var(--well-bg);
+    box-shadow: var(--well-lip);
     clip-path: var(--chamfer-8);
     overflow-x: auto;
     overflow-y: hidden;
@@ -99,8 +100,8 @@
     border: 1px dashed var(--btn-border);
     color: var(--muted);
     font: 650 10.5px/1 var(--mono);
-    clip-path: none;
-    border-radius: var(--ctrl-radius);
+    border-radius: 0;
+    clip-path: var(--chamfer-6);
   }
 
   .fleet-add:hover {
@@ -155,6 +156,8 @@
   .peer-pair {
     white-space: normal;
     padding: 12px;
+    border-radius: 0;
+    clip-path: var(--chamfer-8);
   }
 
   .is-topology .is-standby > .peer-pair {
@@ -301,7 +304,7 @@
     gap: 7px;
     padding: 12px 14px;
     min-height: 112px;
-    background: radial-gradient(ellipse at 85% 20%,color-mix(in srgb,var(--warn) 24%,transparent),transparent 62%),var(--card);
+    background: radial-gradient(ellipse at 85% 20%,color-mix(in srgb,var(--warn) 24%,transparent),transparent 62%),var(--surface-grad),var(--card);
     clip-path: var(--chamfer-12);
   }
 
@@ -337,7 +340,8 @@
 
   .compute-bar {
     height: 6px;
-    background: color-mix(in srgb,var(--ink) 11%,transparent);
+    background: var(--well-bg);
+    box-shadow: var(--well-lip);
     clip-path: var(--chamfer-4);
     overflow: hidden;
   }
@@ -362,7 +366,8 @@
     justify-content: space-between;
     gap: 8px;
     padding: 8px 11px;
-    background: var(--card);
+    background: var(--well-bg);
+    box-shadow: var(--well-lip);
     clip-path: var(--chamfer-8);
   }
 

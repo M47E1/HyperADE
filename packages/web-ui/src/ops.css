@@ -61,8 +61,8 @@
     color: var(--ink);
     background: var(--btn-bg);
     border: 1px solid var(--btn-border);
-    border-radius: var(--ctrl-radius,7px);
-    clip-path: none;
+    border-radius: 0;
+    clip-path: var(--chamfer-6);
     outline-offset: 2px;
     filter: none;
     box-shadow: inset 0 1px 0 var(--btn-highlight);
@@ -73,6 +73,8 @@
     max-width: 100%;
     cursor: pointer;
     text-overflow: ellipsis;
+    border-radius: var(--ctrl-radius,6px);
+    clip-path: none;
   }
 
   select.war-mini-btn:enabled:hover {
@@ -258,8 +260,8 @@
     border: 1px solid transparent;
     background: var(--panel);
     color: var(--ink);
-    border-radius: var(--ctrl-radius);
-    clip-path: none;
+    border-radius: 0;
+    clip-path: var(--chamfer-6);
   }
 
   :is(button.war-mini-btn,.cmd-icon-btn,.cmd-viewbar button,.cmd-group-toggle,.cmd-find,.cmd-attach):is([aria-pressed=true],[aria-expanded=true]) {
@@ -453,8 +455,8 @@
     padding: var(--track-inset);
     border-radius: 0;
     clip-path: var(--chamfer-8);
-    background: color-mix(in srgb,var(--bg) 76%,var(--panel));
-    box-shadow: inset 0 0 0 1px color-mix(in srgb,var(--hair) 82%,transparent),inset 0 2px 4px rgba(10,5,20,.26);
+    background: var(--well-bg);
+    box-shadow: var(--well-lip);
   }
 
   .cmd-switch::before {
@@ -677,7 +679,8 @@
     align-items: center;
     gap: 7px;
     padding: 0 11px;
-    background: color-mix(in srgb,var(--ink) 7%,transparent);
+    background: var(--well-bg);
+    box-shadow: var(--well-lip);
     color: var(--muted);
     border-radius: var(--ctrl-radius);
   }
@@ -1440,7 +1443,8 @@
     background: color-mix(in srgb,var(--accent) 16%,var(--card));
     color: var(--ink);
     font-size: 12px;
-    border-radius: var(--ctrl-radius);
+    border-radius: 0;
+    clip-path: var(--chamfer-8);
   }
 
   .cmd-alert,.cmd-dock>.cmd-effort-hint {
@@ -1546,10 +1550,26 @@
   }
 
   .commander.war-deck .cmd-index,.commander.war-deck .cmd-chat {
+    position: relative;
     border: 0;
-    background: var(--panel);
+    background: var(--surface-grad),var(--panel);
     border-radius: 0;
     clip-path: var(--chamfer-12);
+  }
+
+  :where(.war-deck .cmd-index,.war-deck .cmd-chat,.war-panel,.job-bin,.log-box)::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    padding: 1px;
+    clip-path: inherit;
+    background: var(--bevel-edge);
+    -webkit-mask: linear-gradient(#000 0 0) content-box,linear-gradient(#000 0 0);
+    mask: linear-gradient(#000 0 0) content-box,linear-gradient(#000 0 0);
+    -webkit-mask-composite: xor;
+    mask-composite: exclude;
+    pointer-events: none;
+    z-index: 2;
   }
 
   .commander.war-deck .cmd-index {
@@ -1864,7 +1884,6 @@
     background-size: contain;
     background-repeat: no-repeat;
     background-position: center bottom;
-    filter: drop-shadow(0 4px 8px rgba(18,8,34,.36));
     pointer-events: none;
     transition: transform .22s cubic-bezier(.22,1,.36,1);
   }
@@ -2045,8 +2064,9 @@
   }
 
   .war-panel {
+    position: relative;
     padding: 13px 15px;
-    background: var(--panel);
+    background: var(--surface-grad),var(--panel);
     border: 0;
     display: flex;
     flex-direction: column;
@@ -2094,7 +2114,8 @@
     gap: 14px;
     flex-wrap: wrap;
     padding: 7px 11px;
-    background: var(--card);
+    background: var(--well-bg);
+    box-shadow: var(--well-lip);
     font-size: 11.5px;
     color: var(--muted);
     border-radius: 0;
@@ -2407,8 +2428,10 @@
     .drop-bar {
       width: 88%;
       height: 5px;
-      border-radius: 999px;
-      background: color-mix(in srgb,var(--ink) 12%,transparent);
+      border-radius: 0;
+      clip-path: var(--chamfer-4);
+      background: var(--well-bg);
+      box-shadow: var(--well-lip);
       overflow: hidden;
       margin-top: 4px;
     }
@@ -2529,7 +2552,8 @@
     gap: 8px;
     padding: 12px 14px;
     background: color-mix(in srgb,var(--ink) 6%,var(--card));
-    border-radius: 10px;
+    border-radius: 0;
+    clip-path: var(--chamfer-8);
   }
 
   .cmd-native-head {
@@ -2554,8 +2578,10 @@
   .cmd-native-q input,.cmd-queue-item input {
     padding: 7px 10px;
     border: 0;
-    border-radius: 8px;
-    background: var(--panel);
+    border-radius: var(--ctrl-radius);
+    clip-path: none;
+    background: var(--well-bg);
+    box-shadow: var(--well-lip);
     color: var(--ink);
     font: inherit;
   }
@@ -2570,7 +2596,8 @@
   .cmd-native-opts button,.cmd-native-actions button,.cmd-summary-drawer button {
     padding: 6px 10px;
     border: 0;
-    border-radius: 8px;
+    border-radius: 0;
+    clip-path: var(--chamfer-6);
     background: color-mix(in srgb,var(--ink) 10%,var(--panel));
     color: var(--ink);
     font-size: 12.5px;
@@ -2586,8 +2613,10 @@
   .cmd-native-code {
     margin: 0;
     padding: 8px 10px;
-    border-radius: 8px;
-    background: var(--panel);
+    border-radius: 0;
+    clip-path: var(--chamfer-6);
+    background: var(--well-bg);
+    box-shadow: var(--well-lip);
     overflow: auto;
     max-height: 240px;
     font: 12px/1.45 var(--mono);
@@ -2598,15 +2627,18 @@
     flex-direction: column;
     gap: 6px;
     padding: 8px 10px;
-    border-radius: 8px;
-    background: var(--panel);
+    border-radius: 0;
+    clip-path: var(--chamfer-6);
+    background: var(--well-bg);
+    box-shadow: var(--well-lip);
   }
 
   .cmd-queue-badge,.cmd-row-alert,.cmd-summary-chip {
     display: inline-flex;
     align-items: center;
     padding: 2px 8px;
-    border-radius: 999px;
+    border-radius: 0;
+    clip-path: var(--chamfer-4);
     font-size: 11px;
     font-weight: 650;
     background: color-mix(in srgb,var(--accent) 22%,var(--panel));
@@ -3125,7 +3157,8 @@
   }
 
   .job-bin,.log-box {
-    background: var(--panel);
+    position: relative;
+    background: var(--surface-grad),var(--panel);
     clip-path: var(--tile);
   }
 
@@ -3219,7 +3252,8 @@
 
   .line-meter {
     height: 5px;
-    background: color-mix(in srgb,var(--ink) 11%,transparent);
+    background: var(--well-bg);
+    box-shadow: var(--well-lip);
     margin: 10px 0 8px;
     clip-path: var(--chamfer-4);
   }
@@ -3253,7 +3287,8 @@
     gap: 2px;
     padding: 3px;
     align-items: center;
-    background: var(--panel);
+    background: var(--well-bg);
+    box-shadow: var(--well-lip);
     clip-path: var(--chamfer-8);
   }
 
@@ -3819,7 +3854,8 @@
     overflow-wrap: anywhere;
     padding: 10px;
     background: var(--card);
-    border-radius: var(--ctrl-radius);
+    border-radius: 0;
+    clip-path: var(--chamfer-8);
   }
 
   .cmd-chat .approval pre {
@@ -3827,8 +3863,10 @@
     padding: 8px;
     white-space: pre-wrap;
     overflow-wrap: anywhere;
-    background: var(--bg);
-    border-radius: var(--ctrl-radius);
+    background: var(--well-bg);
+    box-shadow: var(--well-lip);
+    border-radius: 0;
+    clip-path: var(--chamfer-6);
   }
 
   .cmd-chat .approval :is(input,select) {
@@ -3843,9 +3881,9 @@
     max-width: 100%;
     min-height: 32px;
     padding: 6px 12px;
-    clip-path: none;
+    border-radius: 0;
+    clip-path: var(--chamfer-6);
     outline-offset: 2px;
-    border-radius: var(--ctrl-radius);
     overflow-wrap: anywhere;
   }
 
@@ -3987,8 +4025,8 @@
     background: color-mix(in srgb,var(--bg) 66%,var(--panel));
     color: var(--muted);
     border: 1px dashed var(--btn-border);
-    border-radius: var(--ctrl-radius);
-    clip-path: none;
+    border-radius: 0;
+    clip-path: var(--chamfer-6);
   }
 
   .cmd-slot-add:enabled:hover {
@@ -4046,7 +4084,8 @@
     scrollbar-width: none;
     white-space: nowrap;
     padding: 3px;
-    background: color-mix(in srgb,var(--bg) 72%,var(--panel));
+    background: var(--well-bg);
+    box-shadow: var(--well-lip);
     clip-path: var(--chamfer-8);
   }
 
@@ -4238,10 +4277,11 @@
   }
 
   .cmd-split-pane,.commander.war-deck.is-split .cmd-chat {
-    background: var(--panel);
-    border: 1px solid var(--hair);
-    border-radius: var(--dialog-radius);
-    clip-path: none;
+    position: relative;
+    background: var(--surface-grad),var(--panel);
+    border: 0;
+    border-radius: 0;
+    clip-path: var(--chamfer-12);
     overflow: hidden;
   }
 
@@ -4335,8 +4375,8 @@
     border: 1px solid color-mix(in srgb,var(--warn) 46%,var(--hair));
     color: var(--ink);
     font-size: 12.5px;
-    border-radius: var(--ctrl-radius);
-    clip-path: none;
+    border-radius: 0;
+    clip-path: var(--chamfer-8);
   }
 
   .cmd-warn-banner ul {
@@ -4373,11 +4413,12 @@
 
   .cmd-handoff-preview {
     padding: 10px 12px;
-    background: var(--panel);
-    border: 1px solid var(--hair);
+    background: var(--well-bg);
+    box-shadow: var(--well-lip);
+    border: 0;
     font-size: 12px;
-    border-radius: var(--ctrl-radius);
-    clip-path: none;
+    border-radius: 0;
+    clip-path: var(--chamfer-8);
   }
 
   .cmd-handoff-ref {
@@ -4406,10 +4447,11 @@
     flex-direction: column;
     gap: 6px;
     padding: 8px 10px;
-    background: var(--panel);
-    border: 1px solid var(--hair);
-    border-radius: var(--ctrl-radius);
-    clip-path: none;
+    background: var(--well-bg);
+    box-shadow: var(--well-lip);
+    border: 0;
+    border-radius: 0;
+    clip-path: var(--chamfer-8);
   }
 
   .cmd-fanout-item.is-selected {
@@ -4534,9 +4576,9 @@
     margin: 2px 0 6px;
     padding: 8px 10px;
     background: var(--card);
-    border: 1px solid var(--hair);
-    border-radius: var(--ctrl-radius);
-    clip-path: none;
+    border: 0;
+    border-radius: 0;
+    clip-path: var(--chamfer-8);
   }
 
   .cmd-ctx-form {

@@ -116,8 +116,8 @@
   .diff-review button,.diff-dock>header button {
     min-height: 28px;
     padding: 4px 8px;
-    clip-path: none;
-    border-radius: var(--ctrl-radius);
+    border-radius: 0;
+    clip-path: var(--chamfer-6);
     font-size: 12px;
   }
 
@@ -173,7 +173,8 @@
   }
 
   .diff-lines {
-    background: var(--bg);
+    background: var(--well-bg);
+    box-shadow: var(--well-lip);
     font: 12px/1.6 var(--mono);
     tab-size: 4;
   }
@@ -236,6 +237,8 @@
   .diff-note,.diff-feedback,.diff-conflicts {
     padding: 8px;
     background: color-mix(in srgb,var(--second) 10%,var(--panel));
+    border-radius: 0;
+    clip-path: var(--chamfer-8);
   }
 
   .diff-note {

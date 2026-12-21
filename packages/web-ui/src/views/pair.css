@@ -4,16 +4,18 @@
     grid-template-columns: repeat(2,minmax(0,1fr));
     gap: 4px;
     padding: 4px;
-    border: 1px solid var(--hair);
-    border-radius: 9px;
-    background: var(--panel);
+    border: 0;
+    border-radius: 0;
+    clip-path: var(--chamfer-8);
+    background: var(--well-bg);
+    box-shadow: var(--well-lip);
   }
 
   .pair-tabs button {
     border: 1px solid transparent;
-    border-radius: 6px;
+    border-radius: 0;
+    clip-path: var(--chamfer-6);
     background: transparent;
-    clip-path: none;
   }
 
   .pair-tabs [aria-selected=true] {
@@ -27,7 +29,10 @@
     text-align: center;
     justify-items: center;
     align-content: center;
-    background: var(--card);
+    background: var(--well-bg);
+    box-shadow: var(--well-lip);
+    border-radius: 0;
+    clip-path: var(--chamfer-8);
   }
 
   .host-code[data-expired=true] {

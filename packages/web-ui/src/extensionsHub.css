@@ -10,12 +10,13 @@
     gap: 4px;
     padding: 4px;
     border: 1px solid var(--hair);
-    background: var(--bg);
+    background: var(--well-bg);
+    box-shadow: var(--well-lip);
   }
 
   .ext-tabs,.ext-card,.ext-findings {
-    border-radius: var(--ctrl-radius);
-    clip-path: none;
+    border-radius: var(--panel-radius);
+    clip-path: var(--card-clip);
     min-width: 0;
   }
 

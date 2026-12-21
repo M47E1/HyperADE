@@ -1,13 +1,15 @@
 @layer views {
   .hub-connection {
+    position: relative;
     flex: none;
     max-height: 20dvh;
     overflow-y: auto;
     margin: 5px 12px;
     padding: 6px 10px;
-    border: 1px solid var(--hair);
-    border-radius: 8px;
-    background: var(--panel);
+    border: 0;
+    border-radius: 0;
+    clip-path: var(--chamfer-8);
+    background: var(--surface-grad),var(--panel);
     font-size: 13px;
   }
 

@@ -1,7 +1,12 @@
 @layer tokens {
   :root {
-    --ctrl-radius: 9px;
-    --dialog-radius: 14px;
+    --ctrl-radius: 6px;
+    --panel-radius: 0px;
+    --dialog-radius: 0px;
+    --btn-radius: 0px;
+    --btn-clip: var(--chamfer-6);
+    --panel-clip: var(--chamfer-12);
+    --card-clip: var(--chamfer-8);
     --btn-bg: #493a62;
     --btn-bg-hover: #55446f;
     --btn-border: #937fb0;
@@ -25,12 +30,26 @@
   }
 
   :root[data-theme=geek] {
-    --ctrl-radius: 5px;
-    --dialog-radius: 8px;
+    --ctrl-radius: 4px;
     --btn-bg: #2b4b6a;
     --btn-bg-hover: #325579;
     --btn-border: #7197b6;
     --btn-primary-ink: #081726;
+  }
+
+  .theme-page {
+    --panel-radius: 8px;
+    --ctrl-radius: 6px;
+    --btn-radius: var(--ctrl-radius);
+    --btn-clip: none;
+    --panel-clip: none;
+    --card-clip: none;
+    --bevel-on: none;
+  }
+
+  :root[data-theme=geek] .theme-page {
+    --panel-radius: 6px;
+    --ctrl-radius: 4px;
   }
 }
 
@@ -39,13 +58,14 @@
   :where(.panel,.notice,dialog,.peer-pair,.theme-page,.onboarding-banner) :where(button:not(.theme-dot,.preset-card),.file-button),
   :where(main>.row.wrap>button,.hub-connection button,.empty-note>button,.approval-jump,.add-menu-wrap button,.shell-settings,button.peer-pair),
   :where(form.approval button,.btn,.primary,.btn-primary,.btn-ghost,.btn-danger) {
+    position: relative;
     min-height: 36px;
     padding: 0 14px;
     font-size: 13px;
     font-weight: 550;
     line-height: 1.25;
-    border-radius: var(--ctrl-radius);
-    clip-path: none;
+    border-radius: var(--btn-radius);
+    clip-path: var(--btn-clip);
     outline-offset: 2px;
     background: var(--btn-bg);
     border: 1px solid var(--btn-border);
@@ -54,6 +74,28 @@
     filter: none;
     white-space: nowrap;
     max-width: 100%;
+  }
+
+  :where(.panel,.notice,.empty-note,dialog,.modal,.unit-surface,.relay .module,.phone-hop .tile-glyph)::before,
+  :where(.compute-stage,.cloud-stage,.cloud-popover,.cloud-dock,.ios-node,.mesh-float-pill,.mobile-patch)::before,
+  :where(.primary,.btn-primary,.btn,.btn-danger,.approval-jump)::before {
+    content: "";
+    display: var(--bevel-on,block);
+    position: absolute;
+    inset: 0;
+    padding: 1px;
+    clip-path: inherit;
+    background: var(--bevel-edge);
+    -webkit-mask: linear-gradient(#000 0 0) content-box,linear-gradient(#000 0 0);
+    mask: linear-gradient(#000 0 0) content-box,linear-gradient(#000 0 0);
+    -webkit-mask-composite: xor;
+    mask-composite: exclude;
+    pointer-events: none;
+    z-index: 2;
+  }
+
+  :where(.primary,.btn-primary,.btn,.btn-danger,.approval-jump)::before {
+    inset: -1px;
   }
 
   button:enabled:hover {
@@ -92,12 +134,14 @@
   }
 
   .panel,.notice,.empty-note {
-    border-radius: var(--dialog-radius);
+    position: relative;
+    border-radius: var(--panel-radius);
     min-width: 0;
   }
 
   .panel {
-    background: var(--panel);
+    background: var(--surface-grad),var(--panel);
+    clip-path: var(--panel-clip);
     padding: 14px;
   }
 
@@ -105,7 +149,8 @@
     padding: 9px 12px;
     color: var(--muted);
     overflow-wrap: anywhere;
-    background: var(--card);
+    background: var(--surface-grad),var(--card);
+    clip-path: var(--card-clip);
   }
 
   .notice.danger {

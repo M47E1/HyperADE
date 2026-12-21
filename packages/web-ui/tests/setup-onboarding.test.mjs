@@ -34,8 +34,8 @@ test('zero-specificity reset yields to padded controls and legible primary actio
   assert.equal(base.padding, '0 14px');
   assert.equal(base.background, 'var(--btn-bg)');
   assert.equal(base.border, '1px solid var(--btn-border)');
-  assert.equal(base['clip-path'], 'none');
-  assert.equal(base['border-radius'], 'var(--ctrl-radius)');
+  assert.equal(base['clip-path'], 'var(--btn-clip)');
+  assert.equal(base['border-radius'], 'var(--btn-radius)');
   assert.equal(base['outline-offset'], '2px');
   assert.equal(props(styles, ':is(button,input,textarea,select):focus-visible')['outline-offset'], '-3px');
   assert.equal(props(styles, '.mast .eyebrow').color, '#ffe6f5');
@@ -63,8 +63,8 @@ test('zero-specificity reset yields to padded controls and legible primary actio
   for (const theme of ['dark', 'light', 'geek']) {
     const root = ':root[data-theme=' + theme + ']';
     const tokens = { ...props(styles, ':root'), ...props(styles, root), ...props(controls, ':root'), ...props(controls, root) };
-    assert.equal(tokens['--ctrl-radius'], theme === 'geek' ? '5px' : '9px');
-    assert.equal(tokens['--dialog-radius'], theme === 'geek' ? '8px' : '14px');
+    assert.equal(tokens['--ctrl-radius'], theme === 'geek' ? '4px' : '6px');
+    assert.equal(tokens['--dialog-radius'], '0px');
     for (const [ink, fill] of [['--btn-primary-ink', '--accent'], ['--ink', '--btn-bg'], ['--ink', '--btn-bg-hover'],
       ['--warn-ink', '--warn'], ['--bad', '--card'], ['--warn', '--card'], ['--muted', '--bg']]) {
       const [a, b] = [ink, fill].map(name => luminance(tokens[name].replace(/var\((--[\w-]+)\)/, (_, key) => tokens[key])) + .05);
@@ -111,7 +111,7 @@ test('Commander widgets stay horizontal and only direct dock forms receive compo
   assert.equal(mini.background, 'var(--btn-bg)');
   assert.equal(mini.border, '1px solid var(--btn-border)');
   assert.equal(mini['min-height'], '28px');
-  assert.equal(mini['clip-path'], 'none');
+  assert.equal(mini['clip-path'], 'var(--chamfer-6)');
   assert.equal(mini['outline-offset'], '2px');
   assert.equal(props(css, '.commander :is(input,button):focus-visible')['outline-offset'], undefined);
   for (const s of ['.cmd-hero', '.cmd-quota', '.cmd-actions', '.cmd-chat > .conversation-header'])
@@ -154,7 +154,7 @@ test('shared form styles gate dialogs and settings, but never block the topology
   for (const scope of ['modals', 'settings']) await assert.rejects(withScope(scope, Promise.resolve()), /form CSS unavailable/);
   const css = postcss.parse(await source('formControls.css'));
   const dialog = layerChildren(css).find(n => n.selector === 'dialog');
-  assert.equal(dialog.nodes.find(d => d.prop === 'clip-path').value, 'none');
+  assert.equal(dialog.nodes.find(d => d.prop === 'clip-path').value, 'var(--chamfer-12)');
   assert.equal(dialog.nodes.find(d => d.prop === 'border-radius').value, 'var(--dialog-radius)');
 });
 

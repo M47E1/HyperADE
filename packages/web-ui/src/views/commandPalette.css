@@ -13,8 +13,8 @@
     overflow-wrap: anywhere;
     padding: 9px 12px;
     background: transparent;
-    border-radius: var(--ctrl-radius);
-    clip-path: none;
+    border-radius: 0;
+    clip-path: var(--chamfer-6);
   }
 
   .command-palette [role=option]:is(:hover,[aria-selected=true]) {
