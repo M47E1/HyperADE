@@ -1175,6 +1175,7 @@ class TestClaudeCodeAdapter(AdapterContractMixin, unittest.TestCase):
             ("result_error_obj", lambda sid: [dict(result(sid, error=True), error={"type": "rate_limit_error", "message": "Try later"})], 0, b""),
             ("error_frame", lambda sid: [{"type": "error", "error": {"type": "rate_limit_error", "message": "Rate limited"}}], 1, b""),
             ("stderr_429", lambda sid: [], 1, b"Error: HTTP 429 Too Many Requests\n"),
+            ("stderr_bare_429", lambda sid: [], 1, b"429\n"),
         )
         for label, frames, code, noise in quota_cases:
             with self.subTest(case=label):

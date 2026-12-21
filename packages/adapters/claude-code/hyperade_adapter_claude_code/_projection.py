@@ -39,7 +39,7 @@ def usage_metrics(row):
 def _quota_hit(code, msg):
     if _quota_fn is not None: return _quota_fn(code, msg).is_quota_error
     norm = re.sub(r"[-\s]+", "_", code.strip().lower()) if isinstance(code, str) else ""
-    return (type(code) is int and code == 429) or norm in _Q_CODES or (isinstance(msg, str) and any(not m["ex"] for m in _Q_MSG.finditer(msg)))
+    return (type(code) is int and code == 429) or norm in _Q_CODES or (isinstance(msg, str) and any(not m["ex"] for m in _Q_MSG.finditer(msg.strip())))
 
 def is_quota_error(row=None, stderr=""):
     codes, msgs = [], [stderr] if isinstance(stderr, str) and stderr else []
