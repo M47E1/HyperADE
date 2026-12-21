@@ -3,7 +3,7 @@
 ## 红线
 - 纯净: 零遥测/`dependencies = []`;禁私路径/代号/凭据/版权
 - 零入侵: 收口 `packages/adapters/`,仅 CLI/ACP/MCP/`stdin`/`git`;禁写 `~/.claude`/`~/.codex` 及读 auth/`state_*.sqlite*`(见`audit_compliance`);禁 `LD_PRELOAD`/`PATH` shim/`.git/hooks/`/`~/.gitconfig`
-- UI: 禁左侧竖边/弧形色条
+- UI: 禁左侧竖边/弧形色条;右上角3颗v8斜菱形主题色块与右下角版本号永久常驻;顶栏常态仅「🔍开始+3色块+⚙」禁嵌套下拉
 - 边界: 零依赖 stdlib 下不追本机同权限微秒级 TOCTOU; 脱敏优先句柄/结构隔离, 禁为极端编码手写 NFA 或无界回溯正则; 跨端规则单源权威; 连 2 轮返工未收敛禁第 3 轮补丁(只准重构不变量/改契约或豁免)
 
 ## Spec
