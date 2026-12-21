@@ -54,7 +54,7 @@
       "name": "Info Feed",
       "version": "0.1.0",
       "url": "https://github.com/M47E1/HyperADE/releases/latest/download/hyperade-mod-info-feed-0.1.0.tar.gz",
-      "sha256": "f887232df0e56d0afe80bcb69ba0792461e84fcbe81342ee637492383a44dfcf",
+      "sha256": "b6b37329dde6eff0ccd0e2c8525d86ddb7029df57112f02af8344ea9aa898932",
       "description": "Configurable RSS, Atom, and JSON Feed briefing tab with manual refresh and unread badge counts.",
       "author": "HyperADE",
       "slots": [

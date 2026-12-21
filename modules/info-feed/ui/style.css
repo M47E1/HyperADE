@@ -1,4 +1,10 @@
 .hm-feed {
+  --_c4: var(--chamfer-4, polygon(0 0, calc(100% - 4px) 0, 100% 4px, 100% 100%, 4px 100%, 0 calc(100% - 4px)));
+  --_c6: var(--chamfer-6, polygon(0 0, calc(100% - 6px) 0, 100% 6px, 100% 100%, 6px 100%, 0 calc(100% - 6px)));
+  --_c8: var(--chamfer-8, polygon(0 0, calc(100% - 8px) 0, 100% 8px, 100% 100%, 8px 100%, 0 calc(100% - 8px)));
+  --_c12: var(--chamfer-12, polygon(0 0, calc(100% - 12px) 0, 100% 12px, 100% 100%, 12px 100%, 0 calc(100% - 12px)));
+  --_bevel: var(--bevel-edge, linear-gradient(165deg, color-mix(in srgb, var(--ink) 26%, transparent) 0%, color-mix(in srgb, var(--hair) 44%, transparent) 52%, color-mix(in srgb, var(--bg) 52%, transparent) 100%));
+  --_well: var(--well-bg, color-mix(in srgb, var(--bg) 42%, var(--panel)));
   display: flex;
   flex-direction: column;
   min-height: 0;
@@ -11,6 +17,11 @@
   margin: 0 auto;
   color: var(--ink);
   font-family: var(--ui, inherit);
+}
+
+:root[data-theme="light"] .hm-feed {
+  --_bevel: var(--bevel-edge, linear-gradient(165deg, rgba(255, 255, 255, 0.92) 0%, color-mix(in srgb, var(--hair) 55%, transparent) 55%, color-mix(in srgb, var(--ink) 12%, transparent) 100%));
+  --_well: var(--well-bg, color-mix(in srgb, var(--ink) 7%, var(--panel)));
 }
 
 .hm-feed-head {
@@ -39,33 +50,73 @@
   font-family: var(--mono, monospace);
   font-size: 11px;
   padding: 3px 8px;
-  border-radius: 999px;
-  background: var(--panel);
+  border: 0;
+  border-radius: 0;
+  clip-path: var(--_c4);
+  background: var(--_well);
   color: var(--muted);
-  border: 1px solid var(--hair);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.22), inset 0 -1px 0 color-mix(in srgb, var(--ink) 12%, transparent);
 }
 
 .hm-feed-pill[data-active="1"],
 .hm-feed-badge {
-  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 18%, var(--_well));
+  color: var(--accent-ink, var(--accent));
+  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--accent) 42%, transparent), inset 0 -1px 0 color-mix(in srgb, var(--accent) 26%, transparent);
 }
 
 .hm-feed-btn,
 .hm-feed-mark {
+  position: relative;
   padding: 7px 12px;
-  border-radius: 8px;
-  border: 1px solid var(--hair);
-  background: var(--panel);
+  border: 0;
+  border-radius: 0;
+  clip-path: var(--_c6);
+  background: linear-gradient(180deg, color-mix(in srgb, var(--ink) 7%, var(--card, var(--panel))), var(--card, var(--panel)));
   color: var(--ink);
   font: inherit;
   font-size: 13px;
   cursor: pointer;
 }
 
+.hm-feed-btn::before,
+.hm-feed-mark::before,
+.hm-feed-item::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  padding: 1px;
+  background: var(--_bevel);
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  mask-composite: exclude;
+  pointer-events: none;
+}
+
+.hm-feed-btn::before,
+.hm-feed-mark::before {
+  clip-path: var(--_c6);
+}
+
+.hm-feed-btn:hover:not(:disabled),
+.hm-feed-mark:hover:not(:disabled) {
+  background: linear-gradient(180deg, color-mix(in srgb, var(--accent) 22%, var(--card, var(--panel))), color-mix(in srgb, var(--accent) 14%, var(--card, var(--panel))));
+}
+
 .hm-feed-btn-primary {
-  background: var(--accent);
+  background: linear-gradient(180deg, color-mix(in srgb, #fff 16%, var(--accent)), var(--accent));
   color: var(--bg);
   font-weight: 600;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.3);
+}
+
+.hm-feed-btn-primary::before {
+  background: linear-gradient(165deg, rgba(255, 255, 255, 0.48) 0%, transparent 55%, rgba(0, 0, 0, 0.24) 100%);
+}
+
+.hm-feed-btn-primary:hover:not(:disabled) {
+  background: linear-gradient(180deg, color-mix(in srgb, #fff 24%, var(--accent)), var(--accent));
 }
 
 .hm-feed-btn:disabled,
@@ -83,20 +134,23 @@
 .hm-feed-errors {
   margin: 0;
   padding: 10px 12px;
-  border-radius: 8px;
-  background: var(--panel);
-  border: 1px solid var(--hair);
+  border: 0;
+  border-radius: 0;
+  clip-path: var(--_c8);
+  background: var(--_well);
+  box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.22), inset 0 -1px 0 color-mix(in srgb, var(--ink) 14%, transparent);
   font-size: 13px;
   color: var(--muted);
 }
 
 .hm-feed-errors {
   padding-left: 26px;
-  color: var(--bad);
+  color: var(--bad, #ff769c);
+  background: color-mix(in srgb, var(--bad, #ff769c) 12%, var(--_well));
 }
 
 .hm-feed-link {
-  color: var(--accent);
+  color: var(--accent-ink, var(--accent));
   text-decoration: underline;
 }
 
@@ -117,8 +171,9 @@
   padding: 8px;
   color: var(--ink);
   background: var(--bg);
-  border: 1px solid var(--hair);
+  border: 1px solid color-mix(in srgb, var(--hair) 62%, transparent);
   border-radius: 6px;
+  clip-path: none;
   font: 13px/1.5 var(--mono, monospace);
   resize: vertical;
 }
@@ -140,16 +195,23 @@
 }
 
 .hm-feed-item {
+  position: relative;
   display: grid;
   gap: 6px;
   padding: 12px 14px;
-  border-radius: 10px;
-  background: var(--card, var(--panel));
-  border: 1px solid var(--hair);
+  border: 0;
+  border-radius: 0;
+  clip-path: var(--_c8);
+  background: linear-gradient(180deg, color-mix(in srgb, var(--ink) 4%, var(--card, var(--panel))), var(--card, var(--panel)));
+}
+
+.hm-feed-item::before {
+  clip-path: var(--_c8);
 }
 
 .hm-feed-item[data-read="1"] {
-  background: var(--panel);
+  background: var(--_well);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.22), inset 0 -1px 0 color-mix(in srgb, var(--ink) 10%, transparent);
   opacity: 0.78;
 }
 
@@ -172,7 +234,7 @@
 }
 
 .hm-feed-item-link:hover {
-  color: var(--accent);
+  color: var(--accent-ink, var(--accent));
   text-decoration: underline;
 }
 
