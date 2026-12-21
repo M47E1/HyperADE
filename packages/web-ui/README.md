@@ -1,4 +1,4 @@
-# HyperADE Web UI (v1.2.0)
+# HyperADE Web UI (v1.3.0)
 
 同一份 Preact 界面适配桌面和手机，仅维护简体中文（`zh-CN`）和英语（`en`）。主要页面与扩展面板通过 `import()` 懒加载，默认首页为「多机拓扑图」（`#topology`，保留 `#mesh` 兼容别名）。`scripts/audit_compliance.py --check-bundle` 校验桌面、云状和手机布局的首屏 JS + CSS 的 gzip 体积：软目标为 `< 60 KiB`（61,440 B，未达标仅告警），发布硬门槛为 `< 75 KiB`（76,800 B，未达标阻断发布）。
 

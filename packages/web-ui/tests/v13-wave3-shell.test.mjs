@@ -318,13 +318,13 @@ test('SSE automation.run_finished passes allowlist, dispatches from hub only, an
 
   // Target hash validation (positive + adversarial)
   assert.equal(
-    automationTargetHash({ target_type: 'thread', node_id: 'local', adapter_id: 'codex', thread_id: 'thr_123' }),
+    automationTargetHash({ target_kind: 'thread', node_id: 'local', adapter_id: 'codex', thread_id: 'thr_123' }),
     '#commander?node=local&adapter=codex&thread=thr_123',
   );
-  assert.equal(automationTargetHash({ target_type: 'room' }), '#rooms');
-  assert.equal(automationTargetHash({ target_type: 'unknown' }), '#automations');
+  assert.equal(automationTargetHash({ target_kind: 'room' }), '#rooms');
+  assert.equal(automationTargetHash({ target_kind: 'unknown' }), '#automations');
   assert.equal(
-    automationTargetHash({ target_type: 'thread', node_id: 'local', adapter_id: 'codex', thread_id: 'secret_token_1' }),
+    automationTargetHash({ target_kind: 'thread', node_id: 'local', adapter_id: 'codex', thread_id: 'secret_token_1' }),
     '#automations',
     'sensitive token-like thread id must fall back safely',
   );
@@ -350,7 +350,7 @@ test('SSE automation.run_finished passes allowlist, dispatches from hub only, an
   ctx.after(stop);
   await setImmediate();
   await setImmediate();
-  const payload = { auto_name: '晨报', status: 'ok', target_type: 'room', notify_desktop: true };
+  const payload = { auto_name: '晨报', status: 'ok', target_kind: 'room', notify_desktop: true };
   await writer.write(new TextEncoder().encode(
     `data: ${JSON.stringify({ seq: 1, type: 'automation.run_finished', node_id: 'hub', adapter_id: 'system', ts: '2026-12-21T01:00:00Z', payload })}\n\n`,
   ));

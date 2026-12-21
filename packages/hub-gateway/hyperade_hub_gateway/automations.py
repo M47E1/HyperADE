@@ -236,7 +236,7 @@ def _is_due(row, now):
     if not isinstance(time_str, str) or not _TIME_HHMM.fullmatch(time_str):
         return False
     hh, mm = int(time_str[:2]), int(time_str[3:5])
-    today_target = dt.replace(hour=hh, minute=mm, second=0, microsecond=0).timestamp()
+    today_target = dt.replace(hour=hh, minute=mm, second=0, microsecond=0, fold=0).timestamp()
     if now < today_target:
         return False
     if last is not None and last >= today_target:

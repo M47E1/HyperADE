@@ -24,7 +24,7 @@ class UpdateTests(unittest.TestCase):
             self.assertIsNone(updater.parse_semver(bad))
 
     def test_download_allowlist_and_every_redirect(self):
-        url = updater.RELEASES + "/download/v1.2.3/HyperADE-v1.2.3-win-x64-full.zip"
+        url = updater.RELEASES + "/download/v1.4.0/HyperADE-v1.4.0-win-x64-full.zip"
         redirect = updater.Redirect(updater.DOWNLOAD_HOSTS, True)
         good = "https://objects.githubusercontent.com/asset"
         self.assertEqual(redirect.redirect_request(Request(url), None, 302, "", {}, good).full_url, good)
@@ -52,10 +52,10 @@ class UpdateTests(unittest.TestCase):
         return updater.UpdateManager(data, root=base / "app", stage=local / "HyperADE" / "updates")
 
     def _release(self, data=b"example"):
-        artifact = "HyperADE-v1.2.3-win-x64-full.zip"
+        artifact = "HyperADE-v1.4.0-win-x64-full.zip"
         raw = f'{hashlib.sha256(data).hexdigest()}  {artifact}\n'.encode("ascii")
-        url = updater.RELEASES + "/download/v1.2.3/"
-        metadata = dict(tag_name="v1.2.3", prerelease=False, draft=False, body="Example notes",
+        url = updater.RELEASES + "/download/v1.4.0/"
+        metadata = dict(tag_name="v1.4.0", prerelease=False, draft=False, body="Example notes",
                         assets=[dict(name=n, browser_download_url=url + n, size=len(content)) for n, content in
                                 ((updater.MANIFEST, raw), (artifact, data))])
         return metadata, raw, artifact
@@ -77,7 +77,7 @@ class UpdateTests(unittest.TestCase):
                 clock.return_value += 1
                 self.assertFalse(manager.check(announce=announce)["cached"])
                 self.assertEqual(fetch.call_count, 2)
-            self.assertEqual(events, [("system.update_available", {"latest_version": "1.2.3"})])
+            self.assertEqual(events, [("system.update_available", {"latest_version": "1.4.0"})])
             self.assertFalse(manager.stage.exists())
 
     def test_cache_lifetime_and_force_throttle_by_status(self):
@@ -106,16 +106,16 @@ class UpdateTests(unittest.TestCase):
     def test_installer_updates_select_only_matching_release_exe(self):
         metadata, _, _ = self._release()
         for variant in ("Full", "Lite"):
-            name = f"HyperADE-1.2.3-win-x64-{variant}-Setup.exe"
+            name = f"HyperADE-1.4.0-win-x64-{variant}-Setup.exe"
             metadata["assets"].append(dict(name=name, size=100, browser_download_url=(
-                f"{updater.RELEASES}/download/v1.2.3/{name}")))
+                f"{updater.RELEASES}/download/v1.4.0/{name}")))
         for variant in ("Full", "Lite"):
             with self.subTest(variant=variant), tempfile.TemporaryDirectory() as temp:
                 manager = self._manager(Path(temp).resolve())
                 with patch.object(manager, "_deployment", return_value=("installer", variant)), \
                         patch.object(updater, "_fetch", return_value=json.dumps(metadata).encode()):
                     checks = manager.check()
-                    self.assertEqual(checks["asset"]["name"], f"HyperADE-1.2.3-win-x64-{variant}-Setup.exe")
+                    self.assertEqual(checks["asset"]["name"], f"HyperADE-1.4.0-win-x64-{variant}-Setup.exe")
                     self.assertEqual(checks["sha256_status"], "manifest_available")
 
     def test_staging_verifies_sha_and_cleans_only_failed_download(self):
@@ -137,17 +137,17 @@ class UpdateTests(unittest.TestCase):
                 updater, "_fetch", side_effect=fetch
             ):
                 self.assertEqual(manager.check()["sha256_status"], "manifest_available")
-                offer = manager.prepare("1.2.3")
+                offer = manager.prepare("1.4.0")
                 folder = manager.stage / offer["stage"]
                 self.assertEqual((folder / artifact).read_bytes(), contents)
                 self.assertNotIn("artifact_path", offer)
                 contents = b"changed"
                 with self.assertRaisesRegex(ValueError, "update_checksum_mismatch"):
-                    manager.prepare("1.2.3")
+                    manager.prepare("1.4.0")
                 self.assertEqual(list(manager.stage.iterdir()), [folder])
                 manager.stage = manager.hub_data / "updates"
                 with self.assertRaisesRegex(ValueError, "unsafe_update_directory"):
-                    manager.prepare("1.2.3")
+                    manager.prepare("1.4.0")
             self.assertEqual((manager.hub_data / "keep.txt").read_text(), "untouched")
             self.assertFalse((manager.hub_data / "updates").exists())
 
@@ -160,12 +160,12 @@ class UpdateTests(unittest.TestCase):
             manager.root.mkdir()
             (manager.root / ".git").write_text("gitdir: missing-worktree-metadata")
             with self.assertRaisesRegex(ValueError, "source_update_manual_only"):
-                manager.prepare("1.2.3")
+                manager.prepare("1.4.0")
             self.assertFalse(manager.stage.exists())
 
     def test_replay_filters_private_updates_without_losing_public_frames(self):
         log, stop = EventLog(), Event()
-        log.add({"type": "system.update_available", "payload": {"latest_version": "1.2.3"}}, local_only=True)
+        log.add({"type": "system.update_available", "payload": {"latest_version": "1.4.0"}}, local_only=True)
         log.add({"type": "mesh.updated", "payload": {}})
         stream = log.read(0, stop, deadline=time() + 1)
         self.assertIn(b'"type":"mesh.updated"', next(stream))
@@ -190,7 +190,7 @@ class UpdateTests(unittest.TestCase):
             status = 200
             def __enter__(self): return self
             def __exit__(self, *_): return False
-            def geturl(self): return updater.RELEASES + "/download/v1.2.3/HyperADE-v1.2.3-win-x64-full.zip"
+            def geturl(self): return updater.RELEASES + "/download/v1.4.0/HyperADE-v1.4.0-win-x64-full.zip"
             def read1(self, _n):
                 if not hasattr(self, "_done"):
                     self._done = True
@@ -201,7 +201,7 @@ class UpdateTests(unittest.TestCase):
         with tempfile.TemporaryFile() as out, \
                 patch.object(updater, "_open", return_value=_Stream()), \
                 patch.object(updater, "monotonic", side_effect=lambda: next(ticks)):
-            digest = updater._fetch(updater.RELEASES + "/download/v1.2.3/HyperADE-v1.2.3-win-x64-full.zip",
+            digest = updater._fetch(updater.RELEASES + "/download/v1.4.0/HyperADE-v1.4.0-win-x64-full.zip",
                                     1024, asset=True, output=out)
             self.assertEqual(digest, hashlib.sha256(b"abc").hexdigest())
 

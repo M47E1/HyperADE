@@ -283,7 +283,9 @@ function RuleEditor({ rule, preset, disabled, error, save, close }: {
   const [notifyMobile, setNotifyMobile] = useState(rule?.schedule ? rule.schedule.notify_mobile : false);
   const syncMobile = hasSyncMobileCapability(mesh, nodes);
   const [configMobile, setConfigMobile] = useState(false);
+  const [mobileProbing, setMobileProbing] = useState(() => !syncMobile);
   const mobileReady = syncMobile || configMobile;
+  const preserveMobile = mobileProbing && rule?.schedule?.notify_mobile === true;
 
   const [prompt, setPrompt] = useState(rule?.prompt_template ?? preset?.prompt_template ?? '');
   const [values, setValues] = useState({
@@ -302,14 +304,20 @@ function RuleEditor({ rule, preset, disabled, error, save, close }: {
   }, [adapterId, origThreadId, defaultAdapter]);
 
   useEffect(() => {
-    if (syncMobile) return;
+    if (syncMobile) {
+      setMobileProbing(false);
+      return;
+    }
     const controller = new AbortController();
     const { signal } = controller;
+    setMobileProbing(true);
     void readNotifyConfig(signal).then(cfg => {
       if (!signal.aborted && cfg?.enabled === true && Array.isArray(cfg.channels) && cfg.channels.length > 0) {
         setConfigMobile(true);
       }
-    }).catch(() => {});
+    }).catch(() => {}).finally(() => {
+      if (!signal.aborted) setMobileProbing(false);
+    });
     return () => controller.abort();
   }, [syncMobile]);
 
@@ -395,7 +403,7 @@ function RuleEditor({ rule, preset, disabled, error, save, close }: {
   }
 
   function buildSchedule(): AutomationSchedule {
-    const effectiveMobile = mobileReady ? notifyMobile : false;
+    const effectiveMobile = (mobileReady || preserveMobile) ? notifyMobile : false;
     if (scheduleMode === 'daily') {
       return { mode: 'daily', time, notify_desktop: notifyDesktop, notify_mobile: effectiveMobile };
     }
@@ -496,7 +504,7 @@ function RuleEditor({ rule, preset, disabled, error, save, close }: {
               </button>)}
             </div>
             <label class="field"><span>{t('autoEveryDaysLabel')}</span>
-              <input type="number" required min={2} max={365} step={1} value={everyDays}
+              <input type="number" required min={1} max={365} step={1} value={everyDays}
                 onInput={e => setEveryDays(e.currentTarget.value)}/>
             </label>
           </div>}
@@ -654,7 +662,7 @@ function RuleEditor({ rule, preset, disabled, error, save, close }: {
               </div>}
             </label>
             <input id="auto-notify-mobile" type="checkbox" role="switch" class="ios-switch"
-              disabled={!mobileReady} checked={mobileReady ? notifyMobile : false}
+              disabled={!mobileReady} checked={(mobileReady || preserveMobile) ? notifyMobile : false}
               onChange={e => setNotifyMobile(e.currentTarget.checked)}/>
           </div>
         </section>

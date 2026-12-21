@@ -791,7 +791,7 @@ export function connectEvents(epoch: number) {
         window.dispatchEvent(new CustomEvent(type, { detail: event.payload }));
       return;
     }
-    if ((type as string) === 'automation.run_finished') {
+    if (type === 'automation.run_finished') {
       if (fromHub && !current.demo && typeof window !== 'undefined')
         window.dispatchEvent(new CustomEvent('automation.run_finished', { detail: event.payload }));
       return;

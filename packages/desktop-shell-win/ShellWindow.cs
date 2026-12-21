@@ -77,11 +77,15 @@ internal sealed class ShellWindow : Window
                 e.Cancel = true;
                 Hide();
                 ShowInTaskbar = false;
-                if (!prefs.TrayTipShown && tray.ShowBackgroundTip())
+                if (!prefs.TrayTipShown)
                 {
-                    prefs.TrayTipShown = true;
-                    try { prefs.Save(); }
-                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+                    pendingNotifyHash = null;
+                    if (tray.ShowBackgroundTip())
+                    {
+                        prefs.TrayTipShown = true;
+                        try { prefs.Save(); }
+                        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+                    }
                 }
                 return;
             }

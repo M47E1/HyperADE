@@ -1,4 +1,4 @@
-# HyperADE Node Agent v1.2.0
+# HyperADE Node Agent v1.3.0
 
 Python 3.10+, no install step. From the repository root, use the shared
 launcher and test runner; neither needs a manual `PYTHONPATH`:

@@ -61,7 +61,7 @@ const safeTargetId = (value: unknown, max: number) =>
 
 export function automationTargetHash(detail: Record<string, unknown> | undefined): string {
   if (!detail || typeof detail !== 'object') return '#automations';
-  const kind = detail.target_type ?? detail.targetType ?? detail.kind;
+  const kind = detail.target_kind ?? detail.target_type ?? detail.targetType ?? detail.kind;
   const node = detail.node_id ?? detail.node;
   const adapter = detail.adapter_id ?? detail.adapter;
   const thread = detail.thread_id ?? detail.thread;
