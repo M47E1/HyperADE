@@ -3,6 +3,7 @@ import os
 import shutil
 import stat
 import subprocess
+import time
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -14,14 +15,22 @@ from hyperade_git_diff.policy import FILE_ATTRIBUTE_REPARSE_POINT, relative_path
 from hyperade_git_diff.reader import _Git, _safe, _similar_moves, _tracked_stats, _untracked_patch
 
 _GIT = shutil.which("git.exe" if os.name == "nt" else "git")
-_TEMP_PARENT = Path(__file__).resolve().parents[1]
+
+
+def _cleanup_repo(temp):
+    for _ in range(3):
+        try:
+            return temp.cleanup()
+        except PermissionError:
+            time.sleep(0.1)
+    temp.cleanup()
 
 
 @unittest.skipUnless(_GIT, "Git executable not available")
 class GitDiffTests(unittest.TestCase):
     def setUp(self):
-        temp = TemporaryDirectory(prefix="test-repo-", dir=_TEMP_PARENT)
-        self.addCleanup(temp.cleanup)
+        temp = TemporaryDirectory(prefix="hyperade-git-diff-")
+        self.addCleanup(_cleanup_repo, temp)
         self.root = Path(temp.name)
         self.cwd = self.root
         self.env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
