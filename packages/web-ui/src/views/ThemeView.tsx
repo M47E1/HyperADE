@@ -1,9 +1,10 @@
-import { t, type Key, type Locale, withScope } from '../i18n';
+import { language, t, type Key, type Locale, withScope } from '../i18n';
 import { lazy, Suspense } from 'preact/compat';
 import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { errorText, writeTheme } from '../api';
 import { uploadTheme } from '../routeApi';
-import { CheckIcon, Files, UploadIcon } from '../openIcons';
+import { CheckIcon, Files, Search, UploadIcon } from '../openIcons';
+import type { SettingSearchEntry } from './settingsSearch';
 import { isNative } from '../native';
 import { getState, mutateTheme, useStore } from '../state';
 import { commercial, presets, settingsSectionFromHash, spriteFamily, spriteUrl } from '../types';
@@ -59,6 +60,7 @@ export default function ThemeView({ onAddCompute, onOpenColab, onAddPeripheral, 
   const offline = useStore(state => state.hubOffline);
   const ready = useStore(state => Boolean(state.mesh)) && !offline;
   const localSetup = useStore(state => state.mesh?.local_setup === true);
+  const meshVersion = useStore(state => (state.mesh as { version?: string } | undefined)?.version);
   const switching = useStore(state => state.switching);
   const canCheckUpdate = useStore(state => state.mesh?.can_check_update === true);
   const readError = useStore(state => state.themeError);
@@ -72,6 +74,13 @@ export default function ThemeView({ onAddCompute, onOpenColab, onAddPeripheral, 
   const [hash, setHash] = useState(location.hash);
   const section = settingsSectionFromHash(hash);
   const content = useRef<HTMLDivElement>(null);
+  const searchInput = useRef<HTMLInputElement>(null);
+  const pendingTarget = useRef<{ section: SettingsSection; targetId: string } | null>(null);
+  const flashTimer = useRef<number>();
+  const [jumpTick, setJumpTick] = useState(0);
+  const [query, setQuery] = useState('');
+  const [activeHit, setActiveHit] = useState(0);
+  const [searchMod, setSearchMod] = useState<typeof import('./settingsSearch')>();
   const [feedback, setFeedback] = useState<{ section: SettingsSection; key?: Key; message?: string; error?: boolean }>();
   const [autoUpdate, setAutoUpdate] = useState(autoCheckUpdates);
   const [updateSaved, setUpdateSaved] = useState<boolean>();
@@ -82,12 +91,33 @@ export default function ThemeView({ onAddCompute, onOpenColab, onAddPeripheral, 
   mcpModeRef.current = mcpMode;
   const mcpConfig = mcpConfigs[mcpMode];
   const node = nodes.find(node => node.id === selected) ?? nodes[0];
+  const onlineNodes = nodes.filter(item => item.online !== false).length;
   const disabled = !ready || switching || busy;
   const canAdd = ready && localSetup && !demo && !switching;
   const computeNodes = nodes.filter(node => node.compute || (node.kind === 'ephemeral' && node.capabilities?.compute));
   const wallpaper = themeAsset(wall === 'global' ? theme.wallpaper_url : theme.wallpapers?.[wall]);
+  const sectionLabels = Object.fromEntries(settingsNav) as Record<SettingsSection, string>;
+  const hits = query.trim() && searchMod ? searchMod.searchSettings(query, language) : [];
+
+  function jumpTo(targetSection: SettingsSection, targetId: string) {
+    pendingTarget.current = { section: targetSection, targetId };
+    if (section !== targetSection) {
+      const nextHash = `#settings/${targetSection}`;
+      location.hash = nextHash;
+      setHash(nextHash);
+    } else {
+      setJumpTick(tick => tick + 1);
+    }
+  }
+
+  function selectHit(hit: SettingSearchEntry) {
+    setQuery('');
+    setActiveHit(0);
+    jumpTo(hit.section, hit.targetId);
+  }
 
   function resetSection() {
+    if (pendingTarget.current) return;
     const panel = content.current;
     if (!panel) return;
     const heading = panel.querySelector<HTMLElement>('h2,h3') ?? panel;
@@ -100,15 +130,56 @@ export default function ThemeView({ onAddCompute, onOpenColab, onAddPeripheral, 
 
   useLayoutEffect(resetSection, [hash]);
   useEffect(() => {
+    let alive = true;
+    void import('./settingsSearch').then(mod => { if (alive) setSearchMod(mod); }).catch(() => {});
     const sync = () => setHash(location.hash);
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== '/' || event.ctrlKey || event.metaKey || event.altKey) return;
+      const active = document.activeElement as HTMLElement | null;
+      if (active && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA' || active.tagName === 'SELECT' || active.isContentEditable)) return;
+      event.preventDefault();
+      searchInput.current?.focus();
+    };
     window.addEventListener('hashchange', sync);
     window.addEventListener('settings-reset', resetSection);
+    window.addEventListener('keydown', onKey);
     return () => {
+      alive = false;
       mcpCopySeq.current += 1;
+      if (flashTimer.current) clearTimeout(flashTimer.current);
       window.removeEventListener('hashchange', sync);
       window.removeEventListener('settings-reset', resetSection);
+      window.removeEventListener('keydown', onKey);
     };
   }, []);
+
+  useEffect(() => {
+    const target = pendingTarget.current;
+    if (!target || target.section !== section) return;
+    pendingTarget.current = null;
+    let raf = 0;
+    const locate = (tries: number) => {
+      const root = content.current;
+      if (!root) return;
+      let el = root.querySelector<HTMLElement>(`[data-setting-id="${target.targetId}"]`);
+      if (el && el.offsetHeight === 0 && el.children.length === 0) {
+        el = root.querySelector<HTMLElement>('.panel') ?? root;
+      }
+      if (!el && tries > 0) {
+        raf = requestAnimationFrame(() => locate(tries - 1));
+        return;
+      }
+      if (!el) return;
+      el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      el.classList.remove('setting-target-flash');
+      void el.offsetWidth;
+      el.classList.add('setting-target-flash');
+      if (flashTimer.current) clearTimeout(flashTimer.current);
+      flashTimer.current = window.setTimeout(() => el?.classList.remove('setting-target-flash'), 1600);
+    };
+    raf = requestAnimationFrame(() => locate(2));
+    return () => cancelAnimationFrame(raf);
+  }, [section, jumpTick]);
 
   useEffect(() => {
     setSshOpen(false);
@@ -151,8 +222,99 @@ export default function ThemeView({ onAddCompute, onOpenColab, onAddPeripheral, 
     }, 'uploaded');
   }
 
+  const quickTasks = [
+    {
+      id: 'pair',
+      label: t('qtPair'),
+      meta: t('qtOnlineNodes', { count: onlineNodes }),
+      action: () => {
+        if (canAdd && onOpenPair) onOpenPair();
+        else jumpTo('general', 'access-actions');
+      },
+    },
+    {
+      id: 'qr',
+      label: t('qtQr'),
+      meta: t('qtQrMeta'),
+      action: () => setQrOpen(true),
+    },
+    {
+      id: 'update',
+      label: t('qtUpdate'),
+      meta: meshVersion ? `v${meshVersion.replace(/^v/i, '')}` : t('qtUpdateMeta'),
+      action: () => {
+        if (canCheckUpdate) window.dispatchEvent(new CustomEvent('hyperade:open-update'));
+        else jumpTo('general', 'updates');
+      },
+    },
+    {
+      id: 'notify',
+      label: t('qtNotify'),
+      meta: t('qtNotifyMeta'),
+      action: () => jumpTo('general', 'notify'),
+    },
+    {
+      id: 'agents',
+      label: t('qtAgents'),
+      meta: t('qtAgentsMeta'),
+      action: () => jumpTo('agents', 'agents'),
+    },
+    {
+      id: 'appearance',
+      label: t('qtAppearance'),
+      meta: t(presets[theme.preset]?.label ?? 'dark'),
+      action: () => jumpTo('appearance', 'presets'),
+    },
+  ];
+
   return <section class="theme-page stack" aria-label={t('settingsCenter')}>
     <PageHeading index={t('setupTag')} title={t('settings')}>{t('settingsHint')}</PageHeading>
+    <div class="settings-top-tools stack">
+      <div class="settings-quick-tasks" role="group" aria-label={t('quickTasks')}>
+        {quickTasks.map(task => <button key={task.id} type="button" class="quick-task-btn" onClick={task.action}>
+          <strong>{task.label}</strong>
+          <small>{task.meta}</small>
+        </button>)}
+      </div>
+      <div class="settings-search">
+        <div class="settings-search-box">
+          <Search size={15}/>
+          <input ref={searchInput} type="search" value={query} aria-label={t('settingsSearchLabel')}
+            placeholder={t('settingsSearchPlaceholder')}
+            onInput={event => { setQuery(event.currentTarget.value); setActiveHit(0); }}
+            onKeyDown={event => {
+              if (event.key === 'Escape') {
+                event.preventDefault();
+                setQuery('');
+                setActiveHit(0);
+              } else if (event.key === 'ArrowDown' && hits.length) {
+                event.preventDefault();
+                setActiveHit(idx => (idx + 1) % hits.length);
+              } else if (event.key === 'ArrowUp' && hits.length) {
+                event.preventDefault();
+                setActiveHit(idx => (idx - 1 + hits.length) % hits.length);
+              } else if (event.key === 'Enter' && hits.length) {
+                event.preventDefault();
+                selectHit(hits[Math.min(activeHit, hits.length - 1)]);
+              }
+            }}/>
+          {query ? <button type="button" class="settings-search-clear" aria-label={t('settingsSearchClear')}
+            onClick={() => { setQuery(''); setActiveHit(0); searchInput.current?.focus(); }}>×</button>
+            : <kbd class="settings-search-kbd" aria-hidden="true">/</kbd>}
+        </div>
+        {query.trim() && <div class="settings-search-list" role="listbox" aria-label={t('settingsSearchResults')}>
+          {hits.length ? hits.map((hit, idx) => <button key={hit.id} type="button" role="option"
+            class="settings-search-item" aria-selected={idx === Math.min(activeHit, hits.length - 1)}
+            onMouseEnter={() => setActiveHit(idx)} onClick={() => selectHit(hit)}>
+            <span class="settings-search-item-main">
+              <strong>{hit.title[language]}</strong>
+              <small>{hit.desc[language]}</small>
+            </span>
+            <span class="badge">{sectionLabels[hit.section]}</span>
+          </button>) : <p class="settings-search-empty muted">{t('settingsSearchEmpty')}</p>}
+        </div>}
+      </div>
+    </div>
     <div class="settings-shell">
       <nav class="settings-sidebar" aria-label={t('sections')}>
         {settingsNav.map(([id, label]) => <a key={id} href={`#settings/${id}`} aria-current={section === id ? 'page' : undefined}>{label}</a>)}
@@ -161,31 +323,31 @@ export default function ThemeView({ onAddCompute, onOpenColab, onAddPeripheral, 
     {!offline && (section === 'general' || section === 'appearance') && readError && <Notice error>{readError}</Notice>}
     {!offline && feedback?.section === section && <Notice error={!!feedback.error}>{feedback.key ? t(feedback.key) : feedback.message}</Notice>}
     {section === 'general' && <>
-      <section class="panel stack">
+      <section class="panel stack" data-setting-id="general">
         <h2>{t('general')}</h2>
-        <label class="field"><span>{t('language')}</span><select disabled={disabled} value={theme.locale}
+        <label class="field" data-setting-id="language"><span>{t('language')}</span><select disabled={disabled} value={theme.locale}
           onChange={event => save({ locale: event.currentTarget.value as Locale })}>
           <option value="auto">{t('auto')}</option>
           <option value="en">{t('english')}</option>
           <option value="zh-CN">{t('chinese')}</option>
         </select></label>
-        <label class="field"><span>{t('startTab')}</span><select disabled={disabled} value={theme.start_tab}
+        <label class="field" data-setting-id="start-tab"><span>{t('startTab')}</span><select disabled={disabled} value={theme.start_tab}
           onChange={event => save({ start_tab: event.currentTarget.value as ThemeConfig['start_tab'] })}>
           <option value="auto">{t('autoHome')}</option>
           <option value="topology">{t('topology')}</option>
           <option value="commander">{t('commander')}</option>
         </select></label>
         <p class="muted">{demo ? t('demoSession') : ready ? t('gatewayConnected') : t('gatewayWaiting')}</p>
-        <div class="row wrap">
+        <div class="row wrap" data-setting-id="access-actions">
           <button type="button" onClick={() => setQrOpen(true)}><Smartphone size={14}/>{t('phone')}</button>
           {canAdd && onOpenPair && <button type="button" onClick={onOpenPair}>{t('pairHosts')}</button>}
           {canAdd && <button type="button" onClick={() => setSshOpen(true)}>{t('manageSsh')}</button>}
           {canAdd && onReopenOnboarding && <button type="button" onClick={onReopenOnboarding}>{t('reopenOnboarding')}</button>}
         </div>
       </section>
-      {canAdd && <ComposerSettings key={epoch}/>}
-      {isNative() && <DesktopPreferences/>}
-      {canCheckUpdate && <section class="panel stack">
+      <div data-setting-id="composer">{canAdd && <ComposerSettings key={epoch}/>}</div>
+      <div data-setting-id="desktop">{isNative() && <DesktopPreferences/>}</div>
+      {canCheckUpdate && <section class="panel stack" data-setting-id="updates">
         <h2>{t('updates')}</h2>
         <label class="row toggle-label"><input type="checkbox" checked={autoUpdate} onChange={event => {
           const next = event.currentTarget.checked;
@@ -197,8 +359,8 @@ export default function ThemeView({ onAddCompute, onOpenColab, onAddPeripheral, 
         <small class="muted">{t('updateHint')}</small>
         {updateSaved !== undefined && <Notice error={!updateSaved}>{t(updateSaved ? 'savedSettings' : 'storageError')}</Notice>}
       </section>}
-      <NotifyPanel demo={demo} ready={ready}/>
-      <section class="panel stack">
+      <div data-setting-id="notify"><NotifyPanel demo={demo} ready={ready}/></div>
+      <section class="panel stack" data-setting-id="mcp">
         <h2>{t('mcpTitle')}</h2>
         <p class="muted">{t('mcpHint')}</p>
         <div class="row wrap" role="group" aria-label={t('mcpModeLabel')}>
@@ -216,10 +378,10 @@ export default function ThemeView({ onAddCompute, onOpenColab, onAddPeripheral, 
         <small class="muted">{t('mcpSpawnNote')}</small>
       </section>
     </>}
-    {section === 'agents' && (localSetup || demo
+    {section === 'agents' && <div class="stack" data-setting-id="agents">{localSetup || demo
       ? <SetupPanel key="agents" section="agents" ready={ready} demo={demo}/>
-      : <Notice>{t('localOnlyHint')}</Notice>)}
-    {section === 'compute' && <section class="panel stack">
+      : <Notice>{t('localOnlyHint')}</Notice>}</div>}
+    {section === 'compute' && <section class="panel stack" data-setting-id="compute">
       <h2>{t('computeSettings')}</h2>
       <p class="muted">{t('computeSetup')}</p>
       <div class="row wrap">
@@ -235,7 +397,7 @@ export default function ThemeView({ onAddCompute, onOpenColab, onAddPeripheral, 
       </div>)}
     </section>}
     {section === 'appearance' && <>
-    <section class="panel stack">
+    <section class="panel stack" data-setting-id="presets">
       <h2>{t('presets')}</h2>
       <div class="preset-grid">
         {choices.map(id => {
@@ -250,7 +412,7 @@ export default function ThemeView({ onAddCompute, onOpenColab, onAddPeripheral, 
       </div>
     </section>
     <div class="split-grid">
-      <section class="panel stack">
+      <section class="panel stack" data-setting-id="sprites">
         <h2>{t('spritesTitle')}</h2>
         {commercial ? <Notice>{t('commercial')}</Notice> : <>
         <div class="sprite-preview"><Portrait theme={theme}/></div>
@@ -263,7 +425,7 @@ export default function ThemeView({ onAddCompute, onOpenColab, onAddPeripheral, 
         </select></label>
         </>}
       </section>
-      <section class="panel stack">
+      <section class="panel stack" data-setting-id="custom-images">
         <h2>{t('customImages')}</h2>
         <p class="muted">{t('imageHint')}</p>
         <label class="field"><span>{t('wallScope')}</span><select disabled={disabled} value={wall}
@@ -310,10 +472,10 @@ export default function ThemeView({ onAddCompute, onOpenColab, onAddPeripheral, 
     </div>
     </>}
     {section === 'extensions' && <>
-    {(localSetup || demo) && <SetupPanel key="extensions" section="extensions" ready={ready} demo={demo}/>}
-    <Suspense fallback={null}>
+    <div data-setting-id="extensions-dirs">{(localSetup || demo) && <SetupPanel key="extensions" section="extensions" ready={ready} demo={demo}/>}</div>
+    <div data-setting-id="extensions-hub"><Suspense fallback={null}>
       <ExtensionsHub ready={ready} localSetup={localSetup} demo={demo} epoch={epoch}/>
-    </Suspense>
+    </Suspense></div>
     </>}
       </div>
     </div>

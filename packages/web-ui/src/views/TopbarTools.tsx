@@ -79,10 +79,13 @@ export function useTopbarTools({ preset, mobile, disabled, inSettings, openSetti
       const version = (event as CustomEvent).detail?.latest_version;
       if (typeof version === 'string' && version.length <= 80) setBadge(version);
     };
+    const openUpdate = () => { setOpen(true); void check(); };
     window.addEventListener('system.update_available', available);
+    window.addEventListener('hyperade:open-update', openUpdate);
     if (autoCheckUpdates()) void check();
     return () => {
       window.removeEventListener('system.update_available', available);
+      window.removeEventListener('hyperade:open-update', openUpdate);
       request.current?.abort();
       request.current = undefined;
     };
