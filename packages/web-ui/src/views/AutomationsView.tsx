@@ -212,9 +212,19 @@ function History({ id, revision }: { id: string; revision: number }) {
       {runs?.map(run => <article key={run.run_id} class="room-tile stack">
         <div class="row wrap">
           <span class="room-badge" data-state={run.status}>{t(`autoRun_${run.status}`)}</span>
+          {run.digest?.fallback_from && <span class="room-badge">
+            {t('autoRunFallbackNote', {
+              from: agentDisplay(run.digest.fallback_from),
+              to: agentDisplay(run.digest.target_adapter || ''),
+            })}
+          </span>}
           <small>{timestamp(run.started_at)} → {timestamp(run.finished_at)}</small>
         </div>
         {run.summary && <p class="room-copy">{run.summary}</p>}
+        {run.digest?.excerpt && <p class="muted auto-run-excerpt"
+          style="display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;margin:0">
+          {run.digest.excerpt}
+        </p>}
       </article>)}
     </div>}
   </details>;
@@ -270,6 +280,12 @@ function RuleEditor({ rule, preset, disabled, error, save, close }: {
     rule?.target_kind === 'thread' ? origThread?.inject_memory === true : (preset?.inject_memory ?? false),
   );
   const [memoryTouched, setMemoryTouched] = useState(false);
+  const [fallbackOn429, setFallbackOn429] = useState<boolean>(() =>
+    rule ? rule.schedule?.fallback_on_429 === true : true,
+  );
+  const [fallbackAdapterId, setFallbackAdapterId] = useState<string>(() =>
+    typeof rule?.schedule?.fallback_adapter_id === 'string' ? rule.schedule.fallback_adapter_id : '',
+  );
   const [roomId, setRoomId] = useState(() =>
     rule?.target_kind === 'room' && typeof rule.target?.room_id === 'string' ? rule.target.room_id : '',
   );
@@ -404,26 +420,36 @@ function RuleEditor({ rule, preset, disabled, error, save, close }: {
 
   function buildSchedule(): AutomationSchedule {
     const effectiveMobile = (mobileReady || preserveMobile) ? notifyMobile : false;
+    const fbExtras: Partial<AutomationSchedule> = {};
+    if (kind === 'thread') {
+      fbExtras.fallback_on_429 = fallbackOn429;
+      const chosenFallback = fallbackOn429 && fallbackAdapterId && fallbackAdapterId !== adapterId ? fallbackAdapterId : '';
+      if (chosenFallback) {
+        fbExtras.fallback_adapter_id = chosenFallback;
+      } else if (rule?.schedule && 'fallback_adapter_id' in rule.schedule && rule.schedule.fallback_adapter_id) {
+        fbExtras.fallback_adapter_id = null;
+      }
+    }
     if (scheduleMode === 'daily') {
-      return { mode: 'daily', time, notify_desktop: notifyDesktop, notify_mobile: effectiveMobile };
+      return { mode: 'daily', time, notify_desktop: notifyDesktop, notify_mobile: effectiveMobile, ...fbExtras };
     }
     if (scheduleMode === 'every_days') {
       return {
         mode: 'every_days', time, every_days: everyDaysNum,
         ...(anchorDate ? { anchor_date: anchorDate } : {}),
-        notify_desktop: notifyDesktop, notify_mobile: effectiveMobile,
+        notify_desktop: notifyDesktop, notify_mobile: effectiveMobile, ...fbExtras,
       };
     }
     if (scheduleMode === 'weekdays') {
       return {
         mode: 'weekdays', time, days: [...days].sort((a, b) => a - b),
-        notify_desktop: notifyDesktop, notify_mobile: effectiveMobile,
+        notify_desktop: notifyDesktop, notify_mobile: effectiveMobile, ...fbExtras,
       };
     }
     if (scheduleMode === 'interval_only') {
-      return { mode: 'interval_only', notify_desktop: notifyDesktop, notify_mobile: effectiveMobile };
+      return { mode: 'interval_only', notify_desktop: notifyDesktop, notify_mobile: effectiveMobile, ...fbExtras };
     }
-    return { mode: 'webhook', notify_desktop: notifyDesktop, notify_mobile: effectiveMobile };
+    return { mode: 'webhook', notify_desktop: notifyDesktop, notify_mobile: effectiveMobile, ...fbExtras };
   }
 
   function toggleDay(day: number) {
@@ -436,6 +462,9 @@ function RuleEditor({ rule, preset, disabled, error, save, close }: {
   }
 
   const adapterMissing = !!adapterId && !adapters.some(a => a.id === adapterId);
+  const fallbackAdapters = adapters.filter(a => a.id !== adapterId);
+  const fallbackMissing = !!fallbackAdapterId && fallbackAdapterId !== adapterId
+    && !fallbackAdapters.some(a => a.id === fallbackAdapterId);
   const workspaceList = workspaces ?? [];
   const workspaceMissing = !!workspaceId && !workspaceList.some(w => w.id === workspaceId);
   const roomList = rooms ?? [];
@@ -595,8 +624,10 @@ function RuleEditor({ rule, preset, disabled, error, save, close }: {
             <div class="room-fields">
               <label class="field"><span>{t('autoPickAgent')}</span>
                 <select value={adapterId} onChange={e => {
-                  setAdapterId(e.currentTarget.value);
+                  const next = e.currentTarget.value;
+                  setAdapterId(next);
                   setWorkspaceId('');
+                  if (fallbackAdapterId === next) setFallbackAdapterId('');
                 }}>
                   <option value="">{t('select')}</option>
                   {adapterMissing && <option value={adapterId}>{agentDisplay(adapterId)}</option>}
@@ -626,6 +657,24 @@ function RuleEditor({ rule, preset, disabled, error, save, close }: {
               <input id="auto-memory-switch" type="checkbox" role="switch" class="ios-switch" checked={injectMemory}
                 onChange={e => { setMemoryTouched(true); setInjectMemory(e.currentTarget.checked); }}/>
             </div>
+            <div class="auto-notify-row">
+              <label class="auto-notify-meta" for="auto-fallback-429">
+                <strong>{t('autoFallback429')}</strong>
+                <small class="muted">{t('autoFallback429Hint')}</small>
+              </label>
+              <input id="auto-fallback-429" type="checkbox" role="switch" class="ios-switch" checked={fallbackOn429}
+                onChange={e => setFallbackOn429(e.currentTarget.checked)}/>
+            </div>
+            {fallbackOn429 && <label class="field"><span>{t('autoFallbackAgent')}</span>
+              <select id="auto-fallback-adapter" value={fallbackAdapterId}
+                onChange={e => setFallbackAdapterId(e.currentTarget.value)}>
+                <option value="">{t('autoFallbackAuto')}</option>
+                {fallbackMissing && <option value={fallbackAdapterId}>{agentDisplay(fallbackAdapterId)}</option>}
+                {fallbackAdapters.map(agent => <option key={agent.id} value={agent.id} disabled={agent.online === false}>
+                  {agentDisplay(agent.id, agent.display_name)}
+                </option>)}
+              </select>
+            </label>}
           </div> : <div class="stack">
             <label class="field"><span>{t('autoPickRoom')}</span>
               {roomsLoading ? <select disabled value=""><option value="">{t('autoLoadingRooms')}</option></select>
@@ -823,6 +872,12 @@ export default function AutomationsView() {
               <span class="room-badge">{formatNotifyBadge(rule.schedule)}</span>
               {rule.target_kind === 'thread' && rule.target?.inject_memory === true &&
                 <span class="room-badge">{t('autoMemoryBadge')}</span>}
+              {rule.target_kind === 'thread' && rule.schedule?.fallback_on_429 === true &&
+                <span class="room-badge">
+                  {rule.schedule.fallback_adapter_id
+                    ? t('autoFallbackBadgeNamed', { agent: agentDisplay(rule.schedule.fallback_adapter_id) })
+                    : t('autoFallbackBadge')}
+                </span>}
               {rule.trigger_kind === 'webhook' && <span class="room-badge" data-state={rule.secret.configured ? 'ok' : undefined}>
                 {t(rule.secret.configured ? 'autoConfigured' : 'autoUnset')}
               </span>}

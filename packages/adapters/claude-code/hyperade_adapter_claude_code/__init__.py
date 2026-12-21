@@ -4,7 +4,7 @@ import io, os, select
 import subprocess as sp
 from pathlib import Path
 from threading import Event, Lock, Thread
-from time import monotonic, sleep
+from time import monotonic, sleep, time
 from uuid import uuid4
 from hyperade_adapter_base import EXECUTION_POLICIES, AdapterError, EventHub, IdempotencyLedger, TurnRequest, normalize_turn_request
 from hyperade_adapter_base.discovery import UNCHANGED, discover_cli as find_cli, prepare_cli_change, require_launch_executable
@@ -16,7 +16,7 @@ from hyperade_adapter_base.text_stream import IndexedContent
 from hyperade_adapter_base.process import (ProcessTurn, discard_process, launch_turn, stream_prompt, close_process_tree,
                                             claim_stops, terminate_process, windows_command as _windows_command)
 from hyperade_adapter_base.workspaces import WorkspaceCatalog
-from ._projection import LINE_LIMIT, Projection, Reply, frame, is_quota_error, obj, offset, parts, stamp, title, usage_metrics, workspace
+from ._projection import LINE_LIMIT, Projection, Reply, frame, is_quota_error, obj, offset, parts, retry_after_s, stamp, title, usage_metrics, workspace
 if os.name == "nt": import ctypes as c, msvcrt
 
 class _Drain(io.RawIOBase):
@@ -246,29 +246,30 @@ class ClaudeCodeAdapter:
             if kind != "user" and type(index) is int and index >= 0 and isinstance(text := part.get(name), str):
                 self._content(run, source.part(name, index, text, snapshot=kind == "assistant"))
     def _read(self, run, prompt):
-        child, error, error_code = run.process, None, None
+        child, error, error_code, retry = run.process, None, None, None
         def receive(raw):
-            nonlocal error, error_code
+            nonlocal error, error_code, retry
             row = frame(raw)
             with self._lock:
                 if not run.cancelled: self._frame(run, row)
             if row.get("type") == "result" and row.get("is_error") or row.get("type") == "error":
                 error = "Claude Code reported a turn error"
-                if is_quota_error(row): error_code = "rate_limited"
+                if is_quota_error(row): error_code, retry = "rate_limited", retry if retry is not None else retry_after_s(row)
         try:
             code, failed = stream_prompt(child, prompt, LINE_LIMIT, receive, exit_timeout=self._exit_timeout)
             error = error or (f"Claude Code exited with status {code}" if code else None)
             if failed: error = error or "Could not send prompt to Claude Code"
-            if error and not error_code and run.stderr is not None:
-                run.stderr.eof.wait(0.2)
-                if is_quota_error(stderr=run.stderr.tail.decode("utf-8", "replace")): error_code = "rate_limited"
+            if error and run.stderr is not None:
+                run.stderr.eof.wait(0.2); err_txt = run.stderr.tail.decode("utf-8", "replace")
+                if not error_code and is_quota_error(stderr=err_txt): error_code = "rate_limited"
+                if error_code == "rate_limited" and retry is None: retry = retry_after_s(stderr=err_txt)
         except (AdapterError, OSError, ValueError, RuntimeError, sp.TimeoutExpired):
             error = "Claude Code stream interrupted"
             if not run.cancelled: terminate_process(child, 2)
         finally:
             try: close_process_tree(child, 2)
-            finally: self._finish(run, error, error_code=error_code)
-    def _finish(self, run, error, *, cancelled=False, continuing=False, error_code=None):
+            finally: self._finish(run, error, error_code=error_code, retry=retry)
+    def _finish(self, run, error, *, cancelled=False, continuing=False, error_code=None, retry=None):
         with self._lock:
             key = run.thread["id"]
             if self._active.get(key) is not run or run.cancelled != cancelled: return
@@ -285,7 +286,7 @@ class ClaudeCodeAdapter:
             for old in list(self._recent)[:-128]:
                 if old not in self._active: self._recent.pop(old)
             self._aliases = {alias: target for alias, target in self._aliases.items() if target in self._recent}
-            if error: self._emit(run, "turn.failed", error=error, cancelled=cancelled, **({"code": error_code} if error_code and not cancelled else {}))
+            if error: self._emit(run, "turn.failed", error=error, cancelled=cancelled, **({"code": error_code, **({"retry_after_s": retry, "retry_at": round(time() + retry, 3)} if error_code == "rate_limited" and retry is not None else {})} if error_code and not cancelled else {}))
             elif not continuing: self._emit(run, "turn.completed", text=text, status="cancelled" if cancelled else "completed")
             run.done.set(); run.ready.set(); self._close_if_idle()
     def _cancel(self, run, *, restart=False, grace=2):

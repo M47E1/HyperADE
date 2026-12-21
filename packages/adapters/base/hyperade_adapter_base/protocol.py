@@ -97,11 +97,12 @@ TurnBlock = _AppendBlock | _UpsertBlock
 
 
 class AdapterError(Exception):
-    def __init__(self, status: int, code: str, message: str) -> None:
+    def __init__(self, status: int, code: str, message: str, *, retry_after_s: float | None = None) -> None:
         super().__init__(message)
         self.status: int = status
         self.code: str = code
         self.message: str = message
+        self.retry_after_s: float | None = retry_after_s
 
 
 ROOM_ADAPTERS = ("codex", "claude-code")

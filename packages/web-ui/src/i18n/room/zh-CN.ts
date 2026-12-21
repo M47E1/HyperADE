@@ -272,5 +272,12 @@ export default {
   "autoRun_running": "运行中",
   "autoRun_ok": "成功",
   "autoRun_failed": "失败",
-  "autoRun_timeout": "超时"
+  "autoRun_timeout": "超时",
+  "autoFallback429": "主力额度用完 (429) 时自动换替补助手代跑",
+  "autoFallback429Hint": "单次运行最多替补 1 次，替补结果仍保留在同一条自动化运行记录中。",
+  "autoFallbackAgent": "替补助手",
+  "autoFallbackAuto": "自动挑选健康助手（推荐）",
+  "autoFallbackBadge": "429 自动替补",
+  "autoFallbackBadgeNamed": "429 替补：{agent}",
+  "autoRunFallbackNote": "已自动替补：{from} → {to}"
 };

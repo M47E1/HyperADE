@@ -329,6 +329,9 @@ _MIGRATIONS = (
     (
         "ALTER TABLE automations ADD COLUMN schedule_json TEXT",
     ),
+    (
+        "ALTER TABLE automation_runs ADD COLUMN digest_json TEXT",
+    ),
 )
 
 

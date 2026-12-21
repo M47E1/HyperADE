@@ -4,8 +4,8 @@ from time import monotonic
 from hyperade_adapter_base import strict_json_loads
 from hyperade_adapter_base.blocks import TurnBlocks, output_text
 from hyperade_adapter_base.transcript import TranscriptIndex, clean, offset, sample_lines, stamp, title as session_title, workspace
-try: from hyperade_ops_dx.usage_ledger import classify_quota_failure as _quota_fn
-except ImportError: _quota_fn = None
+try: from hyperade_ops_dx.usage_ledger import classify_quota_failure as _quota_fn, extract_retry_after as _retry_fn
+except ImportError: _quota_fn = _retry_fn = None
 LINE_LIMIT = 4 << 20
 _Q_CODES = {"429", "rate_limit", "rate_limited", "rate_limit_exceeded", "rate_limit_error", "too_many_requests",
             "quota_exceeded", "insufficient_quota", "usage_limit", "usage_limit_reached", "usage_limit_exceeded", "resource_exhausted"}
@@ -51,6 +51,7 @@ def is_quota_error(row=None, stderr=""):
         msgs.extend(v for s in sources for k in ("result", "message", "detail", "error") if isinstance(v := s.get(k), str))
         if isinstance(errs := row.get("errors"), list): msgs.extend(v for v in errs if isinstance(v, str))
     return any(_quota_hit(c, None) for c in codes) or _quota_hit(None, "\n".join(msgs))
+def retry_after_s(row=None, stderr=""): return None if _retry_fn is None else (_retry_fn(row, row.get("result") if isinstance(row, dict) else None) if isinstance(row, dict) else None) or (_retry_fn(None, stderr) if stderr else None)
 
 class Reply(TurnBlocks):
     def __init__(self, *stream):

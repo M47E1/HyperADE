@@ -7,20 +7,25 @@ from concurrent.futures import Future, TimeoutError
 from itertools import count
 from queue import Empty, Queue
 from threading import Event, Lock, Thread, current_thread
-from time import monotonic
+from time import monotonic, sleep
 
 from hyperade_adapter_base import AdapterError, strict_json_loads
 from hyperade_adapter_base.discovery import launch_executable
 from hyperade_adapter_base.probe import acquire_probe_lock, check_probe_cancelled, login_required, wait_probe
 from hyperade_adapter_base.process import close_process_tree, start_process_group, terminate_process, windows_command
-from hyperade_ops_dx.usage_ledger import classify_quota_failure
+from hyperade_ops_dx.usage_ledger import classify_quota_failure, extract_retry_after
 
 MAX_LINE = 4 << 20
 UNCERTAIN = {"disconnected", "protocol_error", "timed_out"}
+_SAFE_RETRY_METHODS = frozenset({
+    "initialize", "session/load", "session/new",
+    "session/set_mode", "session/set_config_option", "session/set_model",
+})
+_MAX_SHORT_BACKOFF_S = 5.0
 
 
 class AcpConnection:
-    def __init__(self, argv, spawn, on_update, on_lost=None, on_permission=None, *, extra_env=None):
+    def __init__(self, argv, spawn, on_update, on_lost=None, on_permission=None, *, extra_env=None, sleeper=None):
         argv = windows_command(argv)
         options = {"env": os.environ.copy() | dict(extra_env)} if extra_env else {}
         try:
@@ -31,6 +36,7 @@ class AcpConnection:
         self.on_update, self.ready = on_update, False
         self.image = False
         self.on_lost, self.on_permission = on_lost, on_permission
+        self._sleeper = sleeper
         self.dead, self.lock, self.outbox = Event(), Lock(), Queue()
         self.ids, self.pending = count(1), {}
         self.workers = [Thread(target=self._worker, args=(fn, pipe), daemon=True) for fn, pipe in (
@@ -82,7 +88,22 @@ class AcpConnection:
             raise AdapterError(504, "timed_out", "ACP request timed out") from exc
 
     def call(self, method, params, timeout):
-        return self.wait(self.begin(method, params), timeout)
+        deadline = monotonic() + timeout
+        try:
+            return self.wait(self.begin(method, params), timeout)
+        except AdapterError as exc:
+            retry = getattr(exc, "retry_after_s", None)
+            if (exc.code != "rate_limited" or method not in _SAFE_RETRY_METHODS
+                    or retry is None or not (0 < retry <= _MAX_SHORT_BACKOFF_S)):
+                raise
+            remaining = deadline - monotonic()
+            if remaining <= retry or not self.alive:
+                raise
+            (self._sleeper or sleep)(retry)
+            remaining = deadline - monotonic()
+            if remaining <= 0 or not self.alive:
+                raise
+            return self.wait(self.begin(method, params), remaining)
 
     def cancel(self, session_id):
         self._submit({"method": "session/cancel", "params": {"sessionId": session_id}})
@@ -213,7 +234,8 @@ def _rpc_error(error):
         return AdapterError(400, "cancelled", message)
     data = error.get("data", "")
     if classify_quota_failure(code, error.get("message")).is_quota_error or _quota_data(code, data):
-        return AdapterError(429, "rate_limited", message)
+        retry_after = extract_retry_after(data, error.get("message"))
+        return AdapterError(429, "rate_limited", message, retry_after_s=retry_after)
     lower = (message + " " + str(data)).lower().replace("_", " ")
     if code in (-32000, 401) or any(s in lower for s in ("auth required", "authentication required", "sign in")):
         return AdapterError(503, "auth_required", message)

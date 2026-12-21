@@ -13,6 +13,10 @@ from time import monotonic
 from hyperade_adapter_base import AdapterError, strict_json_loads
 from hyperade_adapter_base.probe import wait_probe
 from hyperade_adapter_base.process import start_process_group, terminate_process, windows_command
+try:
+    from hyperade_ops_dx.usage_ledger import classify_quota_failure as _classify_quota, extract_retry_after as _retry_after
+except ImportError:
+    _classify_quota = _retry_after = None
 
 from ._projection import room_history_channels
 
@@ -21,6 +25,26 @@ FLAGS = ("--enable", "default_mode_request_user_input",
          "--disable", "defer_async_user_messaging")
 _POLICIES = {"read_only": ("read-only", "never"), "workspace_auto": ("workspace-write", "on-request"),
              "full_access": ("danger-full-access", "never")}
+
+
+def _is_rpc_quota_error(code, message, data):
+    if _classify_quota is not None:
+        if _classify_quota(code, message).is_quota_error:
+            return True
+        if isinstance(data, str):
+            return _classify_quota(None, data).is_quota_error
+        if isinstance(data, dict):
+            for fields in (data, data.get("error")):
+                if not isinstance(fields, dict):
+                    continue
+                for key in ("code", "error_code", "status", "statusCode", "status_code"):
+                    if key in fields and _classify_quota(fields[key], None).is_quota_error:
+                        return True
+                for key in ("message", "detail", "reason", "error"):
+                    if isinstance(fields.get(key), str) and _classify_quota(None, fields[key]).is_quota_error:
+                        return True
+        return False
+    return code in (429, "429", "rate_limited", "rate_limit_exceeded", "resource_exhausted")
 
 
 def _missing_thread(message, thread_id):
@@ -162,6 +186,10 @@ class RpcConnection:
         message = "Room RPC failed" if self.room else str(error.get("message", "Codex RPC failed"))
         if error.get("code") == -32601:
             raise AdapterError(400, "unsupported", message)
+        raw_msg, raw_data = error.get("message"), error.get("data")
+        if _is_rpc_quota_error(error.get("code"), raw_msg, raw_data):
+            retry_after = _retry_after(raw_data, raw_msg) if _retry_after is not None else None
+            raise AdapterError(429, "rate_limited", message, retry_after_s=retry_after)
         if error.get("code") in (404, -32004) or any(term in lower for term in (
             "not found", "no rollout", "unknown thread", "no such thread", "no thread with",
         )):

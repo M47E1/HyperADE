@@ -495,7 +495,12 @@ class AcpAdapter:
                     kind, payload = "turn.completed", {"status": "cancelled"}
                 else:
                     run.error = error
-                    kind, payload = "turn.failed", {"status": "failed", "code": error.code, "message": str(error)}
+                    payload = {"status": "failed", "code": error.code, "message": str(error)}
+                    retry_after = getattr(error, "retry_after_s", None)
+                    if error.code == "rate_limited" and retry_after is not None:
+                        payload["retry_after_s"] = retry_after
+                        payload["retry_at"] = round(time() + retry_after, 3)
+                    kind = "turn.failed"
             elif result is not None:
                 self._emit_metrics(tid, run, result)
             self._cancel_permissions(tid)

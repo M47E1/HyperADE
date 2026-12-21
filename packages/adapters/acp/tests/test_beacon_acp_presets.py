@@ -171,3 +171,67 @@ class BeaconPresets(unittest.TestCase):
                          (400, "cancelled", "cancelled during 429"))
         exceeded = _rpc_error(dict(code="usage_limit_exceeded", message="Try later"))
         self.assertEqual((exceeded.status, exceeded.code, str(exceeded)), (429, "rate_limited", "Try later"))
+        self.assertIsNone(exceeded.retry_after_s)
+        with_retry = _rpc_error(dict(code=429, message="Too many requests", data={"retry_after": 3}))
+        self.assertEqual((with_retry.status, with_retry.code, with_retry.retry_after_s), (429, "rate_limited", 3.0))
+
+    def test_rpc_429_retry_after_propagates_and_short_backoff_retries_once(self):
+        def respond_retry_after(pipe, **msg):
+            if msg.get("result") == {"stopReason": "end_turn"}:
+                del msg["result"]
+                msg["error"] = {"code": 429, "message": "Retry after 12 seconds", "data": {"retry_after": 12}}
+            write_json(pipe, **msg)
+
+        adapter, _ = self.adapter("gemini-cli")
+        with patch("test_acp_adapter.write_json", respond_retry_after), \
+                patch.object(adapter.events, "publish", wraps=adapter.events.publish) as publish:
+            tid = adapter.start_turn(TurnRequest("test"))["thread_id"]
+            until(lambda: any(c.args[0] == "turn.failed" for c in publish.call_args_list))
+            failure, = [c for c in publish.call_args_list if c.args[0] == "turn.failed"]
+            self.assertEqual(failure.kwargs["thread_id"], tid)
+            self.assertEqual(failure.args[1]["code"], "rate_limited")
+            self.assertEqual(failure.args[1]["retry_after_s"], 12.0)
+            self.assertIsInstance(failure.args[1]["retry_at"], float)
+
+        # Short transient 429 (<= 5s) on session/new retries at most once; > 5s fails immediately.
+        sleeps = []
+        attempts = {"new": 0}
+
+        def respond_transient(pipe, **msg):
+            res = msg.get("result")
+            if isinstance(res, dict) and "sessionId" in res:
+                attempts["new"] += 1
+                if attempts["new"] == 1:
+                    del msg["result"]
+                    msg["error"] = {"code": 429, "message": "Slow down", "data": {"retry_after": 1.5}}
+            write_json(pipe, **msg)
+
+        adapter2, _ = self.adapter("gemini-cli")
+        with patch("test_acp_adapter.write_json", respond_transient), \
+                patch("hyperade_adapter_acp.transport.sleep", side_effect=sleeps.append):
+            receipt = adapter2.start_turn(TurnRequest("retry ok"))
+            self.assertEqual(receipt["status"], "running")
+            self.assertEqual(attempts["new"], 2)
+            self.assertEqual(sleeps, [1.5])
+            until(lambda: receipt["thread_id"] not in adapter2.active)
+
+        sleeps.clear()
+        attempts["new"] = 0
+
+        def respond_long_quota(pipe, **msg):
+            res = msg.get("result")
+            if isinstance(res, dict) and "sessionId" in res:
+                attempts["new"] += 1
+                del msg["result"]
+                msg["error"] = {"code": 429, "message": "Quota exhausted", "data": {"retry_after": 30}}
+            write_json(pipe, **msg)
+
+        adapter3, _ = self.adapter("gemini-cli")
+        with patch("test_acp_adapter.write_json", respond_long_quota), \
+                patch("hyperade_adapter_acp.transport.sleep", side_effect=sleeps.append):
+            with self.assertRaises(AdapterError) as exc:
+                adapter3.start_turn(TurnRequest("no retry"))
+            self.assertEqual((exc.exception.status, exc.exception.code, exc.exception.retry_after_s),
+                             (429, "rate_limited", 30.0))
+            self.assertEqual(attempts["new"], 1)
+            self.assertEqual(sleeps, [])

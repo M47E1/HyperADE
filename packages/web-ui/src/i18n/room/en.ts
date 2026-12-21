@@ -272,5 +272,12 @@ export default {
   "autoRun_running": "Running",
   "autoRun_ok": "Succeeded",
   "autoRun_failed": "Failed",
-  "autoRun_timeout": "Timed out"
+  "autoRun_timeout": "Timed out",
+  "autoFallback429": "Auto-switch to backup assistant on rate limit (429)",
+  "autoFallback429Hint": "At most one backup retry per run; results stay under the same run history.",
+  "autoFallbackAgent": "Backup assistant",
+  "autoFallbackAuto": "Auto-pick healthy assistant (recommended)",
+  "autoFallbackBadge": "429 Auto-Fallback",
+  "autoFallbackBadgeNamed": "429 Fallback: {agent}",
+  "autoRunFallbackNote": "Auto-switched: {from} → {to}"
 };

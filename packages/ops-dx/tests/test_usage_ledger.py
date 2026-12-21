@@ -8,6 +8,7 @@ from hyperade_ops_dx.usage_ledger import (
     QuotaFallbackHint,
     ThreadUsageSummary,
     classify_quota_failure,
+    extract_retry_after,
     summarize_thread_usage,
 )
 
@@ -236,3 +237,41 @@ class QuotaFailureTests(unittest.TestCase):
             hint = classify_quota_failure(429, None, current_adapter="codex", available_adapters=online)
             self.assertTrue(hint.is_quota_error)
             self.assertEqual(hint.suggested_adapters, ())
+
+
+class RetryAfterTests(unittest.TestCase):
+    def test_extracts_structured_fields_and_clamps(self):
+        self.assertEqual(extract_retry_after({"retry_after": 3}), 3.0)
+        self.assertEqual(extract_retry_after({"retryAfter": "2.5"}), 2.5)
+        self.assertEqual(extract_retry_after({"retry_after_s": 1.25}), 1.25)
+        self.assertEqual(extract_retry_after({"headers": {"Retry-After": "15"}}), 15.0)
+        self.assertEqual(extract_retry_after({"error": {"retry_after_ms": 2500}}), 2.5)
+        self.assertEqual(extract_retry_after({"retry_after": 999999}), 86400.0)
+        self.assertEqual(extract_retry_after({"retry_at": 1050}, now=1000.0), 50.0)
+        self.assertEqual(extract_retry_after({"retry_after": "2026-06-10T09:01:30Z"}, now=1781082000.0), 90.0)
+
+    def test_extracts_from_error_messages(self):
+        self.assertEqual(extract_retry_after(None, "Rate limited. Retry after 4 seconds."), 4.0)
+        self.assertEqual(extract_retry_after(None, "HTTP 429: try again in 2.5s"), 2.5)
+        self.assertEqual(extract_retry_after(None, "Please retry in 1500ms"), 1.5)
+        self.assertEqual(extract_retry_after(None, "Too many requests; retry after 2 minutes"), 120.0)
+        self.assertEqual(extract_retry_after(None, "Retry-After: 999999"), 86400.0)
+        self.assertEqual(extract_retry_after(None, "Try again at 2026-06-10T09:02:00Z", now=1781082000.0), 120.0)
+
+    def test_rejects_invalid_nonpositive_or_past_values(self):
+        for data, msg in (
+            (None, None),
+            (None, "Try again later"),
+            ({"retry_after": 0}, None),
+            ({"retry_after": -5}, None),
+            ({"retry_after": True}, None),
+            ({"retry_after": False}, None),
+            ({"retry_after": float("nan")}, None),
+            ({"retry_after": float("inf")}, None),
+            ({"retry_after": "invalid"}, None),
+            ({"retry_after": "2020-01-01T00:00:00Z"}, None),
+            ({"retry_at": 900}, None),
+            (None, "retry after 0 seconds"),
+        ):
+            with self.subTest(data=data, msg=msg):
+                self.assertIsNone(extract_retry_after(data, msg, now=1781082000.0))

@@ -21,6 +21,7 @@ from hyperade_drop.fs import Directory, is_plain_local
 from hyperade_loopback_auth.fs import private_directory, read_private, write_private
 from hyperade_ops_dx.export_thread import _redact
 from hyperade_ops_dx.memory_files import load_workspace_memory
+from hyperade_ops_dx.usage_ledger import classify_quota_failure
 from hyperade_protocol import decode_json, encode_json, validate_adapter_id, validate_node_id
 from hyperade_protocol.extensions import extension_query
 
@@ -28,6 +29,7 @@ from .local import EmbeddedNode, object_body
 from .remote import reply
 
 ROOT = "/api/automations"
+BRIEF = ROOT + "/brief"
 _ID = r"[a-z0-9][a-z0-9_-]{0,47}"
 ITEM = re.compile(ROOT + "/(" + _ID + ")")
 _RUN = re.compile(ITEM.pattern + "/run")
@@ -39,7 +41,10 @@ _SECRET_MIN, _SECRET_MAX = 16, 512
 _SECRET_UNAVAILABLE = "secret_store_unavailable"
 _NAME_LIMIT, _PROMPT_LIMIT = 200, 8192
 _NONCE_LIMIT = 10000
+_EXCERPT_LIMIT = 240
 _TERMINAL_STATES = ("ABORTED", "DONE")
+_FALLBACK_PRIORITY = ("codex", "agy-acp", "claude-code", "dsh")
+_DISPATCH_FALLBACK_CODES = frozenset({"rate_limited", "target_unavailable", "adapter_offline", "offline", "unavailable"})
 _CUSTOM = ("X-HyperADE-Signature-V2", "X-HyperADE-Timestamp", "X-HyperADE-Nonce")
 _GITHUB = ("X-Hub-Signature-256", "X-GitHub-Delivery")
 _SIGNATURE = re.compile(r"sha256=[a-f0-9]{64}")
@@ -48,7 +53,10 @@ _MENTION = re.compile(r"(?<![a-z0-9_@])@([a-z0-9][a-z0-9-]{0,31})(?![a-z0-9-])")
 _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\ud800-\udfff]")
 _TIME_HHMM = re.compile(r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$")
 _ISO_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-_SCHEDULE_KEYS = frozenset({"mode", "time", "every_days", "anchor_date", "days", "notify_desktop", "notify_mobile"})
+_SCHEDULE_KEYS = frozenset({
+    "mode", "time", "every_days", "anchor_date", "days", "notify_desktop", "notify_mobile",
+    "fallback_on_429", "fallback_adapter_id",
+})
 _SCHEDULE_TIMING_KEYS = frozenset({"time", "every_days", "anchor_date", "days"})
 _DEFAULTS = dict(enabled=False, interval_s=None, webhook_mode=None, allow_tunnel=False,
                  cooldown_s=60, max_concurrent=1, max_runs_per_hour=10, timeout_s=1800,
@@ -147,12 +155,28 @@ def _validate_schedule(rule, now):
         raise _InvalidField("schedule.notify_desktop", "notify_desktop must be a boolean")
     if type(notify_mobile) is not bool:
         raise _InvalidField("schedule.notify_mobile", "notify_mobile must be a boolean")
+    fallback_fields = {}
+    if "fallback_on_429" in raw:
+        fb = raw["fallback_on_429"]
+        if type(fb) is not bool:
+            raise _InvalidField("schedule.fallback_on_429", "fallback_on_429 must be a boolean")
+        fallback_fields["fallback_on_429"] = fb
+    if "fallback_adapter_id" in raw:
+        fba = raw["fallback_adapter_id"]
+        if fba is not None:
+            if not isinstance(fba, str) or not fba.strip():
+                raise _InvalidField("schedule.fallback_adapter_id", "fallback_adapter_id must be a valid adapter ID or null")
+            try:
+                validate_adapter_id(fba)
+            except (ValueError, TypeError):
+                raise _InvalidField("schedule.fallback_adapter_id", "Invalid fallback_adapter_id") from None
+        fallback_fields["fallback_adapter_id"] = fba
 
     if rule.get("trigger_kind") == "webhook":
         mode = raw.get("mode", "webhook")
         if mode != "webhook" or (raw.keys() & _SCHEDULE_TIMING_KEYS):
             raise _InvalidField("schedule", "Webhook schedule only supports mode webhook and notify flags")
-        normalized = {"mode": "webhook", "notify_desktop": notify_desktop, "notify_mobile": notify_mobile}
+        normalized = {"mode": "webhook", "notify_desktop": notify_desktop, "notify_mobile": notify_mobile, **fallback_fields}
         rule["schedule_json"] = encode_json(normalized).decode()
         return normalized
 
@@ -162,7 +186,7 @@ def _validate_schedule(rule, now):
     if mode == "interval_only":
         if any(raw.get(key) is not None for key in _SCHEDULE_TIMING_KEYS):
             raise _InvalidField("schedule", "interval_only mode does not accept timing fields")
-        normalized = {"mode": "interval_only", "notify_desktop": notify_desktop, "notify_mobile": notify_mobile}
+        normalized = {"mode": "interval_only", "notify_desktop": notify_desktop, "notify_mobile": notify_mobile, **fallback_fields}
         rule["schedule_json"] = encode_json(normalized).decode()
         return normalized
 
@@ -172,7 +196,7 @@ def _validate_schedule(rule, now):
     if mode == "daily":
         if any(raw.get(key) is not None for key in ("every_days", "days", "anchor_date")):
             raise _InvalidField("schedule", "daily mode does not accept every_days, days, or anchor_date")
-        normalized = {"mode": "daily", "time": time_val, "notify_desktop": notify_desktop, "notify_mobile": notify_mobile}
+        normalized = {"mode": "daily", "time": time_val, "notify_desktop": notify_desktop, "notify_mobile": notify_mobile, **fallback_fields}
     elif mode == "every_days":
         if raw.get("days") is not None:
             raise _InvalidField("schedule", "every_days mode does not accept days")
@@ -191,7 +215,7 @@ def _validate_schedule(rule, now):
                 raise _InvalidField("schedule.anchor_date", "schedule.anchor_date must be a valid calendar date") from None
         normalized = {
             "mode": "every_days", "time": time_val, "every_days": every_days, "anchor_date": anchor_date,
-            "notify_desktop": notify_desktop, "notify_mobile": notify_mobile,
+            "notify_desktop": notify_desktop, "notify_mobile": notify_mobile, **fallback_fields,
         }
     else:
         if raw.get("every_days") is not None or raw.get("anchor_date") is not None:
@@ -201,7 +225,7 @@ def _validate_schedule(rule, now):
             raise _InvalidField("schedule.days", "schedule.days must be a non-empty list of integers 1..7")
         normalized = {
             "mode": "weekdays", "time": time_val, "days": sorted(set(days)),
-            "notify_desktop": notify_desktop, "notify_mobile": notify_mobile,
+            "notify_desktop": notify_desktop, "notify_mobile": notify_mobile, **fallback_fields,
         }
     rule["schedule_json"] = encode_json(normalized).decode()
     return normalized
@@ -386,6 +410,125 @@ class _RoomRun:
     root_id: str
 
 
+def _public_run(row):
+    item = dict(row)
+    raw = item.get("digest_json")
+    if isinstance(raw, str) and raw:
+        with suppress(ValueError, RecursionError):
+            parsed = decode_json(raw)
+            if isinstance(parsed, dict):
+                item["digest"] = parsed
+    return item
+
+
+def _clean_excerpt(text):
+    if not isinstance(text, str) or not text.strip():
+        return None
+    redacted = _redact(text[:8192])
+    cleaned = " ".join(redacted.split())
+    return cleaned[:_EXCERPT_LIMIT] if cleaned else None
+
+
+def _excerpt_from_messages(messages):
+    if not isinstance(messages, list):
+        return None
+    for msg in reversed(messages):
+        if not isinstance(msg, dict) or msg.get("role") != "assistant":
+            continue
+        text = msg.get("text")
+        if isinstance(text, str) and text.strip():
+            return _clean_excerpt(text)
+        blocks = msg.get("blocks")
+        if isinstance(blocks, list):
+            parts = [b["text"] for b in blocks if isinstance(b, dict) and b.get("kind") == "text"
+                     and isinstance(b.get("text"), str) and b["text"].strip()]
+            if parts:
+                return _clean_excerpt("\n".join(parts))
+    return None
+
+
+def _excerpt_from_db(db, node_id, adapter_id, thread_id, turn=None):
+    if not (node_id and adapter_id and thread_id):
+        return None
+    start_seq = turn.start_seq if turn is not None else 0
+    rows = db.execute("""SELECT type, payload_json FROM events
+                         WHERE node_id=? AND adapter_id=? AND thread_id=? AND seq>?
+                           AND type IN ('turn.completed', 'turn.block', 'turn.delta')
+                         ORDER BY seq ASC""", (node_id, adapter_id, thread_id, start_seq)).fetchall()
+    completed_text = None
+    block_parts, delta_parts = [], []
+    for row in rows:
+        with suppress(ValueError, RecursionError):
+            payload = json.loads(row["payload_json"]).get("payload", {})
+            if not isinstance(payload, dict):
+                continue
+            kind = row["type"]
+            if kind == "turn.completed" and isinstance(payload.get("text"), str) and payload["text"].strip():
+                completed_text = payload["text"]
+            elif kind == "turn.block" and isinstance(blk := payload.get("block"), dict):
+                if blk.get("kind") == "text" and isinstance(blk.get("text"), str) and blk["text"]:
+                    block_parts.append(blk["text"])
+            elif kind == "turn.delta" and payload.get("sessionUpdate") != "agent_thought_chunk":
+                piece = payload.get("delta") if isinstance(payload.get("delta"), str) else payload.get("text")
+                if isinstance(piece, str) and piece:
+                    delta_parts.append(piece)
+    for candidate in (completed_text, "".join(block_parts), "".join(delta_parts)):
+        if cleaned := _clean_excerpt(candidate):
+            return cleaned
+    idx = db.execute("""SELECT m.body FROM messages_index m
+                        JOIN search_threads st ON st.id=m.thread
+                        WHERE st.node_id=? AND st.adapter_id=? AND st.thread_id=?
+                          AND m.slot LIKE 'reply:%'
+                        ORDER BY m.seq DESC, m.id DESC LIMIT 1""",
+                     (node_id, adapter_id, thread_id)).fetchone()
+    return _clean_excerpt(idx["body"]) if idx else None
+
+
+def _payload_failure_info(payload):
+    if not isinstance(payload, dict):
+        return None, None
+    turn = payload.get("turn")
+    nested = turn.get("error") if isinstance(turn, dict) else None
+    codes, messages = [], []
+    for error in (payload, payload.get("error") or payload.get("last_error"), nested):
+        if isinstance(error, str):
+            messages.append(error)
+        if not isinstance(error, dict):
+            continue
+        info = error.get("codexErrorInfo")
+        if isinstance(info, dict):
+            for detail in (info, *info.values()):
+                if isinstance(detail, dict) and type(detail.get("httpStatusCode")) in (int, str):
+                    codes.append(detail["httpStatusCode"])
+        for field in ("code", "error_code", "status", "httpStatusCode", "codexErrorInfo"):
+            value = error.get(field)
+            if type(value) in (int, str):
+                codes.append(re.sub(r"(?<=[a-z])(?=[A-Z])", "_", value) if isinstance(value, str) else value)
+        for field in ("message", "additionalDetails", "detail", "reason"):
+            if isinstance(error.get(field), str):
+                messages.append(error[field])
+    code = next((c for c in codes if classify_quota_failure(c, None).is_quota_error), codes[0] if codes else None)
+    return code, "\n".join(messages) or None
+
+
+def _is_dispatch_fallback_error(exc):
+    if not isinstance(exc, AdapterError):
+        return False
+    if exc.status in (429, 503) or exc.code in _DISPATCH_FALLBACK_CODES:
+        return True
+    return classify_quota_failure(exc.code, getattr(exc, "message", None)).is_quota_error
+
+
+def _fallback_target(target, fallback_adapter, resolved_workspace=None):
+    next_target = {"node_id": target["node_id"], "adapter_id": fallback_adapter}
+    ws = target.get("workspace_id") or resolved_workspace
+    if ws:
+        next_target["workspace_id"] = ws
+    if "inject_memory" in target:
+        next_target["inject_memory"] = target["inject_memory"]
+    return next_target
+
+
 @dataclass
 class _Run:
     run_id: str
@@ -399,6 +542,15 @@ class _Run:
     dispatching: bool = False
     next_probe: float = 0.0
     probe_step: float = 5.0
+    fallback_used: bool = False
+    fallback_from: str | None = None
+    effective_adapter: str | None = None
+    prompt: str | None = None
+    epoch: int | None = None
+
+    @property
+    def request_id(self) -> str:
+        return f"automation-{self.run_id}-fb" if self.fallback_used else f"automation-{self.run_id}"
 
 
 class Automations:
@@ -526,11 +678,54 @@ class Automations:
             return publish()
 
     def manage(self, method, path, query, patch, *, epoch=None):
+        is_brief = path == BRIEF
         run_match = _RUN.fullmatch(path)
         runs = _RUNS.fullmatch(path)
-        item = ITEM.fullmatch(path)
-        if query and not runs:
+        item = None if is_brief else ITEM.fullmatch(path)
+        if query and not runs and not is_brief:
             raise ValueError("Unexpected query")
+        if is_brief:
+            if method != "GET":
+                raise _error(405, "method_not_allowed")
+            args = extension_query(query)
+            hours_str = args.get("hours", "24")
+            if args.keys() - {"hours"} or not re.fullmatch("[0-9]{1,3}", hours_str) or not 1 <= int(hours_str) <= 168:
+                raise ValueError("Invalid hours")
+            hours = int(hours_str)
+            cutoff = self.clock() - hours * 3600
+            with self._lock, self.hub.store.transaction() as db:
+                rules_count = db.execute("SELECT count(*) FROM automations").fetchone()[0]
+                rows = db.execute("""SELECT r.run_id, r.auto_id, a.name AS auto_name, r.status,
+                                            r.started_at, r.finished_at, r.summary, r.digest_json,
+                                            a.target_kind, a.target_json
+                                     FROM automation_runs r
+                                     JOIN automations a ON a.id=r.auto_id
+                                     WHERE coalesce(r.finished_at, r.started_at) >= ?
+                                     ORDER BY coalesce(r.finished_at, r.started_at) DESC, r.rowid DESC
+                                     LIMIT 20""", (cutoff,)).fetchall()
+            brief_runs = []
+            for row in rows:
+                entry = {
+                    "run_id": row["run_id"],
+                    "auto_id": row["auto_id"],
+                    "auto_name": row["auto_name"],
+                    "status": row["status"],
+                    "started_at": row["started_at"],
+                    "finished_at": row["finished_at"],
+                    "summary": row["summary"],
+                    "target_kind": row["target_kind"],
+                }
+                with suppress(ValueError, RecursionError):
+                    parsed_target = decode_json(row["target_json"])
+                    if isinstance(parsed_target, dict):
+                        entry["target"] = parsed_target
+                if isinstance(row["digest_json"], str) and row["digest_json"]:
+                    with suppress(ValueError, RecursionError):
+                        parsed_digest = decode_json(row["digest_json"])
+                        if isinstance(parsed_digest, dict):
+                            entry["digest"] = parsed_digest
+                brief_runs.append(entry)
+            return reply({"rules_count": rules_count, "hours": hours, "runs": brief_runs})
         if method == "POST" and run_match:
             if patch:
                 raise _InvalidField("automation", "Unexpected automation fields")
@@ -557,12 +752,12 @@ class Automations:
                 rows = db.execute("""SELECT * FROM automation_runs WHERE auto_id=?
                                      ORDER BY started_at DESC, rowid DESC LIMIT ? OFFSET ?""",
                                   (runs[1], int(limit), int(offset))).fetchall()
-            return reply({"runs": [dict(row) for row in rows]})
+            return reply({"runs": [_public_run(row) for row in rows]})
         if not (method == "POST" and (item or path == ROOT) or method == "DELETE" and item):
             raise _error(405, "method_not_allowed")
 
         auto_id = item[1] if item else patch.pop("id", secrets.token_hex(12))
-        if not isinstance(auto_id, str) or not re.fullmatch(_ID, auto_id):
+        if not isinstance(auto_id, str) or not re.fullmatch(_ID, auto_id) or auto_id == "brief":
             raise _InvalidField("id", f"id must match {_ID}")
         with self._lock, self.hub.store.transaction() as db:
             old = db.execute("SELECT * FROM automations WHERE id=?", (auto_id,)).fetchone()
@@ -748,12 +943,17 @@ class Automations:
                 raise _error(501, "room_runner_unavailable")
             try:
                 target = decode_json(rule["target_json"])
+                schedule = _parse_schedule(rule["schedule_json"])
                 if not room:
                     _require_local(target, self.hub.local_id)  # Reject legacy remote rules before acknowledging.
                     _workspace(self.hub.local, target.get("workspace_id"))
                 mentions = _template_mentions(rule["prompt_template"]) if room else None
                 prompt = _render(rule, body, key)
-                Thread(target=self._execute, args=(run, epoch, target, prompt, dispatch, mentions),
+                if not room:
+                    run.prompt = prompt
+                    run.epoch = epoch
+                    run.effective_adapter = target.get("adapter_id")
+                Thread(target=self._execute, args=(run, epoch, target, prompt, dispatch, mentions, schedule),
                        name="hyperade-automation-run", daemon=True).start()
             except _InvalidThreadTarget as exc:
                 self._finish(run, "failed", exc.code)
@@ -801,10 +1001,57 @@ class Automations:
                                        "thread_id_incompatible_with_worktree")
         return node, path, workspace, root, git
 
+    def _local_online_adapters(self):
+        node = self.hub.local
+        catalog = getattr(node, "adapters", None)
+        if not isinstance(catalog, dict):
+            return []
+        online = []
+        for aid, meta in catalog.items():
+            if not isinstance(aid, str) or not aid:
+                continue
+            if not isinstance(meta, dict) and callable(getattr(meta, "health", None)):
+                try:
+                    meta = meta.health()
+                except Exception:
+                    continue
+            if isinstance(meta, dict) and meta.get("online") is not False:
+                online.append(aid)
+        return online
+
+    def _pick_fallback_adapter(self, primary_adapter, sched):
+        online = [aid for aid in self._local_online_adapters() if aid != primary_adapter]
+        if not online:
+            return None
+        preferred = sched.get("fallback_adapter_id") if isinstance(sched, dict) else None
+        if isinstance(preferred, str) and preferred and preferred != primary_adapter and preferred in online:
+            return preferred
+        for aid in _FALLBACK_PRIORITY:
+            if aid in online:
+                return aid
+        return online[0]
+
+    def _read_live_excerpt(self, node_id, adapter_id, thread_id):
+        if not (node_id and adapter_id and thread_id):
+            return None
+        try:
+            tid = quote(thread_id, safe="")
+            path = f"/api/nodes/{node_id}/agents/{adapter_id}/threads/{tid}"
+            node, target = self.hub.route_node("GET", path, "")
+            if node is None or node is not self.hub.local or not isinstance(node, EmbeddedNode):
+                return None
+            response, detail = self.hub.read_agent(node_id, node, target)
+            if not response or response[0] != 200 or not isinstance(detail, dict):
+                return None
+            return _excerpt_from_messages(detail.get("messages"))
+        except Exception:
+            return None
+
     def _thread(self, run, epoch, target, prompt):
         hub = self.hub
         node, path, workspace, root, git = self._thread_target(target)
         node_id, adapter = target["node_id"], target["adapter_id"]
+        run.effective_adapter = adapter
         args = {k: target[k] for k in ("thread_id", "workspace_id", "model", "effort") if target.get(k)}
         if workspace:
             args["workspace_id"] = workspace
@@ -820,7 +1067,7 @@ class Automations:
                     raise _error(409, "worktree_unavailable")
                 args["workspace_id"] = tree["workspace_id"]
         self._guard(run)
-        request_id = "automation-" + run.run_id
+        request_id = run.request_id
         raw = encode_json(dict(args, prompt=prompt, request_id=request_id))
         headers = {"Content-Type": "application/json", "Content-Length": str(len(raw))}
         start_seq = hub.log.cursor()
@@ -829,6 +1076,17 @@ class Automations:
         if status in (408, 504):
             raise TimeoutError
         if not 200 <= status < 300:
+            err_code = err_msg = None
+            with suppress(ValueError, RecursionError):
+                parsed = decode_json(data)
+                if isinstance(parsed, dict):
+                    err_code = parsed.get("error") or parsed.get("code")
+                    err_msg = parsed.get("message") or parsed.get("detail")
+            if status == 429 or classify_quota_failure(err_code, err_msg).is_quota_error:
+                raise _error(429, "rate_limited")
+            if status == 503 or (isinstance(err_code, str) and err_code in _DISPATCH_FALLBACK_CODES):
+                code = err_code if isinstance(err_code, str) and err_code in _DISPATCH_FALLBACK_CODES else "adapter_offline"
+                raise _error(status, code)
             raise _error(status, "dispatch_failed")
         receipt = object_body(data)
         if receipt.get("status") == "timeout":
@@ -848,13 +1106,35 @@ class Automations:
         self._bind(run, task=_Turn(binding["task_id"], binding["turn_count"], receipt["thread_id"],
                                    binding["turn_id"], start_seq))
 
-    def _execute(self, run, epoch, target, prompt, room_dispatch, mentions):
+    def _execute(self, run, epoch, target, prompt, room_dispatch, mentions, schedule=None):
         try:
             with self.hub.write_scope(expected_epoch=epoch, allow_demo=False):
                 self._guard(run)
                 if room_dispatch is None:
-                    self._thread(run, epoch, target, prompt)
-                    return
+                    try:
+                        self._thread(run, epoch, target, prompt)
+                        return
+                    except Exception as exc:
+                        if (not run.fallback_used and self.clock() < run.deadline
+                                and isinstance(schedule, dict) and schedule.get("fallback_on_429") is True
+                                and _is_dispatch_fallback_error(exc)):
+                            primary = target.get("adapter_id")
+                            fallback = self._pick_fallback_adapter(primary, schedule)
+                            if fallback:
+                                fb_target = _fallback_target(target, fallback)
+                                with self._lock:
+                                    if self._running.get(run.run_id) is not run:
+                                        raise TimeoutError
+                                    run.fallback_used = True
+                                    run.fallback_from = primary
+                                    run.effective_adapter = fallback
+                                    run.task = None
+                                    run.projection = None
+                                    if run.worktree_task_id and not run.worktree_task_id.endswith("-fb"):
+                                        run.worktree_task_id = f"{run.worktree_task_id}-fb"
+                                self._thread(run, epoch, fb_target, prompt)
+                                return
+                        raise
                 args = (target["room_id"], prompt, run.run_id)
                 self._begin_dispatch(run)
                 try:
@@ -879,7 +1159,17 @@ class Automations:
             if not self.hub.closed.is_set():
                 timeout = isinstance(exc, TimeoutError) or getattr(exc, "status", None) in (408, 504)
                 reason = exc.code if isinstance(exc, _InvalidThreadTarget) else None
-                self._finish(run, "timeout" if timeout else "failed", reason)
+                if timeout:
+                    err_code = "timeout"
+                elif isinstance(exc, AdapterError) and (exc.status == 429 or exc.code == "rate_limited"):
+                    err_code = "rate_limited"
+                elif isinstance(exc, _InvalidThreadTarget):
+                    err_code = exc.code
+                elif isinstance(exc, AdapterError) and exc.code in _DISPATCH_FALLBACK_CODES:
+                    err_code = exc.code
+                else:
+                    err_code = "dispatch_failed"
+                self._finish(run, "timeout" if timeout else "failed", reason, error_code=err_code)
         finally:
             with self._lock:
                 run.dispatching = False
@@ -937,8 +1227,20 @@ class Automations:
             status = self._confirmed_room_status(run)
         self._finish(run, status, deadline_checked=True)
 
-    def _finish(self, run, status, reason=None, *, deadline_checked=False):
+    def _finish(self, run, status, reason=None, *, deadline_checked=False, error_code=None):
         # Never persist adapter output, exceptions, prompts or incoming headers.
+        live_excerpt = None
+        if status == "ok" and run.task is not None and not self.hub.closed.is_set():
+            adapter_hint = run.effective_adapter
+            if not adapter_hint:
+                with suppress(Exception), self.hub.store.transaction() as db:
+                    trow = db.execute("SELECT target_json FROM automations WHERE id=?", (run.auto_id,)).fetchone()
+                    if trow:
+                        parsed = decode_json(trow["target_json"])
+                        if isinstance(parsed, dict):
+                            adapter_hint = parsed.get("adapter_id")
+            if adapter_hint:
+                live_excerpt = self._read_live_excerpt(self.hub.local_id, adapter_hint, run.task.thread_id)
         auto_meta = None
         with self._lock:
             if self._running.get(run.run_id) is not run:
@@ -947,34 +1249,69 @@ class Automations:
                 now = self.clock()
                 # Commit time is not completion time for an already reconciled receipt.
                 if not deadline_checked and now >= run.deadline:
-                    status, reason = "timeout", None
+                    status, reason, error_code = "timeout", None, "timeout"
                 summary = f"Automation {run.run_id}: {reason or status}"
-                changed = db.execute("""UPDATE automation_runs SET status=?, finished_at=?, summary=?
+                auto_row = db.execute(
+                    "SELECT name, target_kind, target_json, schedule_json FROM automations WHERE id=?",
+                    (run.auto_id,),
+                ).fetchone()
+                digest = {}
+                target_obj = {}
+                target_kind = auto_row["target_kind"] if auto_row is not None else None
+                if auto_row is not None and auto_row["target_json"]:
+                    with suppress(ValueError, RecursionError):
+                        parsed_t = decode_json(auto_row["target_json"])
+                        if isinstance(parsed_t, dict):
+                            target_obj = parsed_t
+                bound_thread_id = (run.task.thread_id if run.task is not None else None) or target_obj.get("thread_id")
+                effective_adapter = run.effective_adapter or target_obj.get("adapter_id")
+                target_node_id = target_obj.get("node_id") or (self.hub.local_id if target_kind == "thread" else None)
+                if target_kind == "thread":
+                    if effective_adapter:
+                        digest["target_adapter"] = effective_adapter
+                    if target_node_id:
+                        digest["node_id"] = target_node_id
+                    if bound_thread_id:
+                        digest["thread_id"] = bound_thread_id
+                    if run.fallback_from:
+                        digest["fallback_from"] = run.fallback_from
+                if status != "ok":
+                    code = error_code or ("timeout" if status == "timeout" else (reason or "failed"))
+                    if isinstance(code, str) and re.fullmatch(r"[a-z0-9_]{1,64}", code):
+                        digest["error_code"] = code
+                elif target_kind == "thread" and bound_thread_id:
+                    excerpt = live_excerpt
+                    if excerpt is None:
+                        with suppress(Exception):
+                            excerpt = _excerpt_from_db(db, target_node_id, effective_adapter, bound_thread_id, run.task)
+                    if excerpt:
+                        digest["excerpt"] = excerpt
+                digest_json = encode_json(digest).decode() if digest else None
+                changed = db.execute("""UPDATE automation_runs SET status=?, finished_at=?, summary=?, digest_json=?
                                         WHERE run_id=? AND status='running'""",
-                                     (status, now, summary, run.run_id)).rowcount
-                if changed:
-                    auto_row = db.execute(
-                        "SELECT name, target_kind, target_json, schedule_json FROM automations WHERE id=?",
-                        (run.auto_id,),
-                    ).fetchone()
-                    if auto_row is not None:
-                        auto_meta = (
-                            auto_row["name"],
-                            auto_row["target_kind"],
-                            auto_row["target_json"],
-                            auto_row["schedule_json"],
-                            run.task.thread_id if run.task is not None else None,
-                        )
+                                     (status, now, summary, digest_json, run.run_id)).rowcount
+                if changed and auto_row is not None:
+                    auto_meta = (
+                        auto_row["name"],
+                        auto_row["target_kind"],
+                        auto_row["target_json"],
+                        auto_row["schedule_json"],
+                        run.task.thread_id if run.task is not None else None,
+                        effective_adapter,
+                        run.fallback_from,
+                    )
             drain = status == "timeout" and (
                 run.task is not None or (run.room is not None and not run.room_status) or run.dispatching
             )
             cancel_now = drain and (run.task is not None or run.room is not None)
             if drain:
                 self._enqueue_drain(run)
+            run.prompt = None
             del self._running[run.run_id]
         if changed and not self.hub.demo_mode and not self.hub.closed.is_set():
             notify_desktop, notify_mobile = True, True
-            auto_name, target_kind, target_json, schedule_json, bound_thread_id = auto_meta or ("", None, None, None, None)
+            (auto_name, target_kind, target_json, schedule_json,
+             bound_thread_id, effective_adapter, fallback_from) = auto_meta or ("", None, None, None, None, None, None)
             if schedule_json is not None:
                 sched = _parse_schedule(schedule_json) or {}
                 notify_desktop = bool(sched.get("notify_desktop", True))
@@ -1003,8 +1340,12 @@ class Automations:
                         if target_kind == "thread":
                             if target.get("node_id"):
                                 payload["node_id"] = target["node_id"]
-                            if target.get("adapter_id"):
-                                payload["adapter_id"] = target["adapter_id"]
+                            adapter_val = effective_adapter or target.get("adapter_id")
+                            if adapter_val:
+                                payload["adapter_id"] = adapter_val
+                                payload["target_adapter"] = adapter_val
+                            if fallback_from:
+                                payload["fallback_from"] = fallback_from
                             thread_id = bound_thread_id or target.get("thread_id")
                             if thread_id:
                                 payload["thread_id"] = thread_id
@@ -1110,20 +1451,52 @@ class Automations:
                                 WHERE t.node_id=? AND t.adapter_id=? AND (t.thread_id=? OR tr.initial_thread_id=?)
                                   AND t.revoked=0 AND r.request_id LIKE 'automation-%'""", (*key, key[2])).fetchone()
             if row and (replacing or row["state"] in _TERMINAL_STATES):
-                run_id = row["request_id"].removeprefix("automation-")
+                raw_req = row["request_id"]
+                run_id = raw_req.removeprefix("automation-").removesuffix("-fb")
                 run = self._running.get(run_id) or self._draining.get(run_id)
                 # Replacing the thread or seeing a duplicate must not re-date an earlier terminal.
-                if run and (not run.projection or run.projection[2] not in _TERMINAL_STATES):
+                if run and raw_req == run.request_id and (not run.projection or run.projection[2] not in _TERMINAL_STATES):
                     run.projection = (row["id"], row["turn_count"], row["state"], self.clock())
 
     @staticmethod
     def _turn_row(db, run):
         turn = run.task
-        return db.execute("""SELECT t.node_id, t.node_generation, t.adapter_id, t.thread_id, t.state, t.turn_count,
+        return db.execute("""SELECT t.node_id, t.node_generation, t.adapter_id, t.thread_id, t.workspace_id,
+                                    t.state, t.turn_count, t.last_error,
                                     r.turn_id, r.node_instance_id, r.turn_seq, r.request_id
                              FROM tasks t JOIN task_receipts r ON r.task_id=t.id
                              WHERE t.id=? AND r.turn_count=? AND t.revoked=0 AND r.request_id=?""",
-                          (turn.task_id, turn.turn_count, "automation-" + run.run_id)).fetchone()
+                          (turn.task_id, turn.turn_count, run.request_id)).fetchone()
+
+    @classmethod
+    def _turn_quota_failure(cls, db, run):
+        turn = run.task
+        if turn is None:
+            return False
+        row = cls._turn_row(db, run)
+        if not row:
+            return False
+        if row["last_error"] and classify_quota_failure(None, row["last_error"]).is_quota_error:
+            return True
+        scope = row["node_id"], row["adapter_id"], turn.thread_id, row["thread_id"]
+        turn_id = turn.turn_id or row["turn_id"]
+        events = db.execute("""SELECT payload_json FROM events
+                               WHERE node_id=? AND adapter_id=? AND thread_id IN (?,?) AND node_generation=? AND seq>?
+                                 AND type='turn.failed'
+                               ORDER BY seq DESC LIMIT 5""",
+                            (*scope, row["node_generation"], turn.start_seq)).fetchall()
+        for event in events:
+            with suppress(ValueError, RecursionError):
+                payload = json.loads(event["payload_json"]).get("payload", {})
+                if not isinstance(payload, dict):
+                    continue
+                ev_turn = payload.get("turn_id") or payload.get("turnId")
+                if turn_id and ev_turn and ev_turn != turn_id:
+                    continue
+                code, msg = _payload_failure_info(payload)
+                if classify_quota_failure(code, msg).is_quota_error:
+                    return True
+        return False
 
     @classmethod
     def _turn_status(cls, db, run):
@@ -1200,19 +1573,49 @@ class Automations:
     def tick(self, epoch=None):
         if epoch is None:
             epoch = self.hub.mode_epoch()
-        finished, probe = [], []
+        finished, probe, fallbacks = [], [], []
         with self.hub.write_scope(expected_epoch=epoch, allow_demo=False):
             with self._lock, self.hub.store.transaction() as db:
                 now = self.clock()
                 for run in self._running.values():
                     if run.task and (status := self._turn_status(db, run)):
-                        finished.append((run, status))
+                        if status == "failed":
+                            is_quota = self._turn_quota_failure(db, run)
+                            if is_quota and not run.fallback_used and now < run.deadline and run.prompt is not None:
+                                auto_row = db.execute(
+                                    "SELECT target_kind, target_json, schedule_json FROM automations WHERE id=?",
+                                    (run.auto_id,),
+                                ).fetchone()
+                                sched = _parse_schedule(auto_row["schedule_json"]) if auto_row else None
+                                if (auto_row and auto_row["target_kind"] == "thread"
+                                        and isinstance(sched, dict) and sched.get("fallback_on_429") is True):
+                                    turn_row = self._turn_row(db, run)
+                                    target = decode_json(auto_row["target_json"])
+                                    primary = (turn_row["adapter_id"] if turn_row else None) or run.effective_adapter or target.get("adapter_id")
+                                    fallback = self._pick_fallback_adapter(primary, sched)
+                                    if fallback:
+                                        resolved_ws = turn_row["workspace_id"] if turn_row else None
+                                        fb_target = _fallback_target(target, fallback, resolved_workspace=resolved_ws)
+                                        run.fallback_used = True
+                                        run.fallback_from = primary
+                                        run.effective_adapter = fallback
+                                        run.task = None
+                                        run.projection = None
+                                        run.dispatching = True
+                                        if run.worktree_task_id and not run.worktree_task_id.endswith("-fb"):
+                                            run.worktree_task_id = f"{run.worktree_task_id}-fb"
+                                        fallbacks.append((run, run.epoch if run.epoch is not None else epoch,
+                                                          fb_target, run.prompt, sched))
+                                        continue
+                            finished.append((run, status, "rate_limited" if is_quota else None))
+                        else:
+                            finished.append((run, status, None))
                     elif run.room and run.room_status:
-                        finished.append((run, run.room_status))
+                        finished.append((run, run.room_status, None))
                     elif now >= run.deadline:
-                        finished.append((run, "timeout"))
+                        finished.append((run, "timeout", "timeout"))
                     elif run.room and self._room_inactive(db, run.room):
-                        finished.append((run, "failed"))
+                        finished.append((run, "failed", None))
                 for run_id, run in list(self._draining.items()):
                     if (run.task and self._turn_status(db, run) is not None
                             or run.room and self._room_inactive(db, run.room, draining=True)):
@@ -1233,8 +1636,14 @@ class Automations:
                     with self._lock:
                         if self._draining.get(run.run_id) is run:
                             del self._draining[run.run_id]
-            for run, status in finished:
-                self._finish(run, status, deadline_checked=True)
+            for run, fb_epoch, fb_target, fb_prompt, fb_sched in fallbacks:
+                try:
+                    Thread(target=self._execute, args=(run, fb_epoch, fb_target, fb_prompt, None, None, fb_sched),
+                           name="hyperade-automation-fallback", daemon=True).start()
+                except Exception:
+                    self._finish(run, "failed", deadline_checked=True, error_code="dispatch_failed")
+            for run, status, err_code in finished:
+                self._finish(run, status, deadline_checked=True, error_code=err_code)
             for auto_id in due:
                 try:
                     self.submit(auto_id, epoch)

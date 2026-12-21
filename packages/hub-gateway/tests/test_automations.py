@@ -1666,9 +1666,262 @@ class AutomationTests(unittest.TestCase):
             self.assertEqual(ev4["payload"]["target_kind"], "thread")
             self.assertEqual(ev4["payload"]["node_id"], self.hub.local_id)
             self.assertEqual(ev4["payload"]["adapter_id"], "codex")
+            self.assertEqual(ev4["payload"]["target_adapter"], "codex")
             self.assertEqual(ev4["payload"]["thread_id"], "thread-bound-42")
             self.assertIs(ev4["payload"]["notify_desktop"], True)
             self.assertEqual(mobile.call_count, 2)
+
+    def test_schedule_fallback_validation_and_legacy_compatibility(self):
+        self.hub.automations.stop()
+        # Legacy rule without schedule_json stays unchanged.
+        legacy = self.create(id="fb-legacy", trigger_kind="interval", interval_s=120, webhook_mode=None, secret=None)
+        self.assertNotIn("schedule", legacy)
+
+        # Valid fallback_on_429 + fallback_adapter_id (explicit & null) across interval and webhook schedules.
+        ok1 = self.create(
+            id="fb-daily", trigger_kind="interval", interval_s=None, webhook_mode=None, secret=None,
+            schedule={"mode": "daily", "time": "09:00", "fallback_on_429": True, "fallback_adapter_id": "claude-code"},
+        )
+        self.assertEqual(ok1["schedule"]["fallback_on_429"], True)
+        self.assertEqual(ok1["schedule"]["fallback_adapter_id"], "claude-code")
+
+        ok2 = self.create(
+            id="fb-wh",
+            schedule={"mode": "webhook", "notify_desktop": True, "notify_mobile": False,
+                      "fallback_on_429": True, "fallback_adapter_id": None},
+        )
+        self.assertEqual(ok2["schedule"]["fallback_on_429"], True)
+        self.assertIsNone(ok2["schedule"]["fallback_adapter_id"])
+
+        # Invalid values rejected with 400 and proper field names.
+        base = dict(id="fb-bad", trigger_kind="interval", interval_s=None, webhook_mode=None, secret=None)
+        for bad_sched, expected_field in (
+            ({"mode": "daily", "fallback_on_429": "yes"}, "schedule.fallback_on_429"),
+            ({"mode": "daily", "fallback_on_429": 1}, "schedule.fallback_on_429"),
+            ({"mode": "daily", "fallback_adapter_id": ""}, "schedule.fallback_adapter_id"),
+            ({"mode": "daily", "fallback_adapter_id": "../bad"}, "schedule.fallback_adapter_id"),
+            ({"mode": "daily", "fallback_adapter_id": 123}, "schedule.fallback_adapter_id"),
+        ):
+            with self.subTest(bad_sched=bad_sched):
+                res = self.api("POST", ROOT, RULE | base | {"schedule": bad_sched}, status=400)
+                self.assertEqual(res["field"], expected_field)
+
+        # Reserved id "brief" cannot shadow GET /api/automations/brief.
+        self.api("POST", ROOT, RULE | {"id": "brief"}, status=400)
+
+    def test_dispatch_429_auto_fallback_succeeds_and_caps_at_one_retry(self):
+        ws = self.root / "ws-fb-dispatch"
+        ws.mkdir()
+        primary = _make_adapter("local", "codex", ws)
+        backup = _make_adapter("local", "claude-code", ws)
+
+        def fail_429(req):
+            raise AdapterError(429, "rate_limited", "Quota exhausted")
+
+        primary.start_turn.side_effect = fail_429
+        backup.get_thread.return_value["messages"] = [
+            {"role": "user", "text": "check"},
+            {"role": "assistant", "text": "Backup finished cleanly."},
+        ]
+        app = NodeApp("local", data_dir=self.root / "node-fb1", private_seed=os.urandom(32), embedded=True,
+                      drop_enabled=False, adapters={"codex": primary, "claude-code": backup}, auto_probe=False)
+        self.start(EmbeddedNode(app))
+        self.hub.automations.stop()
+
+        self.create(
+            id="fb-disp", trigger_kind="interval", interval_s=None, webhook_mode=None, secret=None,
+            target_kind="thread",
+            target={"node_id": "local", "adapter_id": "codex", "workspace_id": str(ws), "model": "o3", "effort": "high"},
+            schedule={"mode": "daily", "time": "09:00", "notify_desktop": True, "notify_mobile": False,
+                      "fallback_on_429": True},
+            timeout_s=60,
+        )
+        res = self.api("POST", ROOT + "/fb-disp/run", {}, status=202)
+        self.wait_for(lambda: len(backup._captured) == 1)
+        turn = backup._captured[0]
+        self.assertEqual(turn.request_id, f"automation-{res['run_id']}-fb")
+        self.assertIsNone(turn.model)
+        self.assertIsNone(turn.effort)
+        self.assertIsNone(turn.thread_id)
+        self.wait_for(lambda: self.hub.automations._running.get(res["run_id"])
+                      and self.hub.automations._running[res["run_id"]].task is not None)
+
+        self.hub._publish(dict(node_id="local", adapter_id="claude-code", thread_id="local-claude-code-rev-1",
+                               type="turn.completed", payload={"turn_id": "turn-1", "status": "completed"}), demo=False)
+        self.tick()
+        run_row = self.api("GET", ROOT + "/fb-disp/runs")["runs"][0]
+        self.assertEqual(run_row["status"], "ok")
+        self.assertEqual(run_row["digest"]["target_adapter"], "claude-code")
+        self.assertEqual(run_row["digest"]["fallback_from"], "codex")
+        self.assertEqual(run_row["digest"]["excerpt"], "Backup finished cleanly.")
+
+        with self.hub.store.transaction() as db:
+            ev_row = db.execute(
+                "SELECT seq, payload_json FROM events WHERE type='automation.run_finished' ORDER BY seq DESC LIMIT 1"
+            ).fetchone()
+        ev = json.loads(ev_row["payload_json"])
+        ev["seq"] = ev_row["seq"]
+        validate_agent_event(ev)
+        self.assertEqual(ev["payload"]["target_adapter"], "claude-code")
+        self.assertEqual(ev["payload"]["fallback_from"], "codex")
+
+        # When backup ALSO returns 429, fail immediately after at most 1 fallback (no infinite retry).
+        calls = {"primary": 0, "backup": 0}
+
+        def count_primary(req):
+            calls["primary"] += 1
+            raise AdapterError(429, "rate_limited", "Primary exhausted")
+
+        def count_backup(req):
+            calls["backup"] += 1
+            raise AdapterError(429, "rate_limited", "Backup exhausted")
+
+        primary.start_turn.side_effect = count_primary
+        backup.start_turn.side_effect = count_backup
+        self.api("POST", ROOT + "/fb-disp/run", {}, status=202)
+        self.wait_for(lambda: len(self.api("GET", ROOT + "/fb-disp/runs")["runs"]) == 2
+                      and self.api("GET", ROOT + "/fb-disp/runs")["runs"][0]["status"] != "running")
+        failed_row = self.api("GET", ROOT + "/fb-disp/runs")["runs"][0]
+        self.assertEqual(failed_row["status"], "failed")
+        self.assertEqual(failed_row["digest"]["error_code"], "rate_limited")
+        self.assertEqual(calls, {"primary": 1, "backup": 1})
+
+    def test_turn_execution_429_auto_fallback_reruns_and_succeeds(self):
+        ws = self.root / "ws-fb-turn"
+        ws.mkdir()
+        primary = _make_adapter("local", "codex", ws)
+        backup = _make_adapter("local", "agy-acp", ws)
+        backup.get_thread.return_value["messages"] = [
+            {"role": "assistant", "text": "Antigravity recovered the run."},
+        ]
+        app = NodeApp("local", data_dir=self.root / "node-fb2", private_seed=os.urandom(32), embedded=True,
+                      drop_enabled=False, adapters={"codex": primary, "agy-acp": backup}, auto_probe=False)
+        self.start(EmbeddedNode(app))
+        self.hub.automations.stop()
+
+        self.create(
+            id="fb-turn", trigger_kind="interval", interval_s=None, webhook_mode=None, secret=None,
+            target_kind="thread",
+            target={"node_id": "local", "adapter_id": "codex", "workspace_id": str(ws)},
+            schedule={"mode": "daily", "time": "09:00", "fallback_on_429": True, "fallback_adapter_id": "agy-acp"},
+            timeout_s=60,
+        )
+        res = self.api("POST", ROOT + "/fb-turn/run", {}, status=202)
+        self.wait_for(lambda: len(primary._captured) == 1)
+        # Wait until run is bound to primary turn.
+        self.wait_for(lambda: self.hub.automations._running.get(res["run_id"])
+                      and self.hub.automations._running[res["run_id"]].task is not None)
+
+        # Primary turn fails mid-execution with 429 rate_limited.
+        self.hub._publish(dict(node_id="local", adapter_id="codex", thread_id="local-codex-rev-1",
+                               type="turn.failed", payload={"turn_id": "turn-1", "code": "rate_limited", "message": "HTTP 429"}),
+                          demo=False)
+        self.tick()
+
+        # Backup adapter should receive the fallback turn.
+        self.wait_for(lambda: len(backup._captured) == 1)
+        self.assertEqual(backup._captured[0].request_id, f"automation-{res['run_id']}-fb")
+        self.wait_for(lambda: self.hub.automations._running.get(res["run_id"])
+                      and self.hub.automations._running[res["run_id"]].task is not None)
+
+        # Backup completes cleanly -> overall automation run succeeds with fallback digest!
+        self.hub._publish(dict(node_id="local", adapter_id="agy-acp", thread_id="local-agy-acp-rev-1",
+                               type="turn.completed", payload={"turn_id": "turn-1", "status": "completed"}), demo=False)
+        self.tick()
+        run_row = self.api("GET", ROOT + "/fb-turn/runs")["runs"][0]
+        self.assertEqual(run_row["status"], "ok")
+        self.assertEqual(run_row["digest"]["target_adapter"], "agy-acp")
+        self.assertEqual(run_row["digest"]["fallback_from"], "codex")
+        self.assertEqual(run_row["digest"]["excerpt"], "Antigravity recovered the run.")
+
+    def test_digest_excerpt_redacts_secrets_and_truncates_to_240(self):
+        ws = self.root / "ws-redact"
+        ws.mkdir()
+        adapter = _make_adapter("local", "codex", ws)
+        long_body = ("Result ok.   api_key=sk-supersecret1234567890   "
+                     "Authorization: Bearer topsecret-token-xyz\n\n" + ("Summary detail " * 30))
+        adapter.get_thread.return_value["messages"] = [
+            {"role": "user", "text": "PRIVATE_USER_PROMPT_DO_NOT_EXPOSE"},
+            {"role": "assistant", "text": long_body},
+        ]
+        app = NodeApp("local", data_dir=self.root / "node-red", private_seed=os.urandom(32), embedded=True,
+                      drop_enabled=False, adapters={"codex": adapter}, auto_probe=False)
+        self.start(EmbeddedNode(app))
+        self.hub.automations.stop()
+
+        self.create(
+            id="redact-job", trigger_kind="interval", interval_s=None, webhook_mode=None, secret=None,
+            target_kind="thread", prompt_template="PRIVATE_USER_PROMPT_DO_NOT_EXPOSE",
+            target={"node_id": "local", "adapter_id": "codex", "workspace_id": str(ws)},
+            schedule={"mode": "daily", "time": "09:00"}, timeout_s=60,
+        )
+        res = self.api("POST", ROOT + "/redact-job/run", {}, status=202)
+        self.wait_for(lambda: self.hub.automations._running.get(res["run_id"])
+                      and self.hub.automations._running[res["run_id"]].task is not None)
+        self.hub._publish(dict(node_id="local", adapter_id="codex", thread_id="local-codex-rev-1",
+                               type="turn.completed", payload={"turn_id": "turn-1", "status": "completed"}), demo=False)
+        self.tick()
+        run_row = self.api("GET", ROOT + "/redact-job/runs")["runs"][0]
+        excerpt = run_row["digest"]["excerpt"]
+        self.assertLessEqual(len(excerpt), 240)
+        self.assertIn("[REDACTED]", excerpt)
+        self.assertNotIn("sk-supersecret1234567890", excerpt)
+        self.assertNotIn("topsecret-token-xyz", excerpt)
+        self.assertNotIn("PRIVATE_USER_PROMPT_DO_NOT_EXPOSE", excerpt)
+        self.assertNotIn("\n", excerpt)
+
+    def test_automations_brief_endpoint_aggregation_and_validation(self):
+        self.hub.automations.stop()
+        self.now = 1800000000
+        self.create(id="b-1", name="Morning Audit", trigger_kind="interval", interval_s=86400,
+                    webhook_mode=None, secret=None, target_kind="thread",
+                    target={"node_id": self.hub.local_id, "adapter_id": "codex", "workspace_id": "ws-1"})
+        self.create(id="b-2", name="Swarm Check", trigger_kind="interval", interval_s=86400,
+                    webhook_mode=None, secret=None, target_kind="room", target={"room_id": "r-1"})
+
+        with self.hub.store.transaction() as db:
+            # 30 hours ago (excluded from default 24h, included in 48h).
+            db.execute(
+                """INSERT INTO automation_runs(run_id, auto_id, status, started_at, finished_at, summary, digest_json)
+                   VALUES ('old-1', 'b-1', 'ok', ?, ?, 'old ok', ?)""",
+                (self.now - 30 * 3600, self.now - 30 * 3600 + 10, json.dumps({"excerpt": "Old brief", "target_adapter": "codex"})),
+            )
+            # 2 hours ago.
+            db.execute(
+                """INSERT INTO automation_runs(run_id, auto_id, status, started_at, finished_at, summary, digest_json)
+                   VALUES ('new-1', 'b-2', 'ok', ?, ?, 'room ok', NULL)""",
+                (self.now - 7200, self.now - 7190),
+            )
+            # 1 hour ago with fallback digest.
+            db.execute(
+                """INSERT INTO automation_runs(run_id, auto_id, status, started_at, finished_at, summary, digest_json)
+                   VALUES ('new-2', 'b-1', 'ok', ?, ?, 'audit ok', ?)""",
+                (self.now - 3600, self.now - 3500, json.dumps({
+                    "excerpt": "All green", "target_adapter": "agy-acp", "fallback_from": "codex",
+                    "node_id": self.hub.local_id, "thread_id": "th-7",
+                })),
+            )
+
+        brief24 = self.api("GET", ROOT + "/brief")
+        self.assertEqual(brief24["rules_count"], 2)
+        self.assertEqual(brief24["hours"], 24)
+        self.assertEqual([r["run_id"] for r in brief24["runs"]], ["new-2", "new-1"])
+        self.assertEqual(brief24["runs"][0]["auto_name"], "Morning Audit")
+        self.assertEqual(brief24["runs"][0]["digest"]["fallback_from"], "codex")
+        self.assertEqual(brief24["runs"][0]["digest"]["excerpt"], "All green")
+
+        brief48 = self.api("GET", ROOT + "/brief?hours=48")
+        self.assertEqual(brief48["hours"], 48)
+        self.assertEqual([r["run_id"] for r in brief48["runs"]], ["new-2", "new-1", "old-1"])
+
+        # Parameter, method, and auth checks.
+        for bad_q in ("?hours=0", "?hours=169", "?hours=abc", "?hours=24&extra=1"):
+            self.api("GET", ROOT + "/brief" + bad_q, status=400)
+        self.api("POST", ROOT + "/brief", {}, status=405)
+        self.api("DELETE", ROOT + "/brief", status=405)
+        self.api("GET", ROOT + "/brief", auth=False, status=401)
+        server, remote = self.tunnel()
+        self.api("GET", ROOT + "/brief", server=server, auth=False, headers=remote, status=403)
 
 
 class MemoryTests(unittest.TestCase):

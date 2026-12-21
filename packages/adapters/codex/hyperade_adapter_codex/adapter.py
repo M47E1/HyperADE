@@ -9,7 +9,7 @@ from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import Condition, Lock, Thread
-from time import monotonic, sleep
+from time import monotonic, sleep, time
 from typing import ClassVar
 from uuid import uuid4
 
@@ -35,7 +35,7 @@ from hyperade_adapter_base.workspaces import WorkspaceCatalog
 from ._projection import Items, messages
 from ._room import RoomLink
 from .approvals import blocked_prompt, has_secret, require_reviewable
-from .rpc import MAX_LINE, RpcConnection
+from .rpc import MAX_LINE, RpcConnection, _is_rpc_quota_error, _retry_after
 
 APPROVALS = {
     "item/commandExecution/requestApproval", "item/fileChange/requestApproval",
@@ -66,6 +66,42 @@ def _receipt_field(reply, key, field, default=None):
 
 def _summary_fields(payload):
     return {key: payload[key] for key in _SUMMARY_FIELDS if _wire_text(payload.get(key))}
+
+
+def _enrich_quota_failure(target, source):
+    if not isinstance(target, dict) or not isinstance(source, dict):
+        return
+    turn = source.get("turn")
+    nested = turn.get("error") if isinstance(turn, dict) else None
+    candidates = [source]
+    for item in (source.get("error"), nested):
+        if isinstance(item, dict):
+            candidates.append(item)
+    hit = False
+    for obj in candidates:
+        info = obj.get("codexErrorInfo")
+        if isinstance(info, dict):
+            for detail in (info, *info.values()):
+                if isinstance(detail, dict) and _is_rpc_quota_error(detail.get("httpStatusCode"), None, None):
+                    hit = True
+        for key in ("code", "error_code", "status", "httpStatusCode", "codexErrorInfo"):
+            if key in obj and _is_rpc_quota_error(obj[key], None, None):
+                hit = True
+        for key in ("message", "additionalDetails"):
+            if isinstance(obj.get(key), str) and _is_rpc_quota_error(None, obj[key], None):
+                hit = True
+    if not hit:
+        return
+    target["code"] = "rate_limited"
+    if _retry_after is not None:
+        retry_after = None
+        for obj in candidates:
+            retry_after = _retry_after(obj, obj.get("message") if isinstance(obj.get("message"), str) else None)
+            if retry_after is not None:
+                break
+        if retry_after is not None:
+            target["retry_after_s"] = retry_after
+            target["retry_at"] = round(time() + retry_after, 3)
 
 
 def _codex_usage(source):
@@ -816,6 +852,8 @@ class CodexAdapter:
             self.events.publish("turn.metrics", dict(metrics, turn_id=turn), thread_id=tid)
         kind = "turn.completed" if status == "completed" else "turn.failed"
         terminal = _bounded_payload(dict(payload, turn_id=turn, status=status), terminal=True)
+        if kind == "turn.failed" and status not in ("cancelled", "canceled", "interrupted"):
+            _enrich_quota_failure(terminal, payload)
         self.events.publish(kind, terminal, thread_id=tid)
         self._updated(tid)
 
@@ -883,7 +921,9 @@ class CodexAdapter:
             if tid and _wire_text(p.get("turnId")):
                 self._ended(conn, tid, p["turnId"], "failed", p)
             else:
-                self.events.publish("turn.failed", _bounded_payload(p), thread_id=tid)
+                failed_payload = _bounded_payload(p)
+                _enrich_quota_failure(failed_payload, p)
+                self.events.publish("turn.failed", failed_payload, thread_id=tid)
         elif method == "thread/tokenUsage/updated" and tid:
             if metrics := _codex_usage(p):
                 active = self.active.get(tid)

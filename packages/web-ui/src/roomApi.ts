@@ -193,6 +193,8 @@ export interface AutomationSchedule {
   days?: number[];
   notify_desktop: boolean;
   notify_mobile: boolean;
+  fallback_on_429?: boolean;
+  fallback_adapter_id?: string | null;
 }
 export interface Automation {
   id: string;
@@ -215,6 +217,14 @@ export interface Automation {
   updated_at: number;
   secret: { configured: boolean };
 }
+export interface AutomationRunDigest {
+  excerpt?: string;
+  target_adapter?: string;
+  node_id?: string;
+  thread_id?: string;
+  fallback_from?: string;
+  error_code?: string;
+}
 export interface AutomationRun {
   run_id: string;
   auto_id: string;
@@ -224,6 +234,24 @@ export interface AutomationRun {
   started_at: number;
   finished_at: number | null;
   summary: string | null;
+  digest?: AutomationRunDigest | null;
+}
+export interface AutomationBriefItem {
+  run_id: string;
+  auto_id: string;
+  auto_name: string;
+  status: 'running' | 'ok' | 'failed' | 'timeout';
+  started_at: number;
+  finished_at: number | null;
+  summary: string | null;
+  target_kind: 'thread' | 'room';
+  target?: Record<string, unknown>;
+  digest?: AutomationRunDigest | null;
+}
+export interface AutomationBriefResponse {
+  rules_count: number;
+  hours: number;
+  runs: AutomationBriefItem[];
 }
 export type AutomationInput = Omit<Automation, 'id' | 'secret' | 'last_triggered_at' | 'created_at' | 'updated_at'>
   & { secret?: string | null };
@@ -268,7 +296,7 @@ const automationFields = new Set<string>([
   'target.room_id', 'target.node_id', 'target.adapter_id', 'target.workspace_id',
   'target.thread_id', 'target.model', 'target.effort', 'target.inject_memory',
   'schedule.mode', 'schedule.time', 'schedule.every_days', 'schedule.anchor_date', 'schedule.days',
-  'schedule.notify_desktop', 'schedule.notify_mobile',
+  'schedule.notify_desktop', 'schedule.notify_mobile', 'schedule.fallback_on_429', 'schedule.fallback_adapter_id',
 ]);
 
 function automationValidation(error: ApiError, secret?: string | null) {
@@ -300,3 +328,7 @@ export const runAutomation = (id: string) =>
   safeAutomationWrite(() => post<{ run_id: string; status: 'running' | string }>(`${rulePath(id)}/run`, {}));
 export const listRuns = (id: string, signal?: AbortSignal) =>
   apiFetch<{ runs: AutomationRun[] }>(`${rulePath(id)}/runs?limit=${pageSize}`, { signal });
+export const readAutomationBrief = (hours = 24, signal?: AbortSignal) => {
+  const safeHours = Number.isInteger(hours) && hours >= 1 && hours <= 168 ? hours : 24;
+  return apiFetch<AutomationBriefResponse>(`${automations}/brief?hours=${safeHours}`, { signal });
+};

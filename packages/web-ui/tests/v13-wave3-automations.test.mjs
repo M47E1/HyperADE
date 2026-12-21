@@ -150,7 +150,7 @@ test('RuleEditor builds contracted schedule payloads for daily, every_days, week
   await act(async () => { await props(view(), 'form')[0].onSubmit({ preventDefault() {} }); });
   assert.equal(saved[0].trigger_kind, 'interval');
   assert.equal(saved[0].interval_s, 86400);
-  assert.deepEqual(saved[0].schedule, { mode: 'daily', time: '09:00', notify_desktop: true, notify_mobile: false });
+  assert.deepEqual(saved[0].schedule, { mode: 'daily', time: '09:00', notify_desktop: true, notify_mobile: false, fallback_on_429: true });
   assert.deepEqual(saved[0].target, { node_id: 'local', adapter_id: 'agy-acp', workspace_id: 'ws-hyper' });
 
   // Switch to every_days (every 5 days at 18:00).
@@ -161,7 +161,7 @@ test('RuleEditor builds contracted schedule payloads for daily, every_days, week
   });
   await act(async () => { await props(view(), 'form')[0].onSubmit({ preventDefault() {} }); });
   assert.equal(saved[1].interval_s, 5 * 86400);
-  assert.deepEqual(saved[1].schedule, { mode: 'every_days', time: '18:00', every_days: 5, notify_desktop: true, notify_mobile: false });
+  assert.deepEqual(saved[1].schedule, { mode: 'every_days', time: '18:00', every_days: 5, notify_desktop: true, notify_mobile: false, fallback_on_429: true });
 
   // Switch to weekdays (Mon, Wed, Fri at 22:00).
   act(() => { button(view(), t('autoFreqWeekdays')).onClick(); });
@@ -172,7 +172,7 @@ test('RuleEditor builds contracted schedule payloads for daily, every_days, week
   });
   await act(async () => { await props(view(), 'form')[0].onSubmit({ preventDefault() {} }); });
   assert.equal(saved[2].interval_s, 86400);
-  assert.deepEqual(saved[2].schedule, { mode: 'weekdays', time: '22:00', days: [1, 3, 5], notify_desktop: true, notify_mobile: false });
+  assert.deepEqual(saved[2].schedule, { mode: 'weekdays', time: '22:00', days: [1, 3, 5], notify_desktop: true, notify_mobile: false, fallback_on_429: true });
 
   // Switch to fixed loop (every 4 hours).
   act(() => { button(view(), t('autoFreqAdvanced')).onClick(); });
@@ -180,7 +180,7 @@ test('RuleEditor builds contracted schedule payloads for daily, every_days, week
   await act(async () => { await props(view(), 'form')[0].onSubmit({ preventDefault() {} }); });
   assert.equal(saved[3].trigger_kind, 'interval');
   assert.equal(saved[3].interval_s, 14400);
-  assert.deepEqual(saved[3].schedule, { mode: 'interval_only', notify_desktop: true, notify_mobile: false });
+  assert.deepEqual(saved[3].schedule, { mode: 'interval_only', notify_desktop: true, notify_mobile: false, fallback_on_429: true });
 
   // Switch to webhook (github) -> password field now appears.
   act(() => { button(view(), t('autoAdvWebhook')).onClick(); });
@@ -189,7 +189,7 @@ test('RuleEditor builds contracted schedule payloads for daily, every_days, week
   assert.equal(saved[4].trigger_kind, 'webhook');
   assert.equal(saved[4].interval_s, null);
   assert.equal(saved[4].webhook_mode, 'github');
-  assert.deepEqual(saved[4].schedule, { mode: 'webhook', notify_desktop: true, notify_mobile: false });
+  assert.deepEqual(saved[4].schedule, { mode: 'webhook', notify_desktop: true, notify_mobile: false, fallback_on_429: true });
 });
 
 test('RuleEditor unlocks mobile notify switch when notify channel or phone reachability is active', async ctx => {
