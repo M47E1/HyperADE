@@ -1037,8 +1037,9 @@ async function recovery(c) {
   const { port, streams, documents } = c;
   c.down = true;
   await stop(c, c.hub);
-  await c.see('.statusline', 'Reconnecting');
-  await c.see('.statusline', 'OFFLINE');
+  await c.wait(gone, '.statusline');
+  await c.see('#main .notice.danger', 'Lost connection to the local Hub.');
+  await c.see('.page-foot', 'OFFLINE');
   await c.shot(c.name + '-offline.png');
   // BrowserSessions are process-local. Renew the cookie with a fresh one-use
   // ticket before any retry can hit the new process with a stale session.

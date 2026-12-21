@@ -26,6 +26,11 @@ const hooks = data(`
     if (!(i in state)) state[i] = typeof initial === 'function' ? initial() : initial;
     return [state[i], next => { state[i] = typeof next === 'function' ? next(state[i]) : next; }];
   }
+  export function useMemo(fn, deps) {
+    const i = cursor++, old = slots[i];
+    if (!old || deps.some((d, j) => d !== old.deps[j])) slots[i] = { deps, value: fn() };
+    return slots[i].value;
+  }
   export function useEffect(fn, deps) {
     const i = cursor++, old = slots[i];
     if (old && deps.every((d,j) => d === old.deps[j])) return;
@@ -82,6 +87,34 @@ test('isolation defaults on, persists opt-out and only recognizes a managed Git 
     assert.equal(value?.tree?.branch, id === 'linked' ? tree.branch : undefined);
   }
   assert.equal(calls.length, 5);
+});
+
+test('late workspace paths and equivalent targets reuse the same repository probe', async ctx => {
+  let path, signal;
+  const calls = mockApi(ctx, (url, init) => {
+    if (url.includes('/git/summary')) {
+      signal = init.signal;
+      return { git_available: true, is_git_repo: true, branch: tree.branch };
+    }
+    return [{ path: 'base' }, { ...tree, is_hyperade: true, path: 'linked' }];
+  });
+  const repo = fixture(() => useRepository({ ...target }, 'isolated', 0, path)[0]);
+  repo();
+  const first = signal;
+  path = 'linked';
+  repo();
+  assert.equal(first.aborted, false);
+  await setImmediate();
+  assert.equal(repo().tree.path, 'linked');
+  path = 'base';
+  assert.equal(repo().tree, undefined);
+  path = 'linked';
+  const value = repo();
+  assert.equal(value.tree.path, path);
+  assert.equal(value.primaryPath, 'base');
+  assert.deepEqual(calls.map(([url]) => url), [
+    agent + '/git/summary?workspace_id=isolated', agent + '/worktrees?workspace_id=isolated',
+  ]);
 });
 
 test('isolation needs a resolved workspace and a first commit; explicitly opting out never waits for Git', async ctx => {

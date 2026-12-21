@@ -1,6 +1,6 @@
-import { useEffect, useState } from 'preact/hooks';
+import { useEffect, useMemo, useState } from 'preact/hooks';
 import { ApiError, errorText } from '../api';
-import { deleteWorktree, readWorktrees, worktreePort, type GitAction, type Worktree } from '../commanderOpsApi';
+import { deleteWorktree, readWorktrees, worktreePort, type GitAction, type Worktree, type WorktreeEntry } from '../commanderOpsApi';
 import { t, translationFailed } from '../i18n';
 import { readGitSummary } from '../routeApi';
 import type { AgentTarget } from '../types';
@@ -31,7 +31,7 @@ const isRaceTree = (tree: Worktree) => tree.task_id.startsWith('race-') || tree.
 
 export function useRepository(target: AgentTarget, id: string, recovery: number, path?: string) {
   const scope = id ? JSON.stringify([target.node, target.adapter, id]) : '';
-  const [repo, setRepo] = useState<{ scope: string; value: Repository }>();
+  const [repo, setRepo] = useState<{ scope: string; value: Repository; branch?: string; entries?: WorktreeEntry[] }>();
   const [retry, setRetry] = useState(0);
   useEffect(() => {
     if (!id) { setRepo(current => (current ? undefined : current)); return; }
@@ -50,15 +50,21 @@ export function useRepository(target: AgentTarget, id: string, recovery: number,
       // A branch name alone does not prove this is a managed checkout; wait for worktrees before marking ready.
       const entries = await readWorktrees(target, id, AbortSignal.any([signal, AbortSignal.timeout(10_000)]));
       if (signal.aborted) return;
-      const tree = entries.find((row): row is typeof row & Worktree =>
-        row.is_hyperade && !!row.task_id && row.branch === summary.branch && (!path || row.path === path));
-      setRepo({ scope, value: tree ? { id, git, tree, primaryPath: entries[0].path } : { id, git, unborn: summary.unborn } });
+      setRepo({ scope, value: { id, git, unborn: summary.unborn }, branch: summary.branch, entries });
     }).catch(error => {
       if (!signal.aborted) setRepo({ scope, value: { id, git, error: errorText(error) } });
     });
     return () => abort.abort();
-  }, [target, id, recovery, path, retry, scope]);
-  return [repo && repo.scope === scope ? repo.value : undefined, () => setRetry(n => n + 1)] as const;
+  }, [target.node, target.adapter, id, recovery, retry, scope]);
+  const repository = useMemo<Repository | undefined>(() => {
+    if (repo?.scope !== scope) return;
+    const { entries, branch, value } = repo;
+    if (!entries) return value;
+    const tree = entries.find((row): row is typeof row & Worktree =>
+      row.is_hyperade && !!row.task_id && row.branch === branch && (!path || row.path === path));
+    return tree ? { id: value.id, git: value.git, tree, primaryPath: entries[0].path } : value;
+  }, [repo, scope, path]);
+  return [repository, () => setRetry(n => n + 1)] as const;
 }
 
 export function WorktreeBadge({ target, workspace, tree, disabled, busy, allowForce = true, run, removed }: {
