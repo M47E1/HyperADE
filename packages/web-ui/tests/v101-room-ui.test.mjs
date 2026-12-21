@@ -40,6 +40,7 @@ const hooks = data(`
 `);
 const { mount } = await import(hooks);
 const view = async (name, expose = '') => import(await moduleUrl('views/' + name + '.tsx', {
+  '../draftStore': await moduleUrl('draftStore.ts'),
   'preact/compat': import.meta.resolve('preact/compat'), 'preact/jsx-runtime': import.meta.resolve('preact/jsx-runtime'),
   'preact/hooks': hooks, '../roomApi': roomApi, '../api': apiUrl, '../i18n/room/zh-CN': await moduleUrl('i18n/room/zh-CN.ts'),
   '../App': stubs, '../state': stubs, '../ui': stubs, '../uiCore': stubs, '../types': stubs, '../routeApi': stubs,
@@ -79,7 +80,7 @@ test('seat stop never pauses the room; fresh sessions require an idle, enabled s
   const { calls, prompts } = mockApi(ctx);
   const card = mount(rooms.SeatCard);
   const show = (status = 'idle', disabled = false) => card({ seat: { ...seat, status }, snapshots: [], disabled, write });
-  const header = mount(rooms.RoomHeader)({ room, disabled: false, write });
+  const header = mount(rooms.RoomHeader)({ room, disabled: false, write, onRoom() {} });
   assert.equal(i18n.t('roomStop'), 'Stop seat');
   assert.equal(i18n.t('roomPause'), 'Pause room');
   button(show('busy'), 'roomStop').onClick();

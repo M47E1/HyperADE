@@ -343,6 +343,7 @@ test('Commander blocks cross-worktree handoff and sends only comments, preservin
       import { startTurn } from '../routeApi';
       import { readCheckpointDiff } from '../commanderOpsApi';
       export function bind(target, isolated, thread = '', draft = '', attachments = [], executionPolicy = 'default') {
+        const readiness = '', boundWorkspace = '', workspaceList = [], capabilities = {};
         const selection = { workspace: 'w' }, workspaces = [{ id: 'w' }], useRepository = () => [{ git: true }];
         const demo = false, blocked = false, uploading = false, running = false, restart = false, busy = '';
         const treeTask = {}, recovery = 0, isolationHint = () => '', created = undefined;
@@ -386,17 +387,17 @@ test('Commander blocks cross-worktree handoff and sends only comments, preservin
 
 test('Commander verifies the primary session before switching and only populates the verified scope', async () => {
   const { transfer } = await import(await moduleUrl('views/CommanderView.tsx', {}, source => `
-    export async function transfer(prompt, listed, actual, selected = actual, busyForTarget = () => false) {
+    export async function transfer(prompt, listed, actual, selected = actual, busyForTarget = () => false, draft = '') {
       const primaryReview = {}, target = {}, epoch = 1, selection = {}, live = {}, diffScope = 'primary-diff';
       const page = { threads: [{ id: 'child', workspace_id: 'child' }, { id: 'dest', workspace_id: listed }] };
       const isCurrent = () => true, getState = () => ({}), threadKey = (_, id) => id;
       const refreshThread = async (_, id) => { if (id !== 'dest') throw Error(); };
       const getThreadState = () => ({detail: {workspace_id: actual}});
-      let thread = 'child', draft, patch, chosen;
+      let thread = 'child', patch, chosen;
       const choose = (id, workspace) => { chosen = [id, workspace]; thread = id; selection.workspace = workspace; };
       const setActionError = () => {}, setMedia = setActionError, setMediaError = setActionError, clearContexts = setActionError;
       const prevScope = undefined, takeScopeExtPrompt = () => '';
-      const setDraft = value => draft = value, setPatch = value => patch = value;
+      const setDraft = value => draft = typeof value === 'function' ? value(draft) : value, setPatch = value => patch = value;
       ${source.slice(source.indexOf('  async function openPrimary('), source.indexOf('  const renderThreadRow'))}
       if (!await openPrimary('primary', prompt)) return false;
       live.detail = { workspace_id: selected };
@@ -407,9 +408,13 @@ test('Commander verifies the primary session before switching and only populates
   assert.equal(await transfer('resolve', 'primary', 'other'), false);
   assert.equal(await transfer('resolve', 'primary', 'primary', 'primary', () => true), false);
   assert.equal((await transfer('resolve', 'primary', 'primary', 'other')).draft, '');
+  assert.equal((await transfer('resolve', 'primary', 'primary', 'other', undefined, 'saved')).draft, 'saved');
   const chosen = ['dest', 'primary'];
   assert.deepEqual(await transfer('resolve', 'primary', 'primary'), { chosen, draft: 'resolve', patch: undefined });
   assert.deepEqual(await transfer('', 'primary', 'primary'), { chosen, draft: '', patch: { scope: 'primary-diff' } });
+  assert.deepEqual(await transfer('', 'primary', 'primary', 'primary', undefined, 'saved'),
+    { chosen, draft: 'saved', patch: { scope: 'primary-diff' } });
+  assert.equal((await transfer('resolve', 'primary', 'primary', 'primary', undefined, 'saved')).draft, 'saved\n\nresolve');
 });
 
 test('file chips use the workspace path style, never the browser platform', async ctx => {

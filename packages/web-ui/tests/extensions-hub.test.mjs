@@ -39,10 +39,12 @@ const hooksUrl = data(`
     useMemo(() => { prev?.cleanup?.(); return fn(); }, deps);
     slots[i].cleanup = slots[i].value;
   }
+  export const useLayoutEffect = useEffect;
 `);
 const { fixture } = await import(hooksUrl);
 
 const stateUrl = data(`
+  export const refreshMeshAfterWrite = async () => {};
   const blank = { approvals: [], artifacts: [], revision: 0 };
   const defaultNodes = () => [{ id: 'desk', name: 'Desk', online: true, adapters: [{ id: 'codex' }, { id: 'other' }] }];
   const state = {
@@ -118,6 +120,7 @@ const { ExtensionsHub } = await import(hubUrl);
 const opsUrl = await moduleUrl('commanderOpsApi.ts', { './api': apiUrl, './routeApi': routeApiUrl });
 const hUrl = await moduleUrl('splitHelpers.ts');
 const { AgentPane } = await import(await moduleUrl('views/CommanderView.tsx', {
+  '../draftStore': await moduleUrl('draftStore.ts'),
   'preact/jsx-runtime': jsx, 'preact/hooks': hooksUrl,
   'preact/compat': data('export const lazy = () => "lazy", memo = f => f, Suspense = ({ children }) => children;'),
   '../api': apiUrl, '../commanderOpsApi': opsUrl, '../routeApi': routeApiUrl, '../state': stateUrl, '../types': typesUrl,

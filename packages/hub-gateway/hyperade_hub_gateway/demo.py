@@ -75,7 +75,8 @@ class DemoAdapter:
             start = int(cursor or 0)
             if start < 0 or limit < 1:
                 raise ValueError("Invalid page")
-            rows = [{k: v for k, v in row.items() if k != "messages"} for row in reversed(self.threads.values())]
+            rows = [{k: v for k, v in row.items() if k not in ("messages", "artifacts")}
+                    for row in reversed(self.threads.values())]
             end = start + limit
             return {"threads": rows[start:end], "next_cursor": str(end) if end < len(rows) else None,
                         "has_more": end < len(rows)}
@@ -138,8 +139,11 @@ class DemoAdapter:
         with self.lock:
             if self.active.get(thread) is not active:
                 return
+            artifacts = self.threads[thread].setdefault("artifacts", [])
             for kind, mark in (("html", "1"), ("img", "2")):
                 url = f"/api/nodes/{self.node}/artifacts/{kind}/{self.node}_{mark * 32}"
+                if not any(item["url"] == url for item in artifacts):
+                    artifacts.append({"kind": kind, "url": url})
                 self._emit(thread, "turn.artifact", kind=kind, url=url)
             if "approval" in prompt.lower() or "approve" in prompt.lower():
                 active["approval"] = request_id = secrets.token_hex(10)
@@ -207,7 +211,7 @@ class DemoAdapter:
                 continue
             is_untracked = x == "?"
             if is_untracked:
-                if selected is None and untracked != "1":
+                if scope == "staged" or (selected is None and untracked != "1"):
                     continue
             elif (scope == "staged" and x == " ") or (scope == "unstaged" and y == " "):
                 continue

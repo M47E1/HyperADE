@@ -50,7 +50,7 @@ test('a slow initial mesh survives the 20s poll and cancellation of one caller',
   assert.equal(state.getState().meshError, '');
 });
 
-test('a write supersedes an older poll; late data cannot restore an unavailable selection', async ctx => {
+test('a write supersedes an older poll; late data cannot restore readiness or change the selected engine', async ctx => {
   const state = await loadState(ctx);
   let finish, signal;
   const snapshot = (event_cursor, probe_status) => Response.json({ event_cursor, nodes: [{
@@ -72,7 +72,8 @@ test('a write supersedes an older poll; late data cannot restore an unavailable 
   assert.equal(fetch.mock.callCount(), 3);
   assert.equal(state.getState().mesh.event_cursor, 3);
   assert.equal(state.getState().nodes[0].adapters.length, 2);
-  assert.equal(state.getState().selection.adapter, 'agy-acp');
+  assert.equal(state.getState().nodes[0].adapters[0].probe_status, 'not_installed');
+  assert.equal(state.getState().selection.adapter, 'codex');
   assert.equal(state.getState().meshLoading, false);
 });
 

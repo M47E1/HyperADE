@@ -36,6 +36,7 @@ const hooks = dataModule(`
 `);
 const ui = dataModule('export function Modal() {} export function Notice() {}');
 const view = async (file, expose = '') => import(await moduleUrl('views/' + file + '.tsx', {
+  '../draftStore': await moduleUrl('draftStore.ts'),
   'preact/compat': import.meta.resolve('preact/compat'), 'preact/jsx-runtime': import.meta.resolve('preact/jsx-runtime'),
   'preact/hooks': hooks, '../api': apiUrl, '../roomApi': roomApi, '../types': typesUrl,
   '../App': shellUrl, '../state': stateUrl, '../ui': ui, '../uiCore': ui,

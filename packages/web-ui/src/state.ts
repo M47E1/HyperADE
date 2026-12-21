@@ -79,6 +79,7 @@ interface State {
   themeError: string;
   theme: ThemeConfig;
   selection: Selection;
+  selectionPicked: boolean;
   dropNode: string;
   fleetSeats: FleetSeatsState;
   threads: ReadonlyMap<string, LiveThread>;
@@ -97,7 +98,7 @@ function locationTab(): Tab {
 
 function modeState(epoch: number) {
   return {
-    epoch, inboxCount: 0, roomsUnavailable: false, theme: defaultTheme, themeError: '', extensions: [], extensionsError: '', extensionsLoading: false,
+    epoch, selectionPicked: false, inboxCount: 0, roomsUnavailable: false, theme: defaultTheme, themeError: '', extensions: [], extensionsError: '', extensionsLoading: false,
     commanderBusy: new Map(), threads: new Map(), usage: new Map(), threadLists: new Map(), runningLists: new Map(),
   };
 }
@@ -187,7 +188,7 @@ export function controlSelectedTurn(target: AgentTarget, id: string, action: 'st
   if (!detail) throw new Error(t('readFirst'));
   return controlTurn(target, id, action, text, detail.turn_seq ?? turnSeq);
 }
-export const selectCommander = (selection: Selection) => update({ selection });
+export const selectCommander = (selection: Selection) => update({ selection, selectionPicked: true });
 export const getCommanderBusy = (state: State, target: AgentTarget = state.selection) => state.commanderBusy.get(agentKey(target));
 export function setCommanderBusy(epoch: number, target: AgentTarget, kind?: string) {
   if (epoch !== current.epoch) return;
@@ -285,10 +286,11 @@ function applyMesh(mesh: MeshState, requestedMode?: boolean, hubRtt?: number) {
   const nodes = meshNodes(mesh);
   const changed = demo !== current.demo;
   const selection = changed ? blankSelection : current.selection;
-  const node = nodes.find(row => row.id === selection.node && hasAvailableAgents(row))
-    ?? nodes.find(row => row.online !== false && hasAvailableAgents(row)) ?? nodes.find(hasAvailableAgents);
-  const adapter = node?.adapters.find(entry => entry.id === selection.adapter && isAvailableAgent(entry))?.id
-    ?? node?.adapters.find(isAvailableAgent)?.id ?? '';
+  const kept = nodes.find(row => row.id === selection.node);
+  const picked = kept?.adapters.find(entry => entry.id === selection.adapter);
+  const node = kept && (picked || hasAvailableAgents(kept)) ? kept
+    : nodes.find(row => row.online !== false && hasAvailableAgents(row)) ?? nodes.find(hasAvailableAgents);
+  const adapter = picked?.id ?? node?.adapters.find(isAvailableAgent)?.id ?? '';
   const valid = node?.id === selection.node && adapter === selection.adapter;
   const drop = changed ? '' : current.dropNode;
   const source = (demo ? nodes[0]?.id : mesh.self?.id) ?? nodes[0]?.id;
@@ -303,7 +305,7 @@ function applyMesh(mesh: MeshState, requestedMode?: boolean, hubRtt?: number) {
   update({ mesh, nodes, demo, meshError: '', dropNode, fleetSeats, hubRtt,
     ...(removed.size ? { threads: new Map([...current.threads].filter(([key]) => !removed.has(selectionFromKey(key).node))),
       runningLists: new Map([...current.runningLists].filter(([key]) => !removed.has(selectionFromKey(key).node))) } : {}),
-    selection: valid ? selection : { node: node?.id ?? '', adapter, workspace: '', thread: '' },
+    selection: valid ? selection : { ...blankSelection, node: node?.id ?? '', adapter },
     ...(changed ? { ...modeState(current.epoch + 1), connection: 'connecting' } : {}),
     ...(demo && current.tab.startsWith('ext/') ? { tab: 'topology' as const } : {}),
   });
@@ -721,7 +723,7 @@ async function recoverThreads(signal: AbortSignal, continuous = false) {
     if (!row.redirect && (row.running || row.approvals.length)) reads.add(key);
     // After a cursor reset the next frame can belong to a different turn.
     const stream = continuous && row.running && row.turn ? { messages: [] } : resetTurn;
-    threads.set(key, { ...row, ...stream, version: reset, artifacts: [] });
+    threads.set(key, { ...row, ...stream, version: reset, artifacts: row.running ? [] : row.artifacts });
   }
   update({ threads, runningLists: new Map(), recovery: current.recovery + 1, roomsUnavailable: false });
   const queue = reads.values();

@@ -230,6 +230,7 @@ const { fixture } = await import(hooks);
 const opsUrl = await moduleUrl('commanderOpsApi.ts', { './api': apiUrl, './routeApi': routeApiUrl });
 const uiUrl = data('export const Modal = "dialog", Notice = "notice";');
 const stateUrl = data(`
+  export const refreshMeshAfterWrite = async () => {};
   const blank = { approvals: [], artifacts: [], revision: 0 };
   const defaultNodes = () => [{ id: 'desk', name: 'Desk', online: true, adapters: ['codex', 'other', 'third'].map(id => ({ id })) }];
   const state = {
@@ -1266,6 +1267,7 @@ const cmdControl = {
 const cmdControlUrl = data(`export const ctrl = globalThis.__hyperadeCmdCtrl;`);
 globalThis.__hyperadeCmdCtrl = cmdControl;
 const cmdDeps = {
+  '../draftStore': await moduleUrl('draftStore.ts'),
   ...deps,
   'preact/compat': data('export const lazy = () => "lazy", memo = f => f, Suspense = ({ children }) => children;'),
   '../handoff': data('export const subscribeHandoffs = () => () => {}, takeHandoffs = () => [];'),

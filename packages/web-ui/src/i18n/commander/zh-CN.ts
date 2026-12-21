@@ -1,4 +1,13 @@
 export default {
+  "cmdRestoreMissing": "上次的设备或引擎已不在列表中，无法恢复。发送前请确认或重新选择目标。",
+  "cmdTimeout": "读取超时，请重试。",
+  "cmdTransport": "暂时无法连接设备，请重试。",
+  "cmdRetryProbe": "重新检查",
+  "cmdNeedsLogin": "请先登录引擎",
+  "cmdProbeError": "引擎检查失败",
+  "cmdNotInstalled": "引擎未安装",
+  "cmdUnbound": "未绑定工作区，请先选择目标项目目录。",
+  "cmdParentUnknown": "无法确认父目录路径，请选择显示完整路径的父目录以核对位置。",
   "cmdVerify": "校验",
   "cmdVerifyGreen": "已通过",
   "cmdVerifyHuman": "需人工介入",

@@ -17,7 +17,7 @@ const hooks = dataModule(`
   }
   export function useState(value) {
     const key = index++;
-    if (!(key in state)) state[key] = value;
+    if (!(key in state)) state[key] = typeof value === 'function' ? value() : value;
     return [state[key], next => { state[key] = typeof next === 'function' ? next(state[key]) : next; }];
   }
   export function useRef(current) { return useState({ current })[0]; }
@@ -204,6 +204,7 @@ test('room panel starts on the feed, lazily selects either projection and scopes
       markRoomsUnavailable = null, selectCommander = null, useStore = null, useMedia = null, Notice = null;
   `);
   const view = await import(await moduleUrl('views/RoomView.tsx', {
+    '../draftStore': await moduleUrl('draftStore.ts'),
     ...imports, 'preact/compat': import.meta.resolve('preact/compat'), '../api': apiUrl, '../kit': stubs,
     '../roomApi': await moduleUrl('roomApi.ts', { './api': apiUrl }), '../App': stubs, '../state': stubs, '../uiCore': stubs,
   }, src => src.replace("import './room.css';", '') + '\nexport { RoomPanel, MessageFeed, RoomMap, RoomChronicle };'));

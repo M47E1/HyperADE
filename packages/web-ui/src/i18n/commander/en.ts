@@ -1,4 +1,13 @@
 export default {
+  "cmdRestoreMissing": "Your previous device or engine is no longer listed. Confirm or select a target before sending.",
+  "cmdTimeout": "The request timed out. Try again.",
+  "cmdTransport": "Could not reach the device. Retry the request.",
+  "cmdRetryProbe": "Retry check",
+  "cmdNeedsLogin": "Sign in to the engine first",
+  "cmdProbeError": "Engine check failed",
+  "cmdNotInstalled": "Engine not installed",
+  "cmdUnbound": "No workspace is bound. Choose a project directory before sending.",
+  "cmdParentUnknown": "Parent path unknown. Choose a parent with a visible path to verify the location.",
   "cmdVerify": "Verify",
   "cmdVerifyGreen": "VERIFIED",
   "cmdVerifyHuman": "NEEDS HUMAN",

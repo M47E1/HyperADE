@@ -345,6 +345,7 @@ test('channel and custom ACP deletion are cancellable and write only the chosen 
 });
 
 const { default: DropView, QuickClips } = await import(await viewUrl('DropView', {
+  '../draftStore': await moduleUrl('draftStore.ts'),
   '../kit': data(`import {state} from '${stateUrl}'; export const useMedia = () => state.mobile;`),
   '../fleetSeats': stub('formatTtl', 'export const isEphemeralNode = () => false, transportBadge = () => "LAN";'),
   '../icons': stub('Activity Send ShieldCheck X'), '../SegmentedSwitch': stub('SegmentedSwitch'),

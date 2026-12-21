@@ -1,4 +1,9 @@
 export default {
+  "folderPickerUnsupported": "This browser cannot select folders. Select files instead.",
+  "folderPickerDowngraded": "Only files were selected, not a folder. Nothing was sent.",
+  "folderSummary": "{count} files · {size}",
+  "folderFlatten": "Subfolders will not be preserved. Duplicate filenames: {count}.",
+  "confirmFolder": "Confirm send folder",
   "interrupted": "Connection lost. Resume from the last offset confirmed by the receiver.",
   "fileSize": "Files must be larger than 0 bytes and no larger than 100 GiB.",
   "invalidSession": "Invalid transfer session.",

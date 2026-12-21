@@ -75,7 +75,8 @@ async function fixture(ctx, respond, { compact = false, ua = 'Desktop', userAgen
     return view;
   }
   async function load(name) {
-    return import(await moduleUrl('views/' + name + '.tsx', { ...deps, '../state': url },
+    return import(await moduleUrl('views/' + name + '.tsx', { ...deps, '../state': url,
+      '../draftStore': await moduleUrl('draftStore.ts') + '#' + encodeURIComponent(ctx.name) },
       src => src.replace(/import '\.\/\w+\.css';/, '')));
   }
   return { state, url, load, mount, calls, streams, media };

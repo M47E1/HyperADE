@@ -87,6 +87,7 @@ test('isolation defaults on, persists opt-out and only recognizes a managed Git 
 test('isolation needs a resolved workspace and a first commit; explicitly opting out never waits for Git', async ctx => {
   const { plan } = await import(await moduleUrl('views/CommanderView.tsx', {}, source => `
     export function plan(workspaces, isolated, probe, isolationHint, created, workspace = '') {
+      const readiness = '', boundWorkspace = '';
       const selection = { workspace }, treeTask = {}, thread = '', blocked = false, draft = 'hello', demo = false;
       const running = false, uploading = false, recovery = 0, target = {}, useRepository = () => [probe], useMemo = fn => fn();
       ${source.slice(source.indexOf('  const draftTree ='), source.indexOf('  const rowProps ='))}
@@ -141,6 +142,8 @@ test('a lost create receipt is reconciled before retry; a failed start keeps the
     export let created;
     const noop = () => {}, batch = {}, pinned = {}, retryId = {}, treeTask = {}, stagedDraftRef = {}, newId = () => 'request-' + ++serial;
     export async function send(target, thread, draftTree, isolated, model, effort, executionPolicy = 'default') {
+      const ready = true, boundWorkspace = '', activeWorkspaceId = 'isolated', demo = false;
+      const saveDraft = noop, saveMedia = noop, draftScope = 'draft';
       const live = { detail: { workspace_id: 'isolated' } }, selection = { workspace: 'base' };
       const canSend = true, isCurrent = () => true, running = false, scope = 'draft', draft = 'hello', attachments = [], attachedContexts = [];
       const isolate = !thread && isolated && !draftTree, source = 'base', expectedSeq = () => 3;

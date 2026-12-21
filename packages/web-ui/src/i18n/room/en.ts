@@ -1,4 +1,9 @@
 export default {
+  "roomSelectionChanged": "The previous room is no longer in this list. Check the current selection.",
+  "roomMovedOutOfFilter": "This room changed status and no longer matches the filter. Show:",
+  "roomNoActiveSeats": "No active seats in this room. Add or wake a seat before mentioning it.",
+  "roomUnknownSeat": "No active seat named {seat}. Check the nickname or choose a suggestion.",
+  "roomCheckSeat": "A mentioned seat was not found. Check the room’s seat list.",
   "roomCreate": "Create room",
   "roomTitle": "Room title",
   "roomId": "Room ID: {id}",

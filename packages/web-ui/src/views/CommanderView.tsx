@@ -1,6 +1,6 @@
 import { t, language, translationFailed, withScope } from '../i18n';
 import { lazy, memo, Suspense } from 'preact/compat';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { ApiError, errorText, post, segment } from '../api';
 import { createWorktree, formatUsageCapsule, isLoopbackHost, readCheckpointDiff, readVerifyProfile, slotPorts, verifyLocked, worktreePort,
   type CreatedTree, type GitAction, type SecondLookResponse, type VerifyRunResponse } from '../commanderOpsApi';
@@ -22,10 +22,11 @@ import { useMedia } from '../kit';
 import { hasAvailableAgents } from '../onboarding';
 import '../ops.css';
 import '../replyReader.css';
-import { beginWrite, controlSelectedTurn, dismissApproval, eventVersion, getCommanderBusy, getListRevision, getState, getThreadState, nodeIsOnline, observeThreadList, observedRunning, refreshThread, saveDetail, saveReceipt, selectCommander, setCommanderBusy, threadKey, useStore } from '../state';
+import { refreshMeshAfterWrite, beginWrite, controlSelectedTurn, dismissApproval, eventVersion, getCommanderBusy, getListRevision, getState, getThreadState, nodeIsOnline, observeThreadList, observedRunning, refreshThread, saveDetail, saveReceipt, selectCommander, setCommanderBusy, threadKey, useStore } from '../state';
+import { cachePage, markHandoffs, moveHandoffs, readDraft, readMedia, readPage, readSavedSelection, saveDraft, saveMedia, saveSelection, subscribeDrafts } from '../draftStore';
 import { agentDisplay, spriteFamily } from '../types';
 import type { Selection } from '../state';
-import type { AgentHealth, AgentTarget, Approval, ApprovalDecision, GitDiffResponse, MediaReceipt, MeshAdapter, Message, ModelCatalog, ThreadsPage, Workspace } from '../types';
+import type { AgentHealth, AgentTarget, Approval, ApprovalDecision, GitDiffResponse, MediaReceipt, MeshAdapter, Message, ModelCatalog, Workspace } from '../types';
 import { ColabModal, Notice, PairModal } from '../uiCore';
 import { Modal } from '../ui';
 import { Artifacts, useArtifactPreview } from '../ReplyArtifacts';
@@ -60,6 +61,7 @@ const canonicalThread = (state: ReturnType<typeof getState>, dest: AgentTarget, 
   resolveRedirectThread(dest, id, (nodeId, adapterId, tid) =>
     getThreadState(state, threadKey({ node: nodeId, adapter: adapterId }, tid)).redirect);
 type PromotedState = PaneLocalState & { paneId: string; scope: string; seq: number };
+type ExtraPane = SplitPaneState & { revision?: number };
 const modelKey = ({ node, adapter }: AgentTarget) => `hyperade:model:${node}:${adapter}`;
 type ModelChoice = { model: string; effort: string };
 const modelFallback = new Map<string, ModelChoice>();
@@ -301,6 +303,43 @@ async function submitApproval(target: AgentTarget, thread: string, epoch: number
   if (current.epoch === epoch && getThreadState(current, key).approvals.includes(approval)) dismissApproval(key, id, epoch);
 }
 
+const readError = (err: unknown) => err instanceof ApiError && (err.code === 'timed_out' || err.code === 'node_transport_failed')
+  ? err.code : errorText(err);
+const readHint = (message: string) => message === 'timed_out' ? t('cmdTimeout')
+  : message === 'node_transport_failed' ? t('cmdTransport') : message;
+
+function useThreadList(target: AgentTarget | undefined, epoch: number, recovery: number, refresh: number) {
+  const revision = useStore(state => target && getListRevision(state, target));
+  const [error, setError] = useState('');
+  const [more, setMore] = useState(false);
+  const [, redraw] = useState(0);
+  const request = useRef<AbortController>();
+  const page = target && readPage(epoch, target);
+  async function load(append = false) {
+    if (!target || (append && (more || page?.next_cursor == null))) return;
+    request.current?.abort();
+    const { signal } = request.current = new AbortController();
+    setMore(append);
+    setError('');
+    const readAt = eventVersion();
+    try {
+      const result = await readThreads(target, signal, append ? page?.next_cursor ?? undefined : undefined);
+      if (signal.aborted) return;
+      cachePage(epoch, target, append && page ? {
+        ...result, threads: [...page.threads, ...result.threads.filter(row => !page.threads.some(old => old.id === row.id))],
+      } : result);
+      observeThreadList(target, result.threads, readAt, epoch, append);
+      redraw(v => v + 1);
+    } catch (err) { if (!signal.aborted) setError(readError(err)); }
+    finally { if (!signal.aborted) setMore(false); }
+  }
+  useEffect(() => {
+    void load();
+    return () => request.current?.abort();
+  }, [target, epoch, recovery, revision, refresh]);
+  return { page, error, more, loadMore: () => load(true) };
+}
+
 function matchingSplitStatus(status: PaneStatus | undefined, diff: SplitDiffRequest) {
   if (status && status.nodeId === diff.target.node && status.adapterId === diff.target.adapter &&
     status.threadId === diff.thread && status.workspaceId === diff.workspaceId) return status;
@@ -322,7 +361,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
   maxCols: 1 | 2 | 3;
   primaryPaneId: string;
   promotedState?: PromotedState;
-  extraPanes: SplitPaneState[];
+  extraPanes: ExtraPane[];
   focusedPaneId: string;
   indexCollapsed: boolean;
   primaryRaceMeta?: RaceMeta;
@@ -370,9 +409,6 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
   const allThreads = useStore(state => state.threads);
   const pendingCount = useStore(state => state.pendingApprovals);
   const recovery = useStore(state => state.recovery);
-  const listRevision = useStore(state => getListRevision(state, target));
-  const [rawPage, setPage] = useState<ThreadsPage>();
-  const page = targetFresh ? rawPage : undefined;
   const [rawWorkspaceList, setWorkspaces] = useState<Workspace[]>();
   const workspaceList = targetFresh ? rawWorkspaceList : undefined;
   const workspaces = workspaceList ?? [];
@@ -385,7 +421,6 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
   const [modelRefresh, setModelRefresh] = useState(0);
   const modelRefreshedTarget = useRef('');
   const [projectError, setProjectError] = useState('');
-  const [listError, setListError] = useState('');
   const [workspaceError, setWorkspaceError] = useState('');
   const [detailError, setDetailError] = useState('');
   const [actionError, setActionError] = useState('');
@@ -394,8 +429,22 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
   const [listRefresh, setListRefresh] = useState(0);
   const [detailRefresh, setDetailRefresh] = useState(0);
   const [loading, setLoading] = useState(false);
-  const [more, setMore] = useState(false);
-  const [draft, setDraft] = useState('');
+  const thread = selection.thread;
+  const scope = JSON.stringify([primaryPaneId, target.node, target.adapter, thread, selection.workspace]);
+  const draftScope = JSON.stringify(['primary', target.node, target.adapter, thread, thread ? '' : selection.workspace]);
+  const [draftRevision, setDraftRevision] = useState(0);
+  const draft = useMemo(() => readDraft(demo, draftScope), [demo, draftScope, draftRevision]);
+  function setDraft(next: string | ((old: string) => string)) {
+    const text = typeof next === 'function' ? next(readDraft(demo, draftScope)) : next;
+    saveDraft(demo, draftScope, text);
+  }
+  const [binding, setBinding] = useState<{ scope: string; id: string }>();
+  const boundWorkspace = binding?.scope === scope ? binding.id : '';
+  const [parent, setParent] = useState('');
+  const parentPath = workspaces.find(w => w.id === parent)?.path;
+  const [probeTick, setProbeTick] = useState(0);
+  const [probing, setProbing] = useState(false);
+  const [freshProbe, setFreshProbe] = useState<{ key: string; mesh: typeof mesh; status: AgentHealth['probe_status'] }>();
   const [caret, setCaret] = useState(0);
   const [showChat, setShowChat] = useState(Boolean(selection.thread));
   const [byProject, setByProject] = useState(false);
@@ -428,18 +477,58 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
   }, [tab, switching, globalSearch, target]);
   const cols = (1 + extraPanes.length) as 1 | 2 | 3;
   const isSplit = cols > 1;
+  const splitRoster = useMemo(() => demo || !isSplit ? roster : roster.map(row => ({
+    ...row, adapters: row.adapters.map(a => ['needs_login', 'error', 'not_installed'].includes(a.probe_status ?? '')
+      ? { ...a, online: false } : a),
+  })), [demo, isSplit, roster]);
   const focusedExtra = isSplit && focusedPaneId !== 'primary' ? extraPanes.find(p => p.paneId === focusedPaneId) : undefined;
   const focusedExtraTargetBusy = useStore(state => (focusedExtra
     ? Boolean(getCommanderBusy(state, { node: focusedExtra.nodeId, adapter: focusedExtra.adapterId })) : false));
   const focusedExtraBusy = Boolean(focusedExtra && (sendingPanes.includes(focusedExtra.paneId) || focusedExtraTargetBusy));
   const sidebarLocked = focusedExtra ? focusedExtraBusy : Boolean(busy);
+  const sidebarTarget = useMemo(() => focusedExtra
+    ? { node: focusedExtra.nodeId, adapter: focusedExtra.adapterId } : target,
+  [focusedExtra?.nodeId, focusedExtra?.adapterId, target]);
+  const separate = sidebarTarget.node !== target.node || sidebarTarget.adapter !== target.adapter;
+  const sidebarNode = roster.find(row => row.id === sidebarTarget.node)
+    ?? { id: sidebarTarget.node, name: sidebarTarget.node, adapters: [], online: false };
+  const sidebarAgent = sidebarNode.adapters.find(a => a.id === sidebarTarget.adapter);
+  const [extraRefresh, setExtraRefresh] = useState(0);
+  const refreshSidebar = () => separate ? setExtraRefresh(v => v + 1) : setListRefresh(v => v + 1);
+  const primaryList = useThreadList(target, epoch, recovery, listRefresh);
+  const extraList = useThreadList(separate ? sidebarTarget : undefined, epoch, recovery, extraRefresh);
+  const { page } = primaryList;
+  const { page: sidebarPage, error: listError, more, loadMore } = separate ? extraList : primaryList;
+  const [extraIndex, setExtraIndex] = useState<{ target: AgentTarget; rows: Workspace[]; error?: string }>();
+  const index = extraIndex?.target === sidebarTarget ? extraIndex : undefined;
+  const sidebarWorkspaces = separate ? index?.rows ?? [] : workspaces;
+  const indexError = separate ? index?.error ?? '' : workspaceError;
+  useEffect(() => {
+    if (!separate) return;
+    const abort = new AbortController();
+    const { signal } = abort;
+    void readWorkspaces(sidebarTarget, signal)
+      .then(rows => { if (!signal.aborted) setExtraIndex({ target: sidebarTarget, rows }); })
+      .catch(err => { if (!signal.aborted) setExtraIndex({ target: sidebarTarget, rows: sidebarWorkspaces, error: readError(err) }); });
+    return () => abort.abort();
+  }, [sidebarTarget, separate, recovery, extraRefresh, workspaceTick]);
   const nextPrimary = extraPanes.find(p =>
     roster.some(r => r.id === p.nodeId && r.adapters.some(a => a.id === p.adapterId)));
   const nextPrimaryTargetBusy = useStore(state => (nextPrimary
     ? Boolean(getCommanderBusy(state, { node: nextPrimary.nodeId, adapter: nextPrimary.adapterId })) : false));
   const closePrimaryBusy = Boolean(busy) || nextPrimaryTargetBusy
     || Boolean(nextPrimary && (sendingPanes.includes(nextPrimary.paneId) || isPaneSending(nextPrimary.paneId)));
-  const [media, setMedia] = useState<{ scope: string; rows: MediaReceipt[] }>();
+  type MediaState = { scope: string; rows: MediaReceipt[] };
+  const [media, restoreMedia] = useState<MediaState>();
+  useLayoutEffect(() => subscribeDrafts(changed => {
+    if (changed !== draftScope) return;
+    setDraftRevision(n => n + 1);
+    restoreMedia({ scope, rows: readMedia(epoch, draftScope) });
+  }), [epoch, scope, draftScope]);
+  function setMedia(update: (old?: MediaState) => MediaState | undefined) {
+    const next = update({ scope, rows: readMedia(epoch, draftScope) });
+    saveMedia(epoch, draftScope, next?.rows ?? []);
+  }
   const [mediaError, setMediaError] = useState('');
   const [uploadScope, setUploadScope] = useState('');
   const [extMod, setExtMod] = useState<typeof ExtensionsApi>();
@@ -460,7 +549,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
   promotedStateRef.current = promotedState;
   const pendingExtPrompt = useRef<{ text: string; paneId: string; targetKey: string }>();
   const stagedDraftRef = useRef<{ text: string; paneId: string; targetKey: string }>();
-  const prevScopeRef = useRef<{ paneId: string; targetKey: string; thread: string; workspace: string }>();
+  const prevScopeRef = useRef<string>();
   const lastExtEpoch = useRef(epoch);
   const [patch, setPatch] = useState<DiffRequest & { scope: string }>();
   const [compareOpen, setCompareOpen] = useState(false);
@@ -471,7 +560,6 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
   const created = targetFresh && rawCreated?.targetKey === primaryTargetKey ? rawCreated : undefined;
   const treeTask = useRef<{ id: string; source: string; targetKey?: string }>();
   const [treeNotice, setTreeNotice] = useState('');
-  const moreRead = useRef<AbortController>();
   const workspaceRead = useRef<AbortController>();
   const refreshedAfterConnect = useRef(false);
   const batch = useRef<{ scope: string; abort: AbortController }>();
@@ -479,7 +567,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
   const retryId = useRef<PaneRetryState>();
   const projectDialog = useRef<HTMLDialogElement>(null);
   const projectForm = useRef<HTMLFormElement>(null);
-  const projectDialogTargetRef = useRef('');
+  const projectIntent = useRef<{ scope: string; bindUnbound: boolean }>();
   const primaryPaneIdRef = useRef(primaryPaneId);
   primaryPaneIdRef.current = primaryPaneId;
   const mountedRef = useRef(true);
@@ -501,8 +589,6 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
   const rows = useMemo(() => turnMessages(tail, live), [tail, live]);
   const artifacts = useMemo(() => [...new Map([...(live.detail?.artifacts ?? []), ...live.artifacts].map(row => [row.url, row])).values()],
     [live.detail?.artifacts, live.artifacts]);
-  const thread = selection.thread;
-  const scope = JSON.stringify([primaryPaneId, target.node, target.adapter, thread, selection.workspace]);
   const attachments = media?.scope === scope ? media.rows : [];
   const attachedContexts = !demo && extContexts?.scope === scope ? extContexts.rows : [];
   const uploading = uploadScope === scope;
@@ -536,7 +622,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
       const track = strip.getBoundingClientRect();
       strip.scrollLeft += item.left < track.left ? item.left - track.left : Math.max(0, item.right - track.right);
     });
-  }, [target.node, target.adapter, roster.length, node.adapters.length]);
+  }, [sidebarTarget, roster.length, sidebarNode?.adapters.length]);
   const model = supportsModels && catalog?.models.some(row => row.id === choice.model) ? choice.model : '';
   const efforts = supportsModels ? catalog?.models.find(row => row.id === (model || catalog.default_model))?.efforts ?? [] : [];
   const effort = efforts.includes(choice.effort) ? choice.effort : '';
@@ -552,7 +638,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
     const { signal } = workspaceRead.current = new AbortController();
     setWorkspaceError('');
     void readWorkspaces(target, signal).then(value => { if (!signal.aborted) setWorkspaces(value); })
-      .catch(error => { if (!signal.aborted) setWorkspaceError(errorText(error)); });
+      .catch(error => { if (!signal.aborted) setWorkspaceError(readError(error)); });
   }
 
   useEffect(() => {
@@ -561,7 +647,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
     refreshWorkspaces();
     void readAgent(target, signal).then(value => { if (!signal.aborted) setHealth(value); }).catch(() => {});
     return () => { abort.abort(); workspaceRead.current?.abort(); };
-  }, [recovery, target]);
+  }, [recovery, target, listRefresh, probeTick]);
 
   useEffect(() => {
     if (!supportsModels) return;
@@ -572,25 +658,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
     return () => abort.abort();
   }, [supportsModels, recovery, modelRefresh, target]);
 
-  useEffect(() => {
-    const abort = new AbortController();
-    const signal = abort.signal;
-    setListError('');
-    const readAt = eventVersion();
-    void readThreads(target, signal).then(value => {
-      if (!signal.aborted) {
-        setPage(value);
-        observeThreadList(target, value.threads, readAt, epoch);
-      }
-    })
-      .catch(error => { if (!signal.aborted) setListError(errorText(error)); });
-    return () => { abort.abort(); moreRead.current?.abort(); };
-  }, [listRefresh, recovery, listRevision, target]);
-
-  function takeScopeExtPrompt(
-    hasReview: boolean,
-    prevScope?: { paneId: string; targetKey: string; thread: string; workspace: string },
-  ): string {
+  function takeScopeExtPrompt(hasReview: boolean, prevScope?: string): string {
     const stagedPending = pendingExtPrompt.current;
     pendingExtPrompt.current = undefined;
     const stagedDraft = stagedDraftRef.current;
@@ -605,39 +673,47 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
       return stagedPending.text;
     }
     if (
-      stagedDraft && selection.workspace !== '' &&
-      prevScope?.paneId === primaryPaneId && prevScope.targetKey === primaryTargetKey &&
-      prevScope.thread === '' && prevScope.workspace === '' &&
+      stagedDraft && prevScope &&
       stagedDraft.paneId === primaryPaneId && stagedDraft.targetKey === primaryTargetKey &&
-      draftRef.current === stagedDraft.text
+      readDraft(demo, prevScope) === stagedDraft.text
     ) {
       return stagedDraft.text;
     }
     return '';
   }
 
-  useEffect(() => {
+  const mountedPane = useRef(primaryPaneId);
+  useLayoutEffect(() => {
     pinned.current = true;
     setExportOpen(false);
     setPolicy('default');
     setHygiene('');
-    const prevScope = prevScopeRef.current;
-    prevScopeRef.current = { paneId: primaryPaneId, targetKey: primaryTargetKey, thread, workspace: selection.workspace };
+    const blank = JSON.stringify(['primary', target.node, target.adapter, '', '']);
+    const samePane = mountedPane.current === primaryPaneId;
+    const prevScope = samePane && !thread && selection.workspace && prevScopeRef.current === blank ? blank : undefined;
+    prevScopeRef.current = draftScope;
+    if (!samePane && !promotedState) saveMedia(epoch, draftScope, []);
+    const overflow = prevScope && moveHandoffs(epoch, prevScope, draftScope, MAX_MEDIA_COUNT);
+    restoreMedia({ scope, rows: readMedia(epoch, draftScope) });
+    setMediaError(overflow ? t('mediaCount', { count: MAX_MEDIA_COUNT }) : '');
+    setBinding(undefined);
     const pending = primaryReview.current;
     primaryReview.current = undefined;
     const review = pending?.thread === thread && pending.workspace === selection.workspace
       && live.detail?.workspace_id === pending.workspace ? pending : undefined;
     const extPrompt = takeScopeExtPrompt(Boolean(review), prevScope);
     setActionError('');
-    setDraft(review?.prompt ?? extPrompt);
-    setMedia(undefined);
-    setMediaError('');
+    if (review?.prompt) setDraft(old => old ? old + '\n\n' + review.prompt : review.prompt);
+    else if (extPrompt) setDraft(extPrompt);
     clearContexts();
     setPatch(review && !review.prompt ? { scope: diffScope } : undefined);
     setCreated(tree => thread && tree?.thread === thread && tree.targetKey === primaryTargetKey ? tree : undefined);
     setUploadScope('');
     treeTask.current = undefined;
     retryId.current = undefined;
+  }, [scope]);
+
+  useEffect(() => {
     return () => {
       uploadBatchRef.current++;
       if (batch.current?.scope === scope) {
@@ -698,7 +774,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
       applyStaged(mod);
     }).catch(() => {});
     return () => { active = false; };
-  }, [tab, epoch, demo]);
+  }, [tab, epoch, demo, scope]);
 
   useEffect(() => {
     if (!contextProviders.length) {
@@ -713,7 +789,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
     const abort = new AbortController();
     const signal = abort.signal;
     setLoading(true);
-    void refreshThread(target, thread, epoch, signal).catch(error => { if (!signal.aborted) setDetailError(errorText(error)); })
+    void refreshThread(target, thread, epoch, signal).catch(error => { if (!signal.aborted) setDetailError(readError(error)); })
       .finally(() => { if (!signal.aborted) setLoading(false); });
     return () => abort.abort();
   }, [key, live.revision, detailRefresh]);
@@ -723,22 +799,6 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
     if (pinned.current && box) box.scrollTop = box.scrollHeight;
   }, []);
   useEffect(scrollToEnd, [rows, live.approvals]);
-
-  async function loadMore() {
-    if (page?.next_cursor == null || more) return;
-    const abort = new AbortController();
-    moreRead.current = abort;
-    setMore(true);
-    const readAt = eventVersion();
-    try {
-      const result = await readThreads(target, abort.signal, page.next_cursor);
-      if (!abort.signal.aborted) {
-        setPage({ ...result, threads: [...page.threads, ...result.threads.filter(row => !page.threads.some(old => old.id === row.id))] });
-        observeThreadList(target, result.threads, readAt, epoch, true);
-      }
-    } catch (error) { if (!abort.signal.aborted) setListError(errorText(error)); }
-    finally { if (moreRead.current === abort) setMore(false); }
-  }
 
   async function act(kind: string, operation: () => Promise<void>, reportError: (message: string) => void = setActionError) {
     if (busyForTarget()) return;
@@ -776,6 +836,12 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
   const steer = running && capabilities.steer === true;
   const restart = steer && (health?.steer_mode ?? agent?.steer_mode) === 'restart';
   const unavailable = offline || (agent?.online ?? health?.online) === false;
+  const meshStatus = agent?.probe_status;
+  const probeStatus = demo ? undefined
+    : freshProbe?.key === primaryTargetKey && freshProbe.mesh === mesh ? freshProbe.status
+    : meshStatus && meshStatus !== 'unverified' ? meshStatus : health?.probe_status ?? agent?.probe_status;
+  const readiness = probeStatus === 'needs_login' ? t('cmdNeedsLogin') : probeStatus === 'error' ? t('cmdProbeError')
+    : probeStatus === 'not_installed' ? t('cmdNotInstalled') : '';
   const blocked = Boolean(busy) || unavailable;
   const wait = busy ? t('cmdBusy') : undefined;
   const offlineHint = t('agentOffline', { node: node.name, label });
@@ -802,7 +868,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
     || (treeTask.current?.targetKey === taskTargetKey ? treeTask.current.source : '')
     || (workspaces.length === 1 ? workspaces[0].id : '');
   const activeWorkspaceId = thread
-    ? (live.detail?.workspace_id || listedThread?.workspace_id || sessionTree?.workspace_id || '')
+    ? (boundWorkspace || live.detail?.workspace_id || listedThread?.workspace_id || sessionTree?.workspace_id || '')
     : draftTree?.workspace_id ?? source;
   // Codex can return a cwd before the workspace list supplies its registered ID.
   const pathKey = (path: string) => {
@@ -813,28 +879,31 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
     while (end > (drive ? 3 : 1) && path[end - 1] === '/') end--;
     return path.slice(0, end);
   };
-  const { byId, byPath } = useMemo(() => {
+  const workspaceMatcher = (rows: Workspace[], adapter: string) => {
     const byId = new Map<string, Workspace>();
     const byPath = new Map<string, Workspace>();
-    for (const w of workspaces) {
+    for (const w of rows) {
       if (!byId.has(w.id)) byId.set(w.id, w);
-      if (target.adapter === 'codex' && w.path) {
+      if (adapter === 'codex' && w.path) {
         const key = pathKey(w.path);
         if (!byPath.has(key)) byPath.set(key, w);
       }
     }
-    return { byId, byPath };
-  }, [workspaces, target.adapter]);
-  const matchWorkspace = (id?: string | null) => id ? byId.get(id) ?? byPath.get(pathKey(id)) : undefined;
+    return (id?: string | null) => id ? byId.get(id) ?? byPath.get(pathKey(id)) : undefined;
+  };
+  const matchWorkspace = useMemo(() => workspaceMatcher(workspaces, target.adapter), [workspaces, target.adapter]);
   const activeWorkspace = draftTree?.workspace ?? matchWorkspace(activeWorkspaceId);
-  const activeWorkspaceName = activeWorkspace?.name;
+  const activeWorkspaceName = boundWorkspace ? activeWorkspace?.path || activeWorkspace?.name || boundWorkspace : activeWorkspace?.name;
+  const unbound = !demo && !!thread && !!live.detail && !running && !boundWorkspace
+    && (capabilities.workspaces === true || workspaces.length > 0)
+    && (!activeWorkspaceId || (workspaceList !== undefined && !activeWorkspace));
   const [repo, retryRepo] = useRepository(target, demo ? '' : activeWorkspaceId, recovery, activeWorkspace?.path);
   const showIsolation = !demo && !thread && (!!draftTree || !repo || repo.git || !!repo.error);
   const isolate = showIsolation && isolated && !draftTree;
   const hint = isolate ? isolationHint(source, repo) : '';
   const tree = draftTree ?? (sessionTree?.workspace_id === activeWorkspaceId ? sessionTree : repo?.tree);
   const primaryId = repo?.primaryPath && workspaces.find(w => (w.path || w.id) === repo.primaryPath)?.id;
-  const ready = !blocked && !hint && (running ? steer && canControl : !uploading && (!thread || Boolean(live.detail)));
+  const ready = !blocked && !unbound && !readiness && !hint && (running ? steer && canControl : !uploading && (!thread || Boolean(live.detail)));
   const canSend = ready && Boolean(draft.trim());
   const diffScope = JSON.stringify([target.node, target.adapter, activeWorkspaceId, thread]);
   const rowProps = { target, label, locale: language, preview: artifact.open,
@@ -856,7 +925,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
     [demo, thread, blocked, onOpenSecondLook, live.detail, running, final]);
   const openSecondLook = useCallback(() => onOpenSecondLook?.({ nodeId: target.node, adapterId: target.adapter, threadId: thread, title: live.detail?.title || listedThread?.title }), [onOpenSecondLook, target.node, target.adapter, thread, live.detail?.title, listedThread?.title]);
   const inputHint = blockHint || (running && !steer ? t('noSteer') : undefined);
-  const sendHint = inputHint || hint || (uploading ? t('uploading') : thread && !live.detail ? t('readFirst') : t('cmdPromptRequired'));
+  const sendHint = readiness || (unbound ? t('cmdUnbound') : '') || inputHint || hint || (uploading ? t('uploading') : thread && !live.detail ? t('readFirst') : t('cmdPromptRequired'));
   const raceCompareTargets = useMemo(() => {
     const targets: RaceCompareTarget[] = [];
     if (primaryRaceMeta && thread) {
@@ -937,32 +1006,37 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
     })();
   };
 
-  const wsName = (id?: string | null) => matchWorkspace(id)?.name || '';
-  const selectedWorkspace = matchWorkspace(selection.workspace)?.id ?? selection.workspace;
+  const sidebarMatch = useMemo(() => separate ? workspaceMatcher(sidebarWorkspaces, sidebarTarget.adapter) : matchWorkspace,
+    [separate, sidebarWorkspaces, sidebarTarget.adapter, matchWorkspace]);
+  const filter = focusedExtra ? '' : selection.workspace;
+  const wsName = (id?: string | null) => sidebarMatch(id)?.name || '';
+  const selectedWorkspace = sidebarMatch(filter)?.id ?? filter;
   const query = search.trim().toLocaleLowerCase();
-  const listed = useMemo(() => page?.threads.filter(row => {
-    const workspace = matchWorkspace(row.workspace_id);
+  const listed = useMemo(() => sidebarPage?.threads.filter(row => {
+    const workspace = sidebarMatch(row.workspace_id);
     return (!selectedWorkspace || (workspace?.id ?? row.workspace_id) === selectedWorkspace) &&
       `${row.title} ${row.preview ?? ''} ${workspace?.name ?? ''}`.toLocaleLowerCase().includes(query);
-  }), [page, selectedWorkspace, query, workspaces, target.adapter]);
+  }), [sidebarPage, selectedWorkspace, query, sidebarWorkspaces, sidebarMatch]);
   const groups = useMemo(() => {
     if (!byProject) return [];
     const map = new Map<string, NonNullable<typeof listed>>();
     for (const row of listed ?? []) {
-      const id = matchWorkspace(row.workspace_id)?.id ?? row.workspace_id ?? '';
+      const id = sidebarMatch(row.workspace_id)?.id ?? row.workspace_id ?? '';
       let group = map.get(id);
       if (!group) map.set(id, group = []);
       group.push(row);
     }
-    for (const w of workspaces) {
+    for (const w of sidebarWorkspaces) {
       if (!map.has(w.id) && (!selectedWorkspace || w.id === selectedWorkspace) &&
           (!query || w.name.toLocaleLowerCase().includes(query))) map.set(w.id, []);
     }
     return [...map];
-  }, [byProject, listed, workspaces, selectedWorkspace, query, target.adapter]);
-  const listOffline = unavailable || isOfflineError(listError) || isOfflineError(workspaceError);
+  }, [byProject, listed, sidebarWorkspaces, selectedWorkspace, query, sidebarMatch]);
+  const sidebarOffline = separate ? sidebarNode.online === false || sidebarAgent?.online === false : unavailable;
+  const sidebarHint = t('agentOffline', { node: sidebarNode.name, label: agentDisplay(sidebarTarget.adapter, sidebarAgent?.display_name) });
+  const listOffline = sidebarOffline || isOfflineError(listError) || isOfflineError(indexError);
   const listStatus = threadListStatus(search, listed?.length, listOffline, listError);
-  const listErrors = [...new Set([workspaceError, listError].filter(message => message && !isOfflineError(message)))];
+  const listErrors = [...new Set([indexError, listError].filter(message => message && !isOfflineError(message)))];
 
   useEffect(() => {
     // The first workspace read can precede Codex's project/list connection.
@@ -996,7 +1070,8 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
       setShowChat(true);
       setMedia(old => {
         const base = old?.scope === scope ? old.rows : [];
-        const merged = [...base, ...incoming.filter(item => !base.some(b => b.media_id === item.media_id))];
+        const merged = [...new Map([...base, ...incoming].map(item => [item.media_id, item])).values()];
+        if (!thread && !selection.workspace) markHandoffs(epoch, draftScope, incoming);
         if (merged.length > MAX_MEDIA_COUNT) setMediaError(t('mediaCount', { count: MAX_MEDIA_COUNT }));
         return { scope, rows: merged.slice(0, MAX_MEDIA_COUNT) };
       });
@@ -1010,7 +1085,6 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
   }, [workspaceTick]);
 
   // Reset primary-only per-target state without remounting sibling SplitAgentPanes.
-  // Previous target read effects already abort workspaceRead/moreRead in their own cleanups.
   const mountedTarget = useRef(primaryTargetKey);
   useEffect(() => {
     if (mountedTarget.current === primaryTargetKey) return;
@@ -1027,21 +1101,19 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
     batch.current = undefined;
     if (projectDialog.current?.open) projectDialog.current.close();
     projectForm.current?.reset();
-    projectDialogTargetRef.current = '';
+    projectIntent.current = undefined;
     artifact.close();
-    setPage(undefined);
     setWorkspaces(undefined);
     setHealth(undefined);
+    setFreshProbe(undefined);
     setCatalog(undefined);
     setChoice(readChoice(modelKey(target)));
     setModelError('');
     modelRefreshedTarget.current = '';
     setProjectError('');
-    setListError('');
     setWorkspaceError('');
     setDetailError('');
     setActionError('');
-    setMore(false);
     setShowChat(Boolean(selection.thread));
     setByProject(false);
     setCollapsed({});
@@ -1050,8 +1122,6 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
     setGlobalSearch(false);
     setExportOpen(false);
     setRedact(true);
-    setMedia(undefined);
-    setMediaError('');
     setUploadScope('');
     setPatch(undefined);
     setCreated(undefined);
@@ -1059,8 +1129,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
     setTargetSnap(primaryTargetKey);
   }, [primaryTargetKey, target, selection.thread, artifact.close]);
 
-  // Clear pane-scoped attachments, uploads, and dialogs when the primary pane instance changes (including same-target promotion).
-  const mountedPane = useRef(primaryPaneId);
+  // Cancel pane-specific uploads and dialogs, not the promoted target's saved attachments.
   useEffect(() => {
     if (mountedPane.current === primaryPaneId) return;
     mountedPane.current = primaryPaneId;
@@ -1071,13 +1140,11 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
     batch.current = undefined;
     if (projectDialog.current?.open) projectDialog.current.close();
     projectForm.current?.reset();
-    projectDialogTargetRef.current = '';
+    projectIntent.current = undefined;
     artifact.close();
     treeTask.current = undefined;
     retryId.current = undefined;
     setProjectError('');
-    setMedia(undefined);
-    setMediaError('');
     clearContexts();
     setUploadScope('');
     setPatch(undefined);
@@ -1107,7 +1174,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
     lastPromoteSeq.current = promotedState.seq;
     pendingExtPrompt.current = undefined;
     stagedDraftRef.current = undefined;
-    setDraft(promotedState.draft);
+    if (promotedState.draft) setDraft(promotedState.draft);
     retryId.current = promotedState.retry;
     if (promotedState.retry) {
       setChoice({ model: promotedState.retry.model ?? '', effort: promotedState.retry.effort ?? '' });
@@ -1145,17 +1212,34 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
     catch { /* Keep the in-memory choice. */ }
   }
 
-  function openProject() {
+  async function retryProbe() {
+    if (probing || demo) return;
+    setProbing(true);
+    setActionError('');
+    try {
+      if (mesh?.local_setup === true) {
+        const { probe_status } = await (await import('./setupApi')).probeAgent(target);
+        if (isCurrent()) setFreshProbe({ key: primaryTargetKey, mesh: getState().mesh, status: probe_status });
+      }
+      await refreshMeshAfterWrite();
+      if (isCurrent()) setProbeTick(v => v + 1);
+    } catch (err) {
+      if (isCurrent()) setActionError(errorText(err));
+    } finally { setProbing(false); }
+  }
+
+  function openProject(bindUnbound = false) {
     setProjectError('');
+    setParent('');
     projectForm.current?.reset();
-    projectDialogTargetRef.current = primaryTargetKey;
+    projectIntent.current = { scope, bindUnbound };
     projectDialog.current?.showModal();
   }
 
   function newProject(form: HTMLFormElement) {
     const reqTarget: AgentTarget = { node: target.node, adapter: target.adapter };
-    const reqKey = JSON.stringify([reqTarget.node, reqTarget.adapter]);
-    if (projectDialogTargetRef.current !== primaryTargetKey || projectDialogTargetRef.current !== reqKey) return;
+    const intent = projectIntent.current;
+    if (intent?.scope !== scope) return;
     if (blocked || busyForTarget() || !isCurrent()) return;
     const values = new FormData(form);
     const name = String(values.get('name') ?? '').trim();
@@ -1170,12 +1254,13 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
     void act('project', async () => {
       const workspace = await createWorkspace(reqTarget, { name, parent_id, git_init });
       if (!workspace?.id) throw new Error(t('projectAck'));
-      if (!isCurrent() || projectDialogTargetRef.current !== reqKey) return;
+      if (!isCurrent() || projectIntent.current !== intent) return;
       setWorkspaces((rows = []) => [...rows.filter(row => row.id !== workspace.id), workspace]);
       refreshWorkspaces();
-      projectDialogTargetRef.current = '';
+      projectIntent.current = undefined;
       projectDialog.current?.close();
-      selectCommander({ ...reqTarget, workspace: workspace.id, thread: '' });
+      if (intent.bindUnbound && unbound) setBinding({ scope, id: workspace.id });
+      else selectCommander({ ...reqTarget, workspace: workspace.id, thread: '' });
     }, setProjectError);
   }
 
@@ -1226,7 +1311,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
   }
 
   function sendPrompt(prompt: string, delivered?: () => void, report?: (message: string) => void) {
-    if (!isCurrent() || (!running && batch.current?.scope === scope)) return;
+    if (!ready || !isCurrent() || (!running && batch.current?.scope === scope)) return;
     pinned.current = true;
     void act(running ? 'steer' : 'send', async () => {
       if (running) {
@@ -1244,7 +1329,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
           setCreated({ ...prepared, targetKey: reqTargetKey });
           refreshWorkspaces();
         }
-        const workspace = thread ? live.detail?.workspace_id ?? sessionTree?.workspace_id : prepared?.workspace_id ?? source;
+        const workspace = thread ? boundWorkspace || activeWorkspaceId : prepared?.workspace_id ?? source;
         const media_ids = delivered ? [] : attachments.map(row => row.media_id);
         const contextBlock = !delivered && attachedContexts.length && extMod ? extMod.formatContextBlock(attachedContexts) : '';
         const fullPrompt = contextBlock ? `${contextBlock}\n\n${prompt}` : prompt;
@@ -1265,15 +1350,20 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
             modelRefreshedTarget.current = primaryTargetKey;
             setModelRefresh(value => value + 1);
           }
-          if (!delivered) { setMedia(undefined); setMediaError(''); clearContexts(); }
+          if (!delivered) { setMediaError(''); clearContexts(); }
           if (prepared) {
             setCreated({ ...prepared, thread: id, targetKey: reqTargetKey });
             choose(id, '');
           } else choose(id);
         }
       }
+      if (!delivered) {
+        saveDraft(demo, draftScope, '');
+        if (!running) saveMedia(epoch, draftScope, []);
+        if (isCurrent()) stagedDraftRef.current = undefined;
+      }
       delivered?.();
-      if (isCurrent()) { retryId.current = undefined; if (!delivered) { stagedDraftRef.current = undefined; setDraft(''); } }
+      if (isCurrent()) retryId.current = undefined;
     }, report);
   }
 
@@ -1375,9 +1465,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
 
   const renderThreadRow = (row: NonNullable<typeof listed>[number]) => {
     const projectTag = !byProject ? wsName(row.workspace_id) : '';
-    const isSelected = focusedExtra
-      ? focusedExtra.nodeId === target.node && focusedExtra.adapterId === target.adapter && focusedExtra.threadId === row.id
-      : row.id === thread;
+    const isSelected = row.id === (focusedExtra?.threadId ?? thread);
     return <button key={row.id} type="button" class="cmd-row" disabled={sidebarLocked} title={sidebarLocked ? t('splitPaneBusy') : undefined}
       aria-current={isSelected ? 'true' : undefined} onClick={() => pickThread(row.id)}>
       <span class="cmd-row-top">
@@ -1392,24 +1480,19 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
     </button>;
   };
 
-  const pickThread = (next: string, ws = selection.workspace) => {
-    const currentExtra = isSplit && focusedPaneId !== 'primary' ? extraPanes.find(p => p.paneId === focusedPaneId) : undefined;
+  const pickThread = (next: string, ws = focusedExtra ? '' : selection.workspace, dest = sidebarTarget) => {
+    if (sidebarLocked) return;
+    const currentExtra = focusedExtra;
     if (currentExtra) {
-      if (isPaneSending(currentExtra.paneId) || getCommanderBusy(getState(), { node: currentExtra.nodeId, adapter: currentExtra.adapterId })) {
-        onNotice(t('splitPaneBusy'));
-        return;
-      }
+      if (isPaneSending(currentExtra.paneId) || getCommanderBusy(getState(), sidebarTarget)) return;
       onUpdatePane(currentExtra.paneId, {
-        nodeId: target.node,
-        adapterId: target.adapter,
-        threadId: next,
-        workspaceId: ws,
-        raceMeta: undefined,
+        nodeId: dest.node, adapterId: dest.adapter, threadId: next, workspaceId: ws, raceMeta: undefined,
       });
-      return;
-    }
-    choose(next, ws);
+    } else if (dest.node !== target.node || dest.adapter !== target.adapter) {
+      selectCommander({ ...dest, workspace: ws, thread: next });
+    } else choose(next, ws);
   };
+
 
   // The Hub excludes tunnel listeners and mobile clients from local workspace access.
   const localDesktop = !mobile && mesh?.can_check_update === true && mesh.can_open_workspace === true && mesh.local_setup === true;
@@ -1477,26 +1560,35 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
     <Search size={15}/>{t('globalSearch')}
   </button>;
 
-  return <>
-    <div class={(showChat ? 'commander war-deck chat-open' : 'commander war-deck')
-      + (isSplit ? ' is-split' : '') + (!mobile && indexCollapsed ? ' is-index-collapsed' : '')}
-      data-chat={showChat ? 'true' : 'false'} data-split={cols} style={{ '--unit': accent }}>
-      <aside class="cmd-index">
-        <div class={'cmd-hero' + (running || thread ? ' is-active' : '')}>
+  function renderSidebar(node: typeof roster[number], target: AgentTarget) {
+    const agent = sidebarAgent;
+    const label = agentDisplay(target.adapter, agent?.display_name);
+    const accent = spriteFamily(target.adapter)[1];
+    const sidebarThread = focusedExtra?.threadId ?? thread;
+    const running = sidebarPage?.threads.some(row => row.id === sidebarThread && row.running);
+    const pickMachine = (row: typeof node) => {
+      if (row.id === node.id) return;
+      const next = row.adapters.find(entry => entry.id === target.adapter && entry.online !== false)
+        ?? row.adapters.find(entry => entry.online !== false) ?? row.adapters[0];
+      if (next) pickThread('', '', { node: row.id, adapter: next.id });
+    };
+    return (
+      <aside class="cmd-index" style={{ '--unit': accent }}>
+        <div class={'cmd-hero' + (running || sidebarThread ? ' is-active' : '')}>
           <Art family={target.adapter} expression={running ? 'full' : undefined} className="cmd-hero-art"/>
           <div class="cmd-hero-copy">
             <small>{t('cmdTag')} {target.adapter.toUpperCase()}</small>
             <strong title={node.name + ' · ' + label}>{node.name} · {shortAdapter(target.adapter, agent?.display_name)}</strong>
           </div>
           <div class="cmd-quota">
-            <UsageBadge health={health} loaded={page?.threads.length}/>
+            <UsageBadge health={separate ? undefined : health} loaded={sidebarPage?.threads.length}/>
             {!demo && <ExtensionHost kind="commander_hero_widget" nodeId={node.id} nodeKind={node.kind ?? 'host'} adapterId={target.adapter} extensions={extensions}/>}
             {isEphemeralNode(node) && <span class="cmd-ephem-badge">
               {node.compute?.vram_total_mb ? `${Math.round(((node.compute.vram_used_mb ?? 0) / node.compute.vram_total_mb) * 100)}% VRAM` : 'GPU'}
               {node.ephemeral?.expires_at ? ' · ' + formatTtl(node.ephemeral.expires_at) : ''}
             </span>}
             <RefreshButton className="cmd-icon-btn" aria-label={t('refreshThreads')} title={t('refreshOnly')}
-              onClick={() => setListRefresh(v => v + 1)}><RefreshCw size={15}/></RefreshButton>
+              onClick={refreshSidebar}><RefreshCw size={15}/></RefreshButton>
           </div>
         </div>
         <header class="cmd-heading">
@@ -1508,18 +1600,18 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
                 {node.adapters.map(({ id, display_name }) => {
                   const name = shortAdapter(id, display_name);
                   return <button key={id} type="button" aria-pressed={id === target.adapter} title={name}
-                    onClick={() => { if (id !== target.adapter) selectCommander({ ...target, adapter: id, workspace: '', thread: '' }); }}>
+                    disabled={sidebarLocked} onClick={() => { if (id !== target.adapter) pickThread('', '', { ...target, adapter: id }); }}>
                     <span>{name}</span>
                   </button>;
                 })}
               </SegmentedSwitch> : <div class="cmd-pill-strip is-engine" role="group" aria-label={t('engines')}>
                 {node.adapters.map(({ id, display_name, online }) => <button key={id} type="button"
                   data-online={online !== false} aria-pressed={id === target.adapter}
-                  onClick={() => { if (id !== target.adapter) selectCommander({ ...target, adapter: id, workspace: '', thread: '' }); }}>
+                  disabled={sidebarLocked} onClick={() => { if (id !== target.adapter) pickThread('', '', { ...target, adapter: id }); }}>
                   <i aria-hidden="true"/>{shortAdapter(id, display_name)}
                 </button>)}
               </div>}
-              {mesh?.local_setup === true && !demo && <button type="button" class="cmd-slot-add" disabled={offline} title={offline ? offlineHint : undefined} onClick={onManage}>{t('addAgent')}</button>}
+              {mesh?.local_setup === true && !demo && <button type="button" class="cmd-slot-add" disabled={sidebarOffline} title={sidebarOffline ? sidebarHint : undefined} onClick={onManage}>{t('addAgent')}</button>}
             </div>
             <div class="cmd-switch-group cmd-host-row">
               <span class="cmd-switch-label" aria-hidden="true">{t('machine')}</span>
@@ -1527,23 +1619,13 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
                 <i aria-hidden="true"/><span>{node.name}</span>
               </span> : roster.length === 2 ? <SegmentedSwitch kind="host" label={t('machines')}
                 active={Math.max(0, roster.indexOf(node))} count={roster.length}>
-                {roster.map(row => <button key={row.id} type="button" data-online={nodeIsOnline(row)} aria-pressed={row.id === node.id}
-                  onClick={() => {
-                    if (row.id === node.id) return;
-                    const next = row.adapters.find(entry => entry.id === target.adapter && entry.online !== false)
-                      ?? row.adapters.find(entry => entry.online !== false) ?? row.adapters[0];
-                    selectCommander({ node: row.id, adapter: next.id, workspace: '', thread: '' });
-                  }} title={row.name}><i aria-hidden="true"/><span>{row.name}</span></button>)}
+                {roster.map(row => <button key={row.id} type="button" data-online={nodeIsOnline(row)} aria-pressed={row.id === node.id} disabled={sidebarLocked}
+                  onClick={() => pickMachine(row)} title={row.name}><i aria-hidden="true"/><span>{row.name}</span></button>)}
               </SegmentedSwitch> : <div class="cmd-pill-strip is-host" role="group" aria-label={t('machines')}>
                 {roster.map(row => {
                   const hasAlert = [...allThreads.entries()].some(([k, t]) => !t.redirect && t.approvals.length > 0 && k.startsWith(`["${row.id}",`));
-                  return <button key={row.id} type="button" data-online={nodeIsOnline(row)} aria-pressed={row.id === node.id}
-                    onClick={() => {
-                      if (row.id === node.id) return;
-                      const next = row.adapters.find(entry => entry.id === target.adapter && entry.online !== false)
-                        ?? row.adapters.find(entry => entry.online !== false) ?? row.adapters[0];
-                      selectCommander({ node: row.id, adapter: next.id, workspace: '', thread: '' });
-                    }}>
+                  return <button key={row.id} type="button" data-online={nodeIsOnline(row)} aria-pressed={row.id === node.id} disabled={sidebarLocked}
+                    onClick={() => pickMachine(row)}>
                     <i aria-hidden="true"/>{row.name}
                     {hasAlert && <b class="cmd-pill-alert" aria-label={t('pending')}/>}
                   </button>;
@@ -1574,14 +1656,16 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
           <button type="button" aria-pressed={!byProject} onClick={() => setByProject(false)}><Clock size={12}/>{t('recent')}</button>
           <button type="button" aria-pressed={byProject} onClick={() => setByProject(true)}><FolderKanban size={12}/>{t('byProject')}</button>
           {pendingCount > 0 && <span class="cmd-row-alert">{t('waitingCount', { count: pendingCount })}</span>}
-          <small>{t('threadCount', { count: listed?.length ?? 0 })}</small>
+          <small>{!sidebarPage && listError ? '—' : t('threadCount', { count: listed?.length ?? 0 })}</small>
         </div>
-        {listErrors.map(message => <p key={message} class="cmd-live-err" role="status">{message}</p>)}
-        {!!listed?.length && (isOfflineError(listError) || isOfflineError(workspaceError)) &&
-          <p class="cmd-live-err" role="status">{offlineHint}</p>}
+        {listErrors.map(message => <p key={message} class="cmd-live-err" role="status" title={message}>
+          {readHint(message)} <button type="button" onClick={refreshSidebar}>{t('retry')}</button>
+        </p>)}
+        {!!listed?.length && (isOfflineError(listError) || isOfflineError(indexError)) &&
+          <p class="cmd-live-err" role="status">{sidebarHint}</p>}
         <div class="cmd-threads">
           {listStatus && !(byProject && groups.length > 0 && (listStatus === 'emptyThreads' || listStatus === 'noMatch')) &&
-            <p class="cmd-empty-list" role="status">{listStatus === 'agentOffline' ? offlineHint : t(listStatus)}</p>}
+            <p class="cmd-empty-list" role="status">{listStatus === 'agentOffline' ? sidebarHint : t(listStatus)}</p>}
           {!byProject ? (listed ?? []).map(renderThreadRow) : groups.map(([gid, group]) => {
             const title = wsName(gid) || (gid ? t('otherProjects') : t('defaultWorkspace'));
             const isClosed = Boolean(collapsed[gid]);
@@ -1599,10 +1683,18 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
               {!isClosed && <div class="cmd-group-list">{group.map(renderThreadRow)}</div>}
             </div>;
           })}
-          {byProject && capabilities.workspaces && <button type="button" class="war-mini-btn cmd-more-btn" disabled={blocked} title={blockHint} onClick={openProject}><Plus size={12}/>{t('newProject')}</button>}
-          {page?.next_cursor != null && <button type="button" class="war-mini-btn cmd-more-btn" disabled={more} title={more ? t('loadingMore') : undefined} onClick={() => void loadMore()}>{more ? t('loadingMore') : t('moreThreads')}</button>}
+          {byProject && !focusedExtra && capabilities.workspaces && <button type="button" class="war-mini-btn cmd-more-btn" disabled={blocked} title={blockHint} onClick={() => openProject()}><Plus size={12}/>{t('newProject')}</button>}
+          {sidebarPage?.next_cursor != null && <button type="button" class="war-mini-btn cmd-more-btn" disabled={more} title={more ? t('loadingMore') : undefined} onClick={() => void loadMore()}>{more ? t('loadingMore') : t('moreThreads')}</button>}
         </div>
       </aside>
+    );
+  }
+
+  return <>
+    <div class={(showChat ? 'commander war-deck chat-open' : 'commander war-deck')
+      + (isSplit ? ' is-split' : '') + (!mobile && indexCollapsed ? ' is-index-collapsed' : '')}
+      data-chat={showChat ? 'true' : 'false'} data-split={cols} style={{ '--unit': accent }}>
+      {renderSidebar(sidebarNode, sidebarTarget)}
       <div class="cmd-split-grid" data-cols={cols}>
       <article class={'cmd-chat' + (isSplit && focusedPaneId === 'primary' ? ' is-focused' : '')}
         data-pane-id="primary" data-focused={focusedPaneId === 'primary' ? 'true' : 'false'}
@@ -1685,11 +1777,15 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
             onClick={onToggleSplit}>{isSplit ? t('splitCount', { count: cols }) : t('splitOpen')}</button>}
           {maxCols >= 3 && isSplit && cols < maxCols && <button type="button" class="war-mini-btn cmd-split-btn"
             aria-label={t('splitAddPane')} title={t('splitAddPane')} onClick={onAddPane}><Plus size={13}/></button>}
-          <span class="cmd-badge" data-online={!unavailable}>{unavailable ? t('cmdOffline') : running ? t('running') : (health?.online ?? agent?.online) === true ? t('cmdOnline') : t('unconfirmed')}</span>
+          <span class="cmd-badge" data-online={!unavailable && !readiness}>{readiness || (unavailable ? t('cmdOffline') : running ? t('running') : (health?.online ?? agent?.online) === true ? t('cmdOnline') : t('unconfirmed'))}</span>
           {isSplit && <button type="button" class="cmd-icon-btn" aria-label={t('splitClosePane')}
             title={closePrimaryBusy ? t('splitPaneBusy') : t('splitClosePane')}
             disabled={closePrimaryBusy} onClick={onClosePrimary}><X size={15}/></button>}
         </header>
+        {readiness && <div class="cmd-alert">
+          <span role="alert">{label} · {readiness}</span>
+          <button type="button" class="cmd-quota-switch" disabled={probing} onClick={retryProbe}>{t('cmdRetryProbe')}</button>
+        </div>}
         {primaryRaceMeta && !demo && thread && <Suspense fallback={null}>
           <RaceBar key={JSON.stringify([target.node, target.adapter, primaryRaceMeta.taskId, activeWorkspaceId || primaryRaceMeta.parentWorkspaceId])}
             target={target} workspaceId={activeWorkspaceId || primaryRaceMeta.parentWorkspaceId}
@@ -1707,8 +1803,8 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
           const box = event.currentTarget;
           pinned.current = box.scrollHeight - box.scrollTop - box.clientHeight < 60;
         }}>
-          {detailError && <div class="cmd-alert"><span role="alert">{isOfflineError(detailError) ? offlineHint : detailError}</span>
-            <button type="button" onClick={() => setDetailRefresh(v => v + 1)}><RefreshCw size={13}/></button>
+          {detailError && <div class="cmd-alert"><span role="alert" title={detailError}>{isOfflineError(detailError) ? offlineHint : readHint(detailError)}</span>
+            <button type="button" aria-label={t('retry')} onClick={() => setDetailRefresh(v => v + 1)}><RefreshCw size={13}/></button>
           </div>}
           {loading && !live.detail && <p class="cmd-caption">{t('reading')}</p>}
           {!earlier.length && !rows.length && !loading && !detailError && <div class="cmd-empty war-empty">
@@ -1721,10 +1817,10 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
               <select aria-label={t('pickProject')} value={selection.workspace} disabled={Boolean(busy)}
                 onChange={e => selectCommander({ ...target, workspace: e.currentTarget.value, thread: '' })}>
                 <option value="">{workspaces.length ? t('defaultWorkspace') : t('noProjects')}</option>
-                {workspaces.map(w => <option key={w.id} value={w.id}>{w.name}</option>)}
+                {workspaces.map(w => <option key={w.id} value={w.id} title={w.path}>{w.path ? `${w.name} — ${w.path}` : w.name}</option>)}
               </select>
               {capabilities.workspaces && <button type="button" class="cmd-icon-btn" title={blockHint || t('newProject')} aria-label={t('newProject')}
-                disabled={blocked} onClick={openProject}><Plus size={15}/></button>}
+                disabled={blocked} onClick={() => openProject()}><Plus size={15}/></button>}
             </label>}
           </div>}
           <EarlierMessages key={key} rows={earlier} {...rowProps} lastReply={lastReply} onSecondLook={openSecondLook}/>
@@ -1742,6 +1838,15 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
           {threadAlert}
         </div>
         <div class="cmd-dock">
+          {unbound && <div class="row wrap">
+            <span role="alert">{t('cmdUnbound')}</span>
+            <select aria-label={t('pickProject')} value="" disabled={!!busy}
+              onChange={e => setBinding({ scope, id: e.currentTarget.value })}>
+              <option disabled value="">{t('pickProject')}</option>
+              {workspaces.map(w => <option key={w.id} value={w.id} title={w.path}>{w.path ? `${w.name} — ${w.path}` : w.name}</option>)}
+            </select>
+            {capabilities.workspaces && <button type="button" disabled={blocked} onClick={() => openProject(true)}>+ {t('newProject')}</button>}
+          </div>}
           {exportFile && <div class="cmd-alert" role="status">{t('cmdExportReady', { file: exportFile })}</div>}
           {treeNotice && <div class="cmd-alert">
             <span role="status">{treeNotice}</span>
@@ -1867,7 +1972,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
                 style={{ minWidth: 0, maxWidth: '100%', overflowX: 'hidden', overflowWrap: 'anywhere', whiteSpace: 'pre-wrap' }} value={draft} aria-label={t('prompt')}
                 placeholder={running ? (steer ? t('steerHint') : t('noSteer')) : t('sendHint', { node: node.name, label })}
                 aria-describedby={restart ? 'steer-restart-hint' : undefined}
-                disabled={blocked || (running && !steer)} onInput={event => {
+                disabled={!!busy || (!readiness && (unavailable || (running && !steer)))} onInput={event => {
                   stagedDraftRef.current = undefined; setDraft(event.currentTarget.value); setCaret(event.currentTarget.selectionStart);
                 }}
                 onClick={e => setCaret(e.currentTarget.selectionStart)}
@@ -1916,9 +2021,9 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
         </div>
       </article>
       {extraPanes.map(pane => <Suspense key={pane.paneId} fallback={<article class="cmd-chat cmd-split-pane"/>}>
-        <SplitAgentPane pane={pane} epoch={epoch} focused={focusedPaneId === pane.paneId} diffActions={splitActions.current}
+        <SplitAgentPane key={pane.revision ?? 0} pane={pane} epoch={epoch} focused={focusedPaneId === pane.paneId} diffActions={splitActions.current}
           activeDiff={splitDiff?.paneId === pane.paneId ? splitDiff : undefined} reviews={reviews}
-          canClose={cols > 1} nodes={roster} demo={demo} isolated={isolated}
+          canClose={cols > 1} nodes={splitRoster} demo={demo} isolated={isolated}
           initialLocal={getPaneLocal(pane.paneId)} ApprovalView={ApprovalCard} submitApproval={submitApproval}
           onFocus={() => onFocusPane(pane.paneId)}
           onChange={(next, expected) => onUpdatePane(pane.paneId, next, expected)}
@@ -2016,18 +2121,20 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
     </div>
     <dialog ref={projectDialog} class="project-dialog" aria-labelledby="new-project-title"
       onCancel={event => { if (busyForTarget()) event.preventDefault(); }}
-      onClose={() => { if (!busyForTarget()) projectDialogTargetRef.current = ''; }}>
+      onClose={() => { if (!busyForTarget()) projectIntent.current = undefined; }}>
       <form ref={projectForm} class="stack" onSubmit={event => {
         event.preventDefault();
         newProject(event.currentTarget);
       }}>
         <h2 id="new-project-title">{t('newProject')}</h2>
+        <small>{node.name} · {label}</small>
         <label class="field"><span>{t('projectName')}</span><input name="name" autoFocus required disabled={Boolean(busy)}/></label>
         <label class="field"><span>{t('parentWorkspace')}</span>
-          <select name="parent" disabled={Boolean(busy)}>
+          <select name="parent" value={parent} onChange={e => setParent(e.currentTarget.value)} disabled={Boolean(busy)}>
             <option value="">{t('defaultParent')}</option>
-            {workspaces.map(row => <option key={row.id} value={row.id}>{row.name}</option>)}
+            {workspaces.map(row => <option key={row.id} value={row.id} title={row.path}>{row.path ? `${row.name} — ${row.path}` : row.name}</option>)}
           </select>
+          <small>{parentPath || t('cmdParentUnknown')}</small>
         </label>
         <label class="row toggle-label"><input type="checkbox" name="gitInit" disabled={Boolean(busy)}/>{t('initGit')}</label>
         {projectError && <Notice error>{projectError}</Notice>}
@@ -2063,6 +2170,21 @@ export default function CommanderView() {
   const nodes = useStore(state => state.nodes);
   const canManage = useStore(state => state.mesh?.local_setup === true && !state.demo);
   const selection = useStore(state => state.selection);
+  const demo = useStore(state => state.demo);
+  const [restoreMissing, setRestoreMissing] = useState(false);
+  useLayoutEffect(() => setRestoreMissing(false), [demo]);
+  const selectionPicked = useStore(state => state.selectionPicked);
+  const saved = !selectionPicked && nodes.length ? readSavedSelection(demo) : undefined;
+  useLayoutEffect(() => {
+    if (saved) {
+      if (nodes.some(row => row.id === saved.node && row.adapters.some(a => a.id === saved.adapter))) {
+        selectCommander(saved);
+      } else {
+        saveSelection(demo, undefined);
+        setRestoreMissing(true);
+      }
+    } else if (selectionPicked && selection.node && selection.adapter) saveSelection(demo, selection);
+  }, [demo, saved, selection, selectionPicked]);
   const mru = useStore(state => state.fleetSeats?.mru);
   const epoch = useStore(state => state.epoch);
   const mobile = useMedia('(max-width:890px)');
@@ -2076,7 +2198,7 @@ export default function CommanderView() {
   const [pairNotice, setPairNotice] = useState('');
   const [primaryPaneId, setPrimaryPaneId] = useState('primary');
   const [promotedState, setPromotedState] = useState<PromotedState>();
-  const [extraPanes, setExtraPanes] = useState<SplitPaneState[]>([]);
+  const [extraPanes, setExtraPanes] = useState<ExtraPane[]>([]);
   const [focusedPaneId, setFocusedPaneId] = useState('primary');
   const [indexCollapsed, setIndexCollapsed] = useState(false);
   const [primaryRace, setPrimaryRace] = useState<{ key: string; meta: RaceMeta }>();
@@ -2112,7 +2234,8 @@ export default function CommanderView() {
   const adapter = selection.adapter;
   const target = useMemo(() => adapter ? { node: selection.node, adapter } : undefined, [selection.node, adapter]);
   const agent = node?.adapters.find(entry => entry.id === adapter);
-  const rawRoster = nodes.filter(hasAvailableAgents);
+  const rawRoster = nodes.filter(row => row.adapters.length &&
+    (hasAvailableAgents(row) || row.id === selection.node || extraPanes.some(p => p.nodeId === row.id)));
   const roster = rawRoster.length >= 3 && mru?.length
     ? [...rawRoster].sort((a, b) => {
         const ia = mru.indexOf(a.id), ib = mru.indexOf(b.id);
@@ -2277,6 +2400,7 @@ export default function CommanderView() {
     });
   }, [maxCols, makeExtraPane]);
 
+  const paneScope = (p: SplitPaneState) => JSON.stringify([p.paneId, p.nodeId, p.adapterId, p.threadId, p.threadId ? '' : p.workspaceId]);
   const handleUpdatePane = useCallback((paneId: string, patch: Partial<SplitPaneState>, expected?: PaneIdentity) => {
     if (paneId === primaryPaneIdRef.current) {
       if (!expected) return;
@@ -2301,7 +2425,12 @@ export default function CommanderView() {
           return row;
         }
         changed = true;
-        return { ...row, ...patch };
+        const updated = { ...row, ...patch };
+        if (!expected && !sendingPanesRef.current.has(paneId) && paneScope(updated) !== paneScope(row)) {
+          paneLocalRef.current.delete(paneId);
+          return { ...updated, revision: (row.revision ?? 0) + 1 };
+        }
+        return updated;
       });
       return changed ? next : prev;
     });
@@ -2346,7 +2475,8 @@ export default function CommanderView() {
     const nextWorkspace = nextThread ? ''
       : (first.workspaceId || (promoted?.retry && !promotedCreated ? (promoted.retry.workspaceId ?? '') : ''));
     const nextScope = JSON.stringify([first.paneId, first.nodeId, first.adapterId, nextThread, nextWorkspace]);
-    const promotedDraft = promoted?.retry ? promoted.draft.trim() : (promoted?.draft ?? '');
+    const promotedDraft = promoted?.retry ? promoted.draft.trim() : (promoted?.draft ?? readDraft(latestState.demo, paneScope(first)));
+    if (promotedDraft) saveDraft(latestState.demo, JSON.stringify(['primary', first.nodeId, first.adapterId, nextThread, nextWorkspace]), promotedDraft);
     paneLocalRef.current.delete(primaryPaneIdRef.current);
     primaryPaneIdRef.current = first.paneId;
     setPrimaryPaneId(first.paneId);
@@ -2463,7 +2593,9 @@ export default function CommanderView() {
   }, []);
   const handlePaneLocal = useCallback((paneId: string, local: PaneLocalState) => {
     paneLocalRef.current.set(paneId, local);
-  }, []);
+    const pane = visibleExtrasRef.current.find(p => p.paneId === paneId);
+    if (pane) saveDraft(demo, paneScope(pane), local.draft);
+  }, [demo]);
   const handlePaneStatus = useCallback((paneId: string, status: PaneStatus) => {
     const prev = paneStatusRef.current[paneId];
     if (prev && prev.nodeId === status.nodeId && prev.adapterId === status.adapterId && prev.threadId === status.threadId &&
@@ -2488,7 +2620,12 @@ export default function CommanderView() {
   }, []);
   const isPaneSending = useCallback((paneId: string) => sendingPanesRef.current.has(paneId), []);
   const isSplitPaneOffline = useCallback((paneId: string) => Boolean(paneStatusRef.current[paneId]?.offline), []);
-  const getPaneLocal = useCallback((paneId: string) => paneLocalRef.current.get(paneId), []);
+  const getPaneLocal = useCallback((paneId: string) => {
+    const local = paneLocalRef.current.get(paneId);
+    if (local) return local;
+    const pane = visibleExtrasRef.current.find(p => p.paneId === paneId);
+    if (pane) return { draft: readDraft(demo, paneScope(pane)) };
+  }, [demo]);
   const getPrimaryPaneId = useCallback(() => primaryPaneIdRef.current, []);
   const handleConsumePromoted = useCallback((seq: number) => {
     setPromotedState(cur => (cur?.seq === seq ? undefined : cur));
@@ -2506,9 +2643,11 @@ export default function CommanderView() {
   const closeSplitDiff = useCallback(() => { splitDiffRef.current = undefined; setSplitDiff(undefined); }, []);
   const clearPrimaryRace = useCallback(() => setPrimaryRace(undefined), []);
 
+  if (saved) return null;
   return <section class="page commander-page">
+    {restoreMissing && <Notice>{t('cmdRestoreMissing')} <button onClick={() => setRestoreMissing(false)}>{t('dismiss')}</button></Notice>}
     {pairNotice && <Notice>{pairNotice}</Notice>}
-    {node && target && hasAvailableAgents(node) ? <AgentPane key={epoch} target={target} selection={selection}
+    {node && target && agent ? <AgentPane key={epoch} target={target} selection={selection}
         epoch={epoch} reviews={reviews} offline={node.online === false} agent={agent} node={node} roster={roster} computeOnly={computeOnly}
         maxCols={maxCols} primaryPaneId={primaryPaneId} promotedState={promotedState} extraPanes={visibleExtras}
         focusedPaneId={focusedPaneId} indexCollapsed={indexCollapsed}
@@ -2522,7 +2661,7 @@ export default function CommanderView() {
         onClearPaneRetry={handleClearPaneRetry} onConsumePromoted={handleConsumePromoted} registerRetryClear={registerRetryClear}
         onOpenHandoff={setHandoffSource} onOpenSecondLook={setSecondLookSource} onOpenFanout={setFanoutContext}
         onOpenSplitDiff={handleOpenSplitDiff} onCloseSplitDiff={closeSplitDiff} onClearPrimaryRace={clearPrimaryRace}
-        onNotice={setPairNotice} onAddNode={() => setPairOpen(true)} onManage={() => setAgentNode(node.id)}/>
+        onNotice={setPairNotice} onAddNode={() => setPairOpen(true)} onManage={() => setAgentNode(visibleExtras.find(p => p.paneId === focusedPaneId)?.nodeId ?? node.id)}/>
       : <div class="empty panel">{canManage && <>
         <button type="button" onClick={() => setAgentNode(nodes[0]?.id ?? 'local')}>{t('addAgent')}</button>
         {t('also')}<a href="#settings/agents">{t('setupLocal')}</a>{t('orOpen')} </>}

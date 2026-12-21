@@ -73,6 +73,11 @@ function Frame({ title, close, busy, children }: {
   </aside>;
 }
 
+export function fileMatchesScope(file: GitFileStatus, scope: 'all' | 'staged' | 'unstaged', includeUntracked: boolean) {
+  if (file.index_status === '?') return scope !== 'staged' && includeUntracked;
+  return scope === 'all' || (scope === 'staged' ? file.index_status : file.worktree_status) !== ' ';
+}
+
 function FileActions({ file, disabled, hint, stage, unstage, discard }: {
   file: GitFileStatus; disabled: boolean; hint?: string; stage: () => void; unstage: () => void; discard: () => void;
 }) {
@@ -99,12 +104,26 @@ export default function GitDiffModal({ target, workspaceId, workspaceName, prima
   const prefix = (windows ? directory.replaceAll('\\', '/') : directory).replace(/\/$/, '') + '/';
   const name = windows ? request?.path?.replaceAll('\\', '/') : request?.path;
   const requestedPath = name?.startsWith(prefix) ? name.slice(prefix.length) : name;
-  const [path, setPath] = useState(requestedPath);
+  const [filePath, setPath] = useState(requestedPath);
   const [scope, setScope] = useState<'all' | 'staged' | 'unstaged'>('all');
   const [untracked, setUntracked] = useState(!!name);
   const [split, setSplit] = useState(false);
   const [tick, setTick] = useState(0);
   const [summary, setSummary] = useState<GitSummary>();
+  const entries = filePath ? summary?.files?.filter(row => row.path === filePath || row.orig_path === filePath) ?? [] : [];
+  const matches = (next: typeof scope, include: boolean) => entries.some(row => fileMatchesScope(row, next, include));
+  // A partial summary cannot rule out a requested path. Keep opaque POSIX names literal.
+  const excluded = !history && filePath && (entries.length ? !matches(scope, true)
+    : summary?.files && summary.truncated === false && !filePath.includes('\\'));
+  const path = excluded ? undefined : filePath;
+  function changeScope(next: typeof scope) {
+    if (scope !== next && entries.length && !matches(next, untracked)) setPath(undefined);
+    setScope(next);
+  }
+  function toggleUntracked(checked: boolean) {
+    if (!checked && entries.length && !matches(scope, false)) setPath(undefined);
+    setUntracked(checked);
+  }
   const [primary, setPrimary] = useState<GitSummary>();
   const [reported, setReported] = useState<string[]>();
   const [patch, setPatch] = useState<Patch & { requested?: string; path_separator?: '/' | '\\' }>();
@@ -175,13 +194,17 @@ export default function GitDiffModal({ target, workspaceId, workspaceName, prima
   }, [request, requestedPath]);
 
   useEffect(() => {
+    if (excluded) setPath(undefined);
+  }, [excluded]);
+
+  useEffect(() => {
     const abort = new AbortController();
     const { signal } = abort;
     setReadError('');
     setLoading(true);
     const read = history ? readCheckpoint!(target, thread, seq, signal) : Promise.all([
       readGitSummary(target, workspaceId, signal),
-      readGitDiff(target, { workspace_id: workspaceId, scope, path, include_untracked: untracked }, signal),
+      readGitDiff(target, { workspace_id: workspaceId, scope, path, include_untracked: scope !== 'staged' && untracked }, signal),
       primaryId ? readGitSummary(target, primaryId, signal).catch(() => undefined) : undefined,
     ]).then(([sum, diff, main]) => {
       if (!signal.aborted) {
@@ -388,9 +411,9 @@ export default function GitDiffModal({ target, workspaceId, workspaceName, prima
           </div>
           <div class="row wrap">
             {(['all', 'staged', 'unstaged'] as const).map(id => <button key={id} type="button" aria-pressed={scope === id}
-              onClick={() => setScope(id)}>{t(id)}</button>)}
+              onClick={() => changeScope(id)}>{t(id)}</button>)}
             <label class="row"><input type="checkbox" checked={untracked}
-              onChange={e => setUntracked(e.currentTarget.checked)}/>{t('includeUntracked')}</label>
+              onChange={e => toggleUntracked(e.currentTarget.checked)}/>{t('includeUntracked')}</label>
           </div>
           <div class="row wrap">
             <button type="button" disabled={locked} title={lockHint} onClick={() => write(() => api.stage('*'))}>{t('diffStageAll')}</button>

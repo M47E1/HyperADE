@@ -77,10 +77,13 @@ const walk = v => Array.isArray(v) ? v.flatMap(walk) : v?.props ? [v, ...walk(v.
 const textOf = v => typeof v === 'string' || typeof v === 'number' ? String(v) : Array.isArray(v) ? v.map(textOf).join('') : v?.props ? textOf(v.props.children) : '';
 
 const { default: CommanderView, secondLookReplyIndex, jumps } = await import(await moduleUrl('views/CommanderView.tsx', {
+  '../draftStore': await moduleUrl('draftStore.ts'),
   'preact/jsx-runtime': import.meta.resolve('preact/jsx-runtime'),
   'preact/hooks': hooks, '../state': stateUrl, '../splitHelpers': splitUrl,
 }, source => `
   import { useState, useMemo, useCallback, useRef, useEffect } from 'preact/hooks';
+  import { saveSelection, readSavedSelection, saveDraft, readDraft } from '../draftStore';
+  const useLayoutEffect = useEffect;
   import { getState, useStore } from '../state';
   import { hasAvailableAgents } from '../onboarding';
   import { clampExtraPanes, maxSplitColumns } from '../splitHelpers';

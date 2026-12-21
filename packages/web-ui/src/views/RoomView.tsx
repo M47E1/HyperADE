@@ -3,6 +3,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { isMobileClient, pushTarget } from '../App';
 import { ApiError, errorText, watchEvents } from '../api';
 import { t } from '../i18n';
+import { readSession, saveSession } from '../draftStore';
 import {
   addSeat, archiveRoom, createRoom, createTask, deleteRoom, isPromptOnly, listChronicle, listMessages, listRooms, pageSize,
   pauseRoom, readRoom, removeSeat, resumeRoom, roomFilters, sendMessage, tiers, updateSeat,
@@ -19,7 +20,15 @@ const RoomMap = lazy(() => import('./RoomMap'));
 const RoomChronicle = lazy(() => import('./RoomChronicle'));
 const panes = ['feed', 'map', 'chronicle'] as const;
 
-type Actions = { disabled: boolean; write: (operation: () => Promise<unknown>) => Promise<boolean> };
+function useSaved<T>(key: string, initial: T) {
+  const [value, set] = useState(() => readSession<T>(key) ?? initial);
+  return [value, (next: T) => {
+    saveSession(key, next === initial ? undefined : next);
+    set(next);
+  }] as const;
+}
+
+type Actions = { disabled: boolean; write: (operation: () => Promise<unknown>, handled?: (err: unknown) => boolean) => Promise<boolean> };
 type Feed = { messages: RoomMessage[]; more: boolean };
 type Chronicle = { events?: ChronicleEvent[]; before?: string | number; loading: boolean };
 type RoomAccess = { epoch: number; recovery: number; onForbidden?: typeof markRoomsUnavailable };
@@ -129,7 +138,9 @@ export function observeRoom(id: string, receive: (detail: RoomDetail, page: Mess
   return { refresh, messages, signal, stop() { controller.abort(); } };
 }
 
-function RoomHeader({ room, disabled, write, leave }: Actions & { room: Room; leave: () => void }) {
+function RoomHeader({ room, disabled, write, leave, onRoom }: Actions & {
+  room: Room; leave: () => void; onRoom: (room: Room) => void;
+}) {
   const [reset, setReset] = useState(true);
   const { id, title, epoch, status, phase } = room;
   return <header class="panel stack">
@@ -144,9 +155,9 @@ function RoomHeader({ room, disabled, write, leave }: Actions & { room: Room; le
     {isBlindPhase(phase) && <p class="room-banner" role="status">{t('roomBlind')}</p>}
     {phase === 'synthesizing' && <p class="room-banner" role="status">{t('roomSynthesis')}</p>}
     <div class="row wrap">
-      {status === 'active' && <button disabled={disabled} onClick={() => void write(() => pauseRoom(id, epoch))}>{t('roomPause')}</button>}
+      {status === 'active' && <button disabled={disabled} onClick={() => void write(async () => onRoom((await pauseRoom(id, epoch)).room))}>{t('roomPause')}</button>}
       {status === 'paused' && <>
-        <button class="primary" disabled={disabled} onClick={() => void write(() => resumeRoom(id, epoch, reset))}>{t('roomResume')}</button>
+        <button class="primary" disabled={disabled} onClick={() => void write(async () => onRoom((await resumeRoom(id, epoch, reset)).room))}>{t('roomResume')}</button>
         <label class="row"><input type="checkbox" disabled={disabled} checked={reset}
           onChange={e => setReset(e.currentTarget.checked)}/>{t('roomReset')}</label>
       </>}
@@ -266,9 +277,11 @@ function Seats({ detail, disabled, write }: Actions & { detail: RoomDetail }) {
   </details>;
 }
 
+const emptyTask = { adding: false, title: '', description: '', kind: 'work' as RoomTask['kind'], needs: [] as string[] };
+
 function Tasks({ detail, disabled, write }: Actions & { detail: RoomDetail }) {
   const { room, tasks, seats } = detail;
-  const [adding, setAdding] = useState(false);
+  const [form, setForm] = useSaved('task:' + room.id, emptyTask);
   return <details class="panel room-fold" open>
     <summary>{t('roomTasks')} <span class="room-count">{tasks.filter(row => row.status === 'done').length} / {tasks.length}</span></summary>
     <div class="stack">
@@ -286,22 +299,22 @@ function Tasks({ detail, disabled, write }: Actions & { detail: RoomDetail }) {
             {task.result_summary && <p class="room-copy">{task.result_summary}</p>}
           </article>))}
       {!tasks.length && <p class="muted">{t('roomNoTasks')}</p>}
-      {adding ? <form onSubmit={async e => {
+      {form.adding ? <form onSubmit={async e => {
         e.preventDefault();
-        const data = new FormData(e.currentTarget);
-        const title = String(data.get('title') ?? '').trim();
+        const title = form.title.trim();
         if (title && await write(() => createTask(room.id, {
-          title, description: String(data.get('description')), kind: data.get('kind') as RoomTask['kind'],
-          needs: data.getAll('needs').map(String),
-        }))) setAdding(false);
+          title, description: form.description, kind: form.kind, needs: form.needs,
+        }))) setForm(emptyTask);
       }}>
         <fieldset class="room-form stack" disabled={disabled}>
           <label class="field"><span>{t('roomTaskTitle')}</span>
-            <input name="title" required pattern=".*\S.*" maxLength={200}/>
+            <input name="title" required pattern=".*\S.*" maxLength={200} value={form.title}
+              onInput={e => setForm({ ...form, title: e.currentTarget.value })}/>
           </label>
-          <label class="field"><span>{t('roomDescription')}</span><textarea name="description" rows={2}/></label>
+          <label class="field"><span>{t('roomDescription')}</span><textarea name="description" rows={2} value={form.description}
+            onInput={e => setForm({ ...form, description: e.currentTarget.value })}/></label>
           <label class="field"><span>{t('roomTaskKind')}</span>
-            <select name="kind">
+            <select name="kind" value={form.kind} onChange={e => setForm({ ...form, kind: e.currentTarget.value as RoomTask['kind'] })}>
               <option value="work">{t('roomKind_work')}</option>
               <option value="review">{t('roomKind_review')}</option>
             </select>
@@ -309,24 +322,39 @@ function Tasks({ detail, disabled, write }: Actions & { detail: RoomDetail }) {
           {!!tasks.length && <fieldset class="room-form stack">
             <legend>{t('roomNeeds')}</legend>
             {tasks.map(task => <label key={task.id} class="row">
-              <input type="checkbox" name="needs" value={task.id}/>{task.title}
+              <input type="checkbox" name="needs" value={task.id} checked={form.needs.includes(task.id)}
+                onChange={e => setForm({ ...form, needs: e.currentTarget.checked
+                  ? [...form.needs, task.id] : form.needs.filter(id => id !== task.id) })}/>{task.title}
             </label>)}
           </fieldset>}
           <div class="row wrap">
             <button type="submit" class="primary">{t('roomAddTask')}</button>
-            <button type="button" onClick={() => setAdding(false)}>{t('cancel')}</button>
+            <button type="button" onClick={() => setForm(emptyTask)}>{t('cancel')}</button>
           </div>
         </fieldset>
-      </form> : <button disabled={disabled} onClick={() => setAdding(true)}>{t('roomAddTask')}</button>}
+      </form> : <button disabled={disabled} onClick={() => setForm({ ...form, adding: true })}>{t('roomAddTask')}</button>}
     </div>
   </details>;
+}
+
+function seatError(err: unknown, body: string, seats: RoomSeat[]) {
+  if (!(err instanceof ApiError && err.code === 'seat_not_found') && !errorText(err).includes('seat_not_found')) return '';
+  const active = seats.filter(s => s.status !== 'removed' && s.status !== 'dormant');
+  if (!active.length) return t('roomNoActiveSeats');
+  for (const [, name] of body.toLowerCase().matchAll(/(?<![a-z0-9_@])@([a-z0-9][a-z0-9-]{0,31})(?![a-z0-9-])/g)) {
+    if (!active.some(s => s.nickname === name)) return t('roomUnknownSeat', { seat: '@' + name });
+  }
+  return t('roomCheckSeat');
 }
 
 function MessageFeed({ detail, feed, older, paging, hidden, disabled, write }: Actions & {
   detail: RoomDetail; feed: Feed; older: () => void; paging: boolean; hidden: boolean;
 }) {
   const { seats, room } = detail;
-  const [body, setBody] = useState('');
+  const [body, saveBody] = useSaved('message:' + room.id, '');
+  const [mentionError, setMentionError] = useState('');
+  const setBody = (value: string) => { saveBody(value); setMentionError(''); };
+  useEffect(() => setMentionError(''), [hidden]);
   const [caret, setCaret] = useState(0);
   const input = useRef<HTMLTextAreaElement>(null);
   const log = useRef<HTMLDivElement>(null);
@@ -371,11 +399,16 @@ function MessageFeed({ detail, feed, older, paging, hidden, disabled, write }: A
     </div>
     <form class="stack" onSubmit={async e => {
       e.preventDefault();
-      if (canSend && body.trim() && await write(() => sendMessage(room.id, body, room.epoch))) {
+      if (canSend && body.trim() && await write(() => sendMessage(room.id, body, room.epoch), err => {
+        const message = seatError(err, body, seats);
+        setMentionError(message);
+        return !!message;
+      })) {
         pinned.current = true;
         setBody(''); setCaret(0);
       }
     }}>
+      {mentionError && <span role="alert">{mentionError}</span>}
       <div class="row">
         <textarea rows={2} ref={input} disabled={!canSend} value={body} aria-label={t('roomCompose')} placeholder={t('roomCompose')}
           onInput={e => { setBody(e.currentTarget.value); setCaret(e.currentTarget.selectionStart); }}
@@ -390,12 +423,14 @@ function MessageFeed({ detail, feed, older, paging, hidden, disabled, write }: A
   </section>;
 }
 
-function RoomPanel({ id, revision, disabled, write, onRoom, leave, epoch, recovery, onForbidden }: Actions & RoomAccess & {
-  id: string; revision: number; onRoom: (room: Room) => void; leave: () => void;
+function RoomPanel({ id, revision, disabled, write, onRoom, gone, leave, epoch, recovery, onForbidden }: Actions & RoomAccess & {
+  id: string; revision: number; onRoom: (room: Room) => void; gone: () => void; leave: () => void;
 }) {
   const [detail, setDetail] = useState<RoomDetail>();
   const [feed, setFeed] = useState<Feed>({ messages: [], more: false });
-  const [pane, setPane] = useState<typeof panes[number]>('feed');
+  const [pane, setPane] = useSaved<typeof panes[number]>('pane:' + id, 'feed');
+  const receive = useRef(onRoom);
+  receive.current = onRoom;
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [error, setError] = useState('');
   const [paging, setPaging] = useState(false);
@@ -407,14 +442,14 @@ function RoomPanel({ id, revision, disabled, write, onRoom, leave, epoch, recove
   useEffect(() => {
     setPaging(false);
     const current = observer.current = observeRoom(id, (next, rows) => {
-      if (next.room.status === 'deleted') { leave(); return; }
+      if (next.room.status === 'deleted') { receive.current(next.room); return; }
       setError('');
       setDetail(next);
-      onRoom(next.room);
+      receive.current(next.room);
       setFeed(previous => mergePage(previous, rows));
     }, err => {
       setError(errorText(err));
-      if (err instanceof ApiError && (err.status === 404 || err.status === 410)) setDetail(undefined);
+      if (err instanceof ApiError && (err.status === 404 || err.status === 410)) gone();
     }, { epoch, recovery, onForbidden });
     return current.stop;
   }, [id, epoch, recovery, onForbidden]);
@@ -463,7 +498,10 @@ function RoomPanel({ id, revision, disabled, write, onRoom, leave, epoch, recove
   return <div class="stack">
     {error && <Notice error>{error} <button onClick={reload}>{t('retry')}</button></Notice>}
     {!detail ? !error && <Notice>{t('readingData')}</Notice> : <>
-      <RoomHeader room={detail.room} disabled={disabled} write={write} leave={leave}/>
+      <RoomHeader room={detail.room} disabled={disabled} write={write} leave={leave} onRoom={room => {
+        setDetail({ ...detail, room });
+        onRoom(room);
+      }}/>
       <div class="room-cards">
         <Seats detail={detail} disabled={locked} write={write}/>
         <Tasks detail={detail} disabled={locked} write={write}/>
@@ -501,9 +539,17 @@ export default function RoomView() {
   const unavailable = useStore(s => s.roomsUnavailable && s.mesh?.can_check_update !== true);
   const writable = useStore(canWriteRooms);
   const canRead = ready && !demo && !mobile && !unavailable;
-  const [status, setStatus] = useState<RoomFilter>('active');
+  const [status, setStatus] = useSaved<RoomFilter>('filter', 'active');
   const [rooms, setRooms] = useState<Room[]>();
-  const [selected, select] = useState('');
+  const [selected, setSelected] = useSaved('selected', '');
+  const [moved, setMoved] = useSaved<RoomFilter | undefined>('moved', undefined);
+  const latest = useRef({ selected, moved });
+  latest.current = { selected, moved };
+  const [missing, setMissing] = useState(false);
+  function select(id: string) {
+    setSelected(id);
+    setMoved(undefined);
+  }
   const [creating, setCreating] = useState(false);
   const [busy, setBusy] = useState(false);
   const [listError, setListError] = useState('');
@@ -511,7 +557,7 @@ export default function RoomView() {
   const [refresh, setRefresh] = useState(0);
   const [revision, setRevision] = useState(0);
   const disabled = !canRead || !writable || busy;
-  const id = rooms?.find(item => item.id === selected)?.id ?? rooms?.[0]?.id;
+  const id = selected;
   const reload = () => setRefresh(n => n + 1);
 
   useEffect(() => {
@@ -521,16 +567,43 @@ export default function RoomView() {
     setListError('');
     void roomRead(controller, s => listRooms(status, s)).then(result => {
       if (signal.aborted) return;
-      const rows = result.rooms.filter(row => row.status !== 'deleted');
+      const { selected, moved } = latest.current;
+      const rows = result.rooms.filter(row => row.status !== 'deleted' && (status === 'all' || row.status === status));
       setRooms(rows);
-      select(previous => rows.some(row => row.id === previous) ? previous : rows[0]?.id ?? '');
+      if (!moved && !rows.some(row => row.id === selected)) {
+        if (selected) setMissing(true);
+        select(rows[0]?.id ?? '');
+      }
     }).catch(err => {
       if (!signal.aborted) setListError(errorText(err));
     });
     return () => controller.abort();
   }, [status, canRead, writable, refresh, epoch, recovery]);
 
-  async function write(operation: () => Promise<unknown>) {
+  function gone() {
+    select('');
+    setMissing(true);
+    reload();
+  }
+
+  function onRoom(room: Room) {
+    if (room.status === 'deleted') return gone();
+    if (status !== 'all' && room.status !== status) {
+      if (moved === room.status) return;
+      setMoved(room.status);
+      setRooms(rows => rows?.filter(row => row.id !== room.id));
+      reload();
+    } else {
+      const rows = [...(rooms ?? [])];
+      const index = rows.findIndex(row => row.id === room.id);
+      if (latest.current.moved !== undefined || index < 0) reload();
+      rows[index < 0 ? rows.length : index] = room;
+      setMoved(undefined);
+      setRooms(rows);
+    }
+  }
+
+  const write: Actions['write'] = async (operation, handled) => {
     if (disabled || !canWriteRooms(getState())) return false;
     let end;
     setBusy(true); setError('');
@@ -540,11 +613,11 @@ export default function RoomView() {
       setRevision(n => n + 1);
       return true;
     } catch (err) {
-      setError(errorText(err));
+      if (!handled?.(err)) setError(errorText(err));
       if (err instanceof ApiError && err.status === 409) setRevision(n => n + 1);
       return false;
     } finally { end?.(); setBusy(false); }
-  }
+  };
 
   return <section class="room-ui room-layout" aria-label={t('rooms')}>
     <aside class="panel stack">
@@ -572,9 +645,13 @@ export default function RoomView() {
     {!canRead ? <Notice>{t(demo ? 'roomDemo' : mobile ? 'roomDesktopOnly' : unavailable ? 'roomUnavailable' : 'readingData')}</Notice> : <div class="stack">
       {!writable && <Notice>{t('roomReadOnly')}</Notice>}
       {error && !creating && <Notice error>{error}</Notice>}
+      {missing && <Notice>{t('roomSelectionChanged')} <button onClick={() => setMissing(false)}>{t('dismiss')}</button></Notice>}
+      {moved && <Notice>{t('roomMovedOutOfFilter')} <button disabled={busy} onClick={() => {
+        setStatus(moved); setMoved(undefined); setRooms(undefined);
+      }}>{t(`roomFilter_${moved}`)}</button></Notice>}
       {id ? <RoomPanel key={id} id={id} disabled={disabled} write={write} revision={revision + refresh}
         epoch={epoch} recovery={recovery} onForbidden={markRoomsUnavailable}
-        onRoom={room => setRooms(rows => rows?.map(row => row.id === room.id ? room : row))}
+        onRoom={onRoom} gone={gone}
         leave={() => { setRooms(rows => rows?.filter(row => row.id !== id)); select(''); reload(); }}/>
         : !listError && <Notice>{t(rooms ? 'roomNoRooms' : 'readingData')}</Notice>}
     </div>}

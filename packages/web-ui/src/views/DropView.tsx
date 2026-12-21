@@ -1,4 +1,5 @@
 import { t, language, type Key } from '../i18n';
+import { markSeen, seenClips } from '../draftStore';
 import { lazy, Suspense, useSyncExternalStore } from 'preact/compat';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import type { CSSProperties } from '../kit';
@@ -129,7 +130,8 @@ type DropPanelProps = { epoch: number; disabled: boolean; revision: number };
 function QuickClips({ epoch, disabled, revision }: DropPanelProps) {
   const [open, setOpen] = useState(false);
   const [items, setItems] = useState<DropClip[]>([]);
-  const seen = useRef(new Set<string>());
+  const demo = useStore(state => state.demo);
+  const seen = seenClips(demo);
   const [text, setText] = useState('');
   const [busy, setBusy] = useState(false);
   const [copied, setCopied] = useState('');
@@ -137,10 +139,10 @@ function QuickClips({ epoch, disabled, revision }: DropPanelProps) {
   const [refresh, setRefresh] = useState(0);
   const tooLarge = clipTooLarge(text);
   const clips = liveClips(items);
-  const unread = open ? 0 : clips.filter(item => !seen.current.has(item.id)).length;
+  const unread = open ? 0 : clips.filter(item => !seen.has(item.id)).length;
 
   useEffect(() => {
-    if (disabled) { setItems([]); seen.current.clear(); return; }
+    if (disabled) { setItems([]); return; }
     const stop = watchDropList(readClips, setItems, setError);
     const unsubscribe = watchDropUpdates('drop.clip_added', 'hub', id => {
       stop();
@@ -151,8 +153,8 @@ function QuickClips({ epoch, disabled, revision }: DropPanelProps) {
   }, [disabled, revision, refresh]);
 
   useEffect(() => {
-    if (open) seen.current = new Set(items.map(item => item.id));
-  }, [open, items]);
+    if (open) markSeen(demo, items.map(item => item.id));
+  }, [demo, open, items]);
 
   useEffect(() => {
     if (!items.length) return;
@@ -177,6 +179,7 @@ function QuickClips({ epoch, disabled, revision }: DropPanelProps) {
         setItems(rows => rows.filter(row => row.id !== id));
       } else {
         const clip = await dropWrite(epoch, () => sendClip(text));
+        markSeen(demo, [clip.id]);
         setItems(rows => [clip, ...rows.filter(row => row.id !== clip.id)].slice(0, 10));
         setText('');
       }
@@ -273,6 +276,16 @@ function SharedOutbox({ node, query, revision, epoch, disabled, canPush, paired 
   </>;
 }
 
+function summarizeFolder(node: MeshNode, files: File[]) {
+  const relative = files.find(file => file.webkitRelativePath?.includes('/'))?.webkitRelativePath;
+  if (!relative) return;
+  return {
+    nodeId: node.id, nodeName: node.name, folderLabel: relative.split('/')[0], files,
+    totalBytes: files.reduce((sum, file) => sum + file.size, 0),
+    duplicateCount: files.length - new Set(files.map(file => file.name.toLowerCase())).size,
+  };
+}
+
 export default function DropView() {
   const mobile = useMedia('(max-width:890px)');
   const nodes = useStore(state => state.nodes);
@@ -296,6 +309,15 @@ export default function DropView() {
   const lastDone = jobs.filter(row => row.node === selected && row.receipt).length;
   const fileInput = useRef<HTMLInputElement>(null);
   const folderInput = useRef<HTMLInputElement>(null);
+  const [pendingFolder, setPendingFolder] = useState<ReturnType<typeof summarizeFolder>>();
+  useEffect(() => { setPendingFolder(undefined); }, [epoch, selected]);
+  useEffect(() => {
+    const el = folderInput.current;
+    if (!el) return;
+    el.webkitdirectory = true;
+    el.setAttribute('webkitdirectory', '');
+    el.setAttribute('directory', '');
+  }, [mobile]);
   const [error, setError] = useState('');
   const [drag, setDrag] = useState(false);
   const [loadedRecent, setRecent] = useState<{ node: string; data: DropRecent }>();
@@ -401,6 +423,26 @@ export default function DropView() {
   function pickFiles(files: FileList | null) {
     setError('');
     try { add(Array.from(files ?? [])); } catch (error) { setError(errorText(error)); }
+  }
+
+  function pickFolder() {
+    setPendingFolder(undefined);
+    if (typeof HTMLInputElement !== 'undefined' && 'webkitdirectory' in HTMLInputElement.prototype
+        && Boolean(folderInput.current?.webkitdirectory)) folderInput.current?.click();
+    else setError(t('folderPickerUnsupported'));
+  }
+
+  function confirmFolder() {
+    const state = getState();
+    if (!pendingFolder || pendingFolder.nodeId !== selected || state.dropNode !== selected
+        || state.epoch !== epoch || !state.nodes.some(row => row.id === selected && row.online !== false && row.drop_enabled)) {
+      setError(t('unavailableReceiver'));
+      return;
+    }
+    try {
+      add(pendingFolder.files);
+      setPendingFolder(undefined);
+    } catch (err) { setError(errorText(err)); }
   }
 
   const targetCloud = isEphemeralNode(node);
@@ -570,7 +612,7 @@ export default function DropView() {
           <i/>
           <div class="airlock-ops">
             <span class="drop-engine"><i style={{ background: canSend ? 'var(--mint-ink)' : 'var(--subtle)' }}/>{canSend ? t('streamReady') : t('waitConnect')}</span>
-            <button type="button" class="airlock-btn" disabled={!canSend} onClick={() => folderInput.current?.click()}><FolderOpen size={11}/>{t('pickFolder')}</button>
+            <button type="button" class="airlock-btn" disabled={!canSend} onClick={pickFolder}><FolderOpen size={11}/>{t('pickFolder')}</button>
           </div>
         </div>
         {dropNodes.length >= 3 && <div class="freight-target-bar is-row" role="group" aria-label={t('receiver')}>
@@ -594,9 +636,25 @@ export default function DropView() {
           {!canShare && !demo && <span>{t('dropLocalOnly')}</span>}
         </label>
         {error && <Notice error>{error}</Notice>}
+        {pendingFolder && <section class="panel stack" aria-live="polite">
+          <strong>{pendingFolder.folderLabel} → {pendingFolder.nodeName}</strong>
+          <span>{t('folderSummary', { count: pendingFolder.files.length, size: formatSize(pendingFolder.totalBytes) })}</span>
+          <small>{t('folderFlatten', { count: pendingFolder.duplicateCount })}</small>
+          <div class="row wrap">
+            <button type="button" class="primary" disabled={!canSend || pendingFolder.nodeId !== selected}
+              onClick={confirmFolder}>{t('confirmFolder')}</button>
+            <button type="button" onClick={() => setPendingFolder(undefined)}>{t('cancel')}</button>
+          </div>
+        </section>}
         <div class="send-deck">
           <input ref={fileInput} type="file" multiple hidden disabled={!canSend} onChange={e => { pickFiles(e.currentTarget.files); e.currentTarget.value = ''; }}/>
-          <input ref={folderInput} type="file" {...{ webkitdirectory: '' }} multiple hidden disabled={!canSend} onChange={e => { pickFiles(e.currentTarget.files); e.currentTarget.value = ''; }}/>
+          <input ref={folderInput} type="file" {...{ webkitdirectory: true, directory: true }} multiple hidden disabled={!canSend} onChange={e => {
+            const files = Array.from(e.currentTarget.files ?? []);
+            e.currentTarget.value = '';
+            const summary = node && summarizeFolder(node, files);
+            setError(files.length && !summary ? t('folderPickerDowngraded') : '');
+            setPendingFolder(summary);
+          }}/>
           <button class="drop-pad" type="button" disabled={!canSend} onClick={() => fileInput.current?.click()} data-drag={drag}
             onDragOver={e => { e.preventDefault(); if (e.dataTransfer) e.dataTransfer.dropEffect = canSend ? 'copy' : 'none'; if (canSend) setDrag(true); }}
             onDragLeave={e => { if (!(e.relatedTarget instanceof Node) || !e.currentTarget.contains(e.relatedTarget)) setDrag(false); }}

@@ -1,4 +1,9 @@
 export default {
+  "folderPickerUnsupported": "当前浏览器不支持选择文件夹，请改用选择文件。",
+  "folderPickerDowngraded": "选择器返回了普通文件而非文件夹，未发送任何文件。",
+  "folderSummary": "共 {count} 个文件 · {size}",
+  "folderFlatten": "文件将平铺发送，不保留子目录。同名文件：{count} 个。",
+  "confirmFolder": "确认发送文件夹",
   "interrupted": "连接中断，可从接收端确认的位置继续传输。",
   "fileSize": "单文件须大于 0 字节，且不超过 100 GiB。",
   "invalidSession": "无效的传输会话。",

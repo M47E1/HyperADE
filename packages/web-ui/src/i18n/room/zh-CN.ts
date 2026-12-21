@@ -1,4 +1,9 @@
 export default {
+  "roomSelectionChanged": "上次选择的房间已不在列表中，请确认当前房间。",
+  "roomMovedOutOfFilter": "房间状态已变更，不再符合当前筛选。切换到：",
+  "roomNoActiveSeats": "房间内没有活跃席位，请先添加或唤醒席位，再使用 @ 提及。",
+  "roomUnknownSeat": "找不到活跃席位 {seat}，请检查昵称或从提示中选择。",
+  "roomCheckSeat": "找不到提及的席位，请核对房间席位列表。",
   "roomCreate": "创建房间",
   "roomTitle": "房间标题",
   "roomId": "房间 ID：{id}",
