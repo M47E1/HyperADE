@@ -20,7 +20,7 @@ from hyperade_hub_gateway import updater as hub
 from hyperade_ops_dx import launcher, updater
 
 ROOT = Path(__file__).resolve().parents[3]
-TAG = "v1.4.0"
+TAG = "v1.5.0"
 OPS_ENTRIES = ("hub/hyperade_ops_dx/launcher.py", "hub/hyperade_ops_dx/updater.py")
 
 
@@ -100,10 +100,10 @@ class DesktopUpdateTests(IsolatedRelease):
                 manager = self.manager(kind)
                 expected = f"HyperADE-{TAG}-win-x64-{kind}.zip"
                 self.assertEqual(manager.check()["asset"]["name"], expected)
-                self.assertEqual(manager.prepare("1.4.0")["artifact_name"], expected)
+                self.assertEqual(manager.prepare("1.5.0")["artifact_name"], expected)
 
     def test_no_fallback_to_standard_lite_or_setup(self):
-        name = "HyperADE-1.4.0-win-x64-Full-Setup.exe"
+        name = "HyperADE-1.5.0-win-x64-Full-Setup.exe"
         self.release({name: b"MZ", f"HyperADE-{TAG}-win-x64-lite.zip": windows_zip("lite"),
                       f"HyperADE-{TAG}-win-x64-full.zip": windows_zip("full")})
         standard = self.manager("full")
@@ -127,7 +127,7 @@ class DesktopUpdateTests(IsolatedRelease):
             path.write_text(raw)
             self.assertIsNone(manager.check()["asset"])
             with self.assertRaisesRegex(ValueError, "check_update_first"):
-                manager.prepare("1.4.0")
+                manager.prepare("1.5.0")
         path.write_bytes(original)
         (manager.root / "python/python.exe").unlink()
         self.assertIsNone(manager.check()["asset"])
@@ -141,10 +141,10 @@ class DesktopUpdateTests(IsolatedRelease):
         manager.check()
         files[name] = b"tampered"
         with self.assertRaisesRegex(ValueError, "update_checksum_mismatch"):
-            manager.prepare("1.4.0")
+            manager.prepare("1.5.0")
         files[name] = data
         with self.assertRaisesRegex(ValueError, "update_edition_mismatch"):
-            manager.prepare("1.4.0")
+            manager.prepare("1.5.0")
         self.assertEqual(list(manager.stage.iterdir()), [])
 
     def test_shell_launcher_attaches_the_edition_aware_manager(self):
@@ -161,7 +161,7 @@ class DesktopUpdateTests(IsolatedRelease):
         self.release({name: windows_zip("lite", missing=OPS_ENTRIES[0])})
         manager.check()
         with self.assertRaisesRegex(ValueError, "update_edition_mismatch"):
-            manager.prepare("1.4.0")
+            manager.prepare("1.5.0")
         self.assertEqual(list(manager.stage.iterdir()), [])
 
 
@@ -171,9 +171,9 @@ class WindowsInstallTests(IsolatedRelease):
         command = r"""
             $ErrorActionPreference = 'Stop'
             $env:LOCALAPPDATA = $env:FIXTURE
-            function Invoke-RestMethod { @{tag_name='v1.4.0'} }
+            function Invoke-RestMethod { @{tag_name='v1.5.0'} }
             function Invoke-WebRequest([switch]$UseBasicParsing, $Uri, $OutFile) {
-                if (!$Uri.StartsWith('https://github.com/M47E1/HyperADE/releases/download/v1.4.0/')) { throw $Uri }
+                if (!$Uri.StartsWith('https://github.com/M47E1/HyperADE/releases/download/v1.5.0/')) { throw $Uri }
                 Copy-Item -LiteralPath (Join-Path $env:FIXTURE ($Uri.Split('/')[-1])) -Destination $OutFile
             }
             $installer = [scriptblock]::Create((Get-Content scripts/install.ps1 -Raw))
@@ -264,7 +264,7 @@ class WindowsInstallTests(IsolatedRelease):
         data.mkdir()
         (data / "keep").write_bytes(b"untouched")
         self.publish("commercial-full")
-        self.install("-Version v1.4.0 -Edition full -Commercial")
+        self.install("-Version v1.5.0 -Edition full -Commercial")
         self.install()
         self.assertEqual(updater.windows_variant(app), "Commercial-Full")
         self.publish("full")

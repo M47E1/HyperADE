@@ -9,6 +9,10 @@ const loading = () => <Notice>{t('loadTopology')}</Notice>;
 const DesktopBoard = lazyView(() => withScope('board', import('../DesktopBoard')).then(m => m.DesktopBoard), loading);
 const DesktopCloud = lazyView(() => withScope('mesh', import('../DesktopCloud')).then(m => m.DesktopCloud), loading);
 const MobileHome = lazyView(() => withScope('mesh', import('../MobileHome')).then(m => m.MobileHome), loading);
+const MorningBriefStrip = lazyView(
+  () => Promise.all([withScope('mesh', Promise.resolve()), withScope('modals', import('./MorningBrief'))])
+    .then(([, m]) => m.MorningBriefStrip),
+);
 const QrModal = lazy(() => withScope('modals', import('./QrModal')));
 const ComputeModal = lazy(() => withScope('modals', import('./ComputeModal')));
 const AgentManagerModal = lazy(() => withScope('modals', import('./AgentManagerModal')));
@@ -57,6 +61,7 @@ export default function TopologyView({ onNotice }: { onNotice: (message: string)
         <div class="edition"><small>{t('openCore')}</small><b>0<span>4</span></b><small>{t('edition')}</small></div>
       </div>
       {!data.hubOffline && <Statusline online={data.online} running={activeCount} single={data.singleNode}/>}
+      {!data.demo && !data.hubOffline && <MorningBriefStrip localSetup={data.localSetup} demo={data.demo}/>}
     </>}
     {mobile ? <MobileHome {...props}/> : <div class="view-deck" data-view={view}>
       {view === 'cloud'

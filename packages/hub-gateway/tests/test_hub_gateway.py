@@ -375,7 +375,7 @@ class GatewayTests(unittest.TestCase):
             status, headers, raw = request(port, "GET", "/api/health", headers={HEADER_NONCE: "abc"}, auth=False)
             self.assertEqual(status, 200)
             self.assertEqual(headers[HEADER_PROOF], proof(TOKEN, "abc"))
-            self.assertEqual(json.loads(raw), {"ok": True, "service": "hyperade-hub", "version": "1.3.0",
+            self.assertEqual(json.loads(raw), {"ok": True, "service": "hyperade-hub", "version": "1.4.0",
                                                 "shell_protocol": 1, "demo_mode": True})
             for method, path in (("GET", "/"), ("GET", "/api/mesh/state"), ("POST", "/api/browser/ticket")):
                 self.assertEqual(request(port, method, path, auth=False)[0], 401)

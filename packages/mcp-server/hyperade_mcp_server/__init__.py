@@ -3,7 +3,7 @@
 from .server import McpServer, parse_http_bind, serve_http, serve_stdio
 from .tools import HubClient, ToolError, ToolRegistry, validate_loopback_host
 
-__version__ = "1.3.0"
+__version__ = "1.4.0"
 
 __all__ = [
     "HubClient",

@@ -1076,7 +1076,7 @@ class CodexTests(AdapterContractMixin, unittest.TestCase):
                          "defer_async_user_messaging", "--listen", "stdio://"])
         self.assertEqual(self.fake.argv[1][1:], ["app-server", "--listen", "stdio://"])
         self.assertEqual(self.fake.received[0], {"id": 1, "method": "initialize", "params": {
-            "clientInfo": {"name": "hyperade", "version": "1.3.0"},
+            "clientInfo": {"name": "hyperade", "version": "1.4.0"},
             "capabilities": {"experimentalApi": True},
         }})
         self.assertEqual(adapter.list_workspaces()[0]["id"], "project")

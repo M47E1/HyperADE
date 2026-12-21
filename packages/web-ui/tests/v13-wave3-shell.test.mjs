@@ -44,23 +44,23 @@ function setupEnv(ctx) {
   return { win, ls };
 }
 
-test('v1.3 Wave 3 shell chrome: Start button without +, v1.3.0 global badge, Swarm (Beta) nav, v8 skewed swatches, no sprite pill', async () => {
+test('v1.3 Wave 3 shell chrome: Start button without +, v1.4.0 global badge, Swarm (Beta) nav, v8 skewed swatches, no sprite pill', async () => {
   const app = await read('App.tsx');
   const topbar = await read('views/TopbarTools.tsx');
   const style = postcss.parse(await read('style.css'));
   const shellCss = await read('shellActions.css');
 
   // Version & global bottom-right badge
-  assert.match(app, /<b>Hyper <span>ADE<\/span><\/b><small>v1\.3\.0<\/small>/);
+  assert.match(app, /<b>Hyper <span>ADE<\/span><\/b><small>v1\.4\.0<\/small>/);
   assert.match(app, /!mobile && tab !== 'topology' && <span class="app-version-badge"/);
   await i18n.setLocale('zh-CN');
-  assert.equal(i18n.t('footer'), 'Hyper ADE　·　v1.3.0');
+  assert.equal(i18n.t('footer'), 'Hyper ADE　·　v1.4.0');
   assert.equal(i18n.t('rooms'), '蜂群（测试中）');
   assert.equal(i18n.t('roomsShort'), '蜂群');
   assert.equal(i18n.t('startHub'), '开始');
   assert.ok(!i18n.t('startHub').includes('+'));
   await i18n.setLocale('en');
-  assert.equal(i18n.t('footer'), 'Hyper ADE　·　v1.3.0');
+  assert.equal(i18n.t('footer'), 'Hyper ADE　·　v1.4.0');
   assert.equal(i18n.t('rooms'), 'Swarm (Beta)');
   assert.equal(i18n.t('roomsShort'), 'Swarm');
   assert.equal(i18n.t('startHub'), 'Start');

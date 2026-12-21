@@ -518,9 +518,8 @@ for (const trigger of ['inbox.updated', '409 needs_reconcile']) {
 
 test('mobile triage is lazy and first; onboarding offers 2-card agent and edit habit choices on step 2', async ctx => {
   const home = await read('MobileHome.tsx');
-  assert.ok(home.indexOf('<MobileTriageCard ') > 0 && home.indexOf('<MobileTriageCard ') < home.indexOf('<MobileMesh '));
-  assert.match(home, /!data.demo && pending > 0/);
-  assert.match(home, /lazyView\(.*import\('\.\/views\/MobileTriageCard'\)/);
+  assert.ok(home.indexOf('<MorningBrief ') > 0 && home.indexOf('<MorningBrief ') < home.indexOf('<MobileMesh '));
+  assert.match(home, /lazyView\(.*import\('\.\/views\/MorningBrief'\)/);
   const { default: Onboarding } = await import(await view('OnboardingModal', {
     '../state': data('export const useStore=f=>f({theme:{preset:"dark",sprite_enabled:true},nodes:[{transport:"loopback",adapters:[{id:"codex",probe_status:"ready",online:true}]}]});'),
     '../native': data('export const post=()=>{},isNative=()=>false;'),

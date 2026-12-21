@@ -311,7 +311,7 @@ test('PolicySelector, UsageBadge and zh-CN dictionaries use plain language witho
   }
   assert.equal(i18n.t('engine'), '引擎');
   assert.equal(i18n.t('searchAllNodes'), '所有节点');
-  assert.equal(i18n.t('footer'), 'Hyper ADE　·　v1.3.0');
+  assert.equal(i18n.t('footer'), 'Hyper ADE　·　v1.4.0');
   assert.equal(i18n.t('rooms'), '蜂群（测试中）');
   assert.equal(i18n.t('roomsShort'), '蜂群');
   assert.equal(i18n.t('startHub'), '开始');

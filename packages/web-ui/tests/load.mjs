@@ -51,3 +51,5 @@ export const agentReadyUrl = await moduleUrl('agentReady.ts', {
   './types': typesUrl,
 });
 defaultImports['./agentReady'] = defaultImports['../agentReady'] = agentReadyUrl;
+export const cooldownUrl = await moduleUrl('cooldown.ts');
+defaultImports['./cooldown'] = defaultImports['../cooldown'] = cooldownUrl;

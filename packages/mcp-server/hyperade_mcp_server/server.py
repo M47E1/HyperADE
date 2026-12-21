@@ -20,7 +20,7 @@ from .tools import MAX_HANDOFF_BYTES, ToolError, ToolRegistry, validate_loopback
 
 PROTOCOL_VERSION = "2024-11-05"
 SERVER_NAME = "hyperade"
-SERVER_VERSION = "1.3.0"
+SERVER_VERSION = "1.4.0"
 MAX_LINE_BYTES = MAX_HANDOFF_BYTES
 MAX_DEFAULT_BYTES = DEFAULT_MAX_JSON_BYTES
 MAX_ROOM_SEND_BYTES = 2 << 20  # Outer JSON may escape every byte of the 256 KiB message.

@@ -1,5 +1,27 @@
 # Changelog
 
+## [1.4.0] — 2026-12-22
+
+#### Project Clarity — Agent-Ready zero-manual configuration
+
+- **Environment-aware AI setup kit.** Added `agentReady.ts` (zero dependencies) with one-click environment-aware prompt copy, direct handoff to the local primary assistant (`#commander`), and clipboard JSON auto-fill with markdown fence stripping, schema validation and single-box paste fallback.
+- **Zero-manual setup surfaces.** Applied the Agent-Ready loop across Cloudflare public ingress (`QrModal`, hiding install commands when `cloudflared` is present and collapsing the 5-step guide), multi-channel notifications (`NotifyPanel`, collapsing the add form when channels exist), SSH remote hosts (`SshModal`, auto-defaulting display name from host) and `BuildWithAgentModal`.
+
+#### 429 dual-track governance & SQLite schema v18
+
+- **Frontend real-time relay.** Classified upstream 429 / quota-exhausted / rate-limit errors into plain-language recovery cards with per-adapter cooldown tracking (`cooldown.ts`), countdown badges, one-click context relay to a healthy adapter and an opt-in auto-switch toggle.
+- **Backend automation fallback & brief API.** Lossless SQLite migration to schema v18 adding nullable `automation_runs.digest_json` (sanitized excerpt, target metadata, fallback provenance and error code — never tokens, env or raw logs); daily automations automatically fall back to healthy adapters on 429 with `retry_after_s` handling, and `GET /api/automations/brief` serves 24h run summaries.
+
+#### Three-part boarding-pass "Morning Brief"
+
+- **Mobile home boarding pass.** Replaced the standalone mobile triage card with a lazy-loaded three-part `MorningBrief` (`Waiting for your decision`, `Today's automation brief` and `Quick drop / send to PC`), strictly hiding empty sections with zero placeholder space.
+- **Desktop control room strip.** Mounted a lazy-loaded, single-row `MorningBriefStrip` below the desktop `Statusline` in `TopologyView` when live pending decisions or 24h automation runs exist, collapsing to `null` (0 space) when idle.
+
+#### Commander decluttering, idle noise removal & plain-language copy
+
+- **Commander & idle views.** Trimmed the Commander top bar to three primary actions (moving secondary tools into the `···` menu), lifted forced worktree locks in non-Git workspaces, added one-click recovery hints on common errors, and hid idle meters and empty queues on Topology and Drop views.
+- **Plain-language copy & protected signatures.** Replaced engineering jargon and binary-prefix abbreviations with clear Chinese and English phrasing across the UI while keeping all permanent UI signatures intact (`v8` `-14°` skewed theme swatches, global `Hyper ADE · v1.4.0` corner watermark with local-footer deduplication, minimal top bar, `Swarm (Beta)` / `蜂群（测试中）`, and zero left accent borders).
+
 ## [1.3.0] — 2026-12-22
 
 #### Project Edge & permanent UI signatures
