@@ -19,9 +19,11 @@ THEME_LIMIT = 6 << 20
 THEME_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
                ".webp": "image/webp", ".svg": "image/svg+xml"}
 HASHED = re.compile(r"[-.](?:[a-f0-9]{8,64}|(?=[a-zA-Z0-9_-]*[A-Z0-9])[a-zA-Z0-9_-]{8,16})\.[a-zA-Z0-9.]+$")
-TEXT_TYPES = {".html": "text/html", ".js": "text/javascript", ".mjs": "text/javascript", ".css": "text/css",
-              ".json": "application/json", ".webmanifest": "application/manifest+json",
-              ".svg": "image/svg+xml", ".txt": "text/plain"}
+TEXT_TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
+              ".mjs": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8",
+              ".json": "application/json; charset=utf-8", ".webmanifest": "application/manifest+json; charset=utf-8",
+              ".svg": "image/svg+xml; charset=utf-8", ".txt": "text/plain; charset=utf-8",
+              ".md": "text/markdown; charset=utf-8"}
 CSP = ("default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; "
        "script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
 LOCAL_PREVIEW_CSP = CSP + "; frame-src 'self' http://127.0.0.1:*"
@@ -111,7 +113,7 @@ class AssetCache:
             return 404, {}, b""
         data, zipped, mime, tag, policy = entry
         out = {"Content-Type": mime, "ETag": tag, "Cache-Control": policy, "X-Content-Type-Options": "nosniff"}
-        if mime == "text/html":
+        if mime.startswith("text/html"):
             out["Content-Security-Policy"] = LOCAL_PREVIEW_CSP if allow_loopback_preview else CSP
         if zipped is not None:
             out["Vary"] = "Accept-Encoding"

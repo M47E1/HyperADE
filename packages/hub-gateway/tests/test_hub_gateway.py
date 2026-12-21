@@ -27,7 +27,7 @@ from hyperade_adapter_base.workspaces import path_workspace
 from hyperade_artifact_sandbox import ArtifactMissing, HTML_CSP, SVG_CSP, response_headers
 from hyperade_drop import HEADER_OFFSET, HEADER_SESSION
 from hyperade_hub_gateway.access import AccessVerifier
-from hyperade_hub_gateway.assets import AssetCache, CSP, THEME_LIMIT
+from hyperade_hub_gateway.assets import AssetCache, CSP, LOCAL_PREVIEW_CSP, THEME_LIMIT
 from hyperade_hub_gateway.gateway import EventLog, Gateway, _lan_source_ip, classify_transport
 from hyperade_hub_gateway.local import EmbeddedNode, UnavailableNode, create_local_node
 from hyperade_hub_gateway.remote import PREFIX, CursorReset, RemoteNode, pair_remote_node, reply
@@ -156,6 +156,55 @@ class AssetCacheTests(unittest.TestCase):
                 self.assertEqual(set(cache.files), {"/app.js"})
                 self.assertEqual(cache.get("/app.js", {})[2], b"js")
                 self.assertEqual(cache.get("/route", {})[0], 404)
+
+    def test_text_and_markdown_assets_serve_utf8_charset_and_html_csp(self):
+        with tempfile.TemporaryDirectory() as folder:
+            web = Path(folder).resolve()
+            md_bytes = "# 授权与署名\n中文 UTF-8 内容不应回退 GBK。\n".encode("utf-8")
+            (web / "index.html").write_bytes("<h1>主页</h1>".encode("utf-8"))
+            (web / "LICENSE.md").write_bytes(md_bytes)
+            (web / "notes.txt").write_bytes("说明文本".encode("utf-8"))
+            (web / "app.js").write_bytes("console.log('中文');".encode("utf-8"))
+            (web / "mod.mjs").write_bytes("export const label = '模块';".encode("utf-8"))
+            (web / "style.css").write_bytes("body::before{content:'样式';}".encode("utf-8"))
+            (web / "data.json").write_bytes('{"title":"数据"}'.encode("utf-8"))
+            (web / "manifest.webmanifest").write_bytes('{"name":"HyperADE"}'.encode("utf-8"))
+            (web / "icon.svg").write_bytes('<svg xmlns="http://www.w3.org/2000/svg"/>'.encode("utf-8"))
+
+            cache = AssetCache(web)
+            self.assertIsNone(cache.validation_error)
+
+            status, headers, body = cache.get("/LICENSE.md", {})
+            self.assertEqual((status, headers["Content-Type"], body), (200, "text/markdown; charset=utf-8", md_bytes))
+            self.assertEqual(headers["Vary"], "Accept-Encoding")
+            self.assertNotIn("Content-Encoding", headers)
+
+            status, headers, gz_body = cache.get("/LICENSE.md", {"Accept-Encoding": "gzip"})
+            self.assertEqual((status, headers["Content-Type"], headers["Content-Encoding"], headers["Vary"]),
+                             (200, "text/markdown; charset=utf-8", "gzip", "Accept-Encoding"))
+            self.assertEqual(gzip.decompress(gz_body), md_bytes)
+
+            status, headers, _ = cache.get("/index.html", {})
+            self.assertEqual((status, headers["Content-Type"], headers["Content-Security-Policy"]),
+                             (200, "text/html; charset=utf-8", CSP))
+            status, headers, _ = cache.get("/index.html", {}, allow_loopback_preview=True)
+            self.assertEqual((status, headers["Content-Type"], headers["Content-Security-Policy"]),
+                             (200, "text/html; charset=utf-8", LOCAL_PREVIEW_CSP))
+
+            expected_types = {
+                "/notes.txt": "text/plain; charset=utf-8",
+                "/app.js": "text/javascript; charset=utf-8",
+                "/mod.mjs": "text/javascript; charset=utf-8",
+                "/style.css": "text/css; charset=utf-8",
+                "/data.json": "application/json; charset=utf-8",
+                "/manifest.webmanifest": "application/manifest+json; charset=utf-8",
+                "/icon.svg": "image/svg+xml; charset=utf-8",
+            }
+            for path, expected_mime in expected_types.items():
+                with self.subTest(path=path):
+                    status, headers, _ = cache.get(path, {})
+                    self.assertEqual((status, headers["Content-Type"]), (200, expected_mime))
+                    self.assertNotIn("Content-Security-Policy", headers)
 
 
 class GatewayTests(unittest.TestCase):
@@ -353,14 +402,15 @@ class GatewayTests(unittest.TestCase):
             (Path(directory) / "manifest.webmanifest").write_bytes(manifest)
             with self.hub(web_dist=directory) as (port, _, hub):
                 status, headers, data = hub.assets.get(path, {})
-                self.assertEqual((status, headers["Content-Type"], data), (200, "application/manifest+json", manifest))
+                self.assertEqual((status, headers["Content-Type"], data),
+                                 (200, "application/manifest+json; charset=utf-8", manifest))
                 self.assertEqual(request(port, "GET", path, auth=False)[0], 401)
                 ticket = request(port, "POST", "/api/browser/ticket")[2].decode("ascii")
                 cookie = request(port, "GET", "/?ticket=" + ticket, auth=False)[1]["Set-Cookie"].split(";", 1)[0]
                 status, headers, data = request(port, "GET", path, auth=False,
                                                 headers={"Cookie": cookie, "Accept-Encoding": "gzip"})
                 self.assertEqual((status, headers["Content-Type"], headers["Content-Encoding"]),
-                                 (200, "application/manifest+json", "gzip"))
+                                 (200, "application/manifest+json; charset=utf-8", "gzip"))
                 self.assertEqual(gzip.decompress(data), manifest)
 
     def test_static_precompression_etag_and_spa(self):

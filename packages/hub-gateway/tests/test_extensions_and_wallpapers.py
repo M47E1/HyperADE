@@ -109,7 +109,7 @@ def register_node(ctx):
                     self.assertEqual(ui["entry"], "/api/ext-assets/hello-warroom/ui/index.js")
                     status, headers, data = request(port, "GET", ui["entry"])
                     self.assertEqual((status, headers["Content-Type"], headers["X-Content-Type-Options"],
-                                      headers["Cache-Control"]), (200, "text/javascript", "nosniff", "no-cache"))
+                                      headers["Cache-Control"]), (200, "text/javascript; charset=utf-8", "nosniff", "no-cache"))
                     self.assertIn(b"export function mount", data)
                     svg = request(port, "GET", "/api/ext-assets/hello-warroom/ui/status.svg")
                     self.assertEqual((svg[0], svg[1]["Content-Security-Policy"]), (200, SVG_CSP))

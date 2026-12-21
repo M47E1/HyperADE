@@ -30,6 +30,8 @@ internal sealed class ShellWindow : Window
     private readonly ShellPrefs prefs;
     private bool hubOperation;
     private bool updateOperation;
+    private bool prepareOperation;
+    private UpdateOffer? preparedOffer;
     private readonly HubRestartWindow autoRestarts = new();
     private string hubStatus = "connected";
 
@@ -189,6 +191,7 @@ internal sealed class ShellWindow : Window
         using var browser = web;
         attempt = null;
         web = null;
+        preparedOffer = null;
         previous?.Cancel();
         EndRender();
         content.Children.Clear();
@@ -397,6 +400,36 @@ internal sealed class ShellWindow : Window
             string message;
             try { message = e.TryGetWebMessageAsString(); }
             catch (ArgumentException) { return; }
+            const string prepareUpdate = "prepare_update:";
+            if (message.StartsWith(prepareUpdate, StringComparison.Ordinal))
+            {
+                string version = message[prepareUpdate.Length..];
+                if (!prepareOperation && !updateOperation && !hubOperation &&
+                    UpdateCoordinator.ValidVersion(version) && backend.OwnsHub && !backend.OwnedHubExited)
+                {
+                    if (preparedOffer?.Version == version)
+                        await Publish(core, "hyperade:update-status", new { status = "ready", version = preparedOffer.Version });
+                    else
+                    {
+                        prepareOperation = true;
+                        _ = Dispatcher.BeginInvoke(new Func<Task>(() => PrepareUpdateSilentlyAsync(core, version)));
+                    }
+                }
+                else await Publish(core, "hyperade:update-status", new { status = "prepare_skipped" });
+                return;
+            }
+            const string installPrepared = "install_prepared_update:";
+            if (message.StartsWith(installPrepared, StringComparison.Ordinal))
+            {
+                string version = message[installPrepared.Length..];
+                if (!updateOperation && !hubOperation && UpdateCoordinator.ValidVersion(version))
+                {
+                    updateOperation = true;
+                    _ = Dispatcher.BeginInvoke(new Func<Task>(() => InstallPreparedUpdateAsync(core, version)));
+                }
+                else await Publish(core, "hyperade:update-status", new { status = "error", message = "桌面端正忙，或目标版本不受支持。" });
+                return;
+            }
             const string update = "apply_update:";
             if (message.StartsWith(update, StringComparison.Ordinal))
             {
@@ -442,6 +475,64 @@ internal sealed class ShellWindow : Window
 
     private bool pickingExecutable;
 
+    private async Task PrepareUpdateSilentlyAsync(CoreWebView2 core, string version)
+    {
+        const string channel = "hyperade:update-status";
+        try
+        {
+            if (stopping.IsCancellationRequested || web?.CoreWebView2 != core || !Trusted(core.Source) ||
+                !backend.OwnsHub || backend.OwnedHubExited || updateOperation || hubOperation)
+            {
+                if (!updateOperation) preparedOffer = null;
+                return;
+            }
+            var offer = await backend.PrepareUpdateAsync(version, stopping.Token);
+            if (stopping.IsCancellationRequested || web?.CoreWebView2 != core || !Trusted(core.Source) ||
+                !backend.OwnsHub || backend.OwnedHubExited || updateOperation || hubOperation)
+            {
+                if (!updateOperation) preparedOffer = null;
+                return;
+            }
+            preparedOffer = offer;
+            await Publish(core, channel, new { status = "ready", version = offer.Version });
+        }
+        catch (Exception)
+        {
+            if (!updateOperation) preparedOffer = null;
+            if (!stopping.IsCancellationRequested && !updateOperation && !hubOperation)
+                await Publish(core, channel, new { status = "prepare_failed", version });
+        }
+        finally { prepareOperation = false; }
+    }
+
+    private async Task InstallPreparedUpdateAsync(CoreWebView2 core, string version)
+    {
+        if (preparedOffer is { } readyOffer && readyOffer.Version == version && backend.OwnsHub && !backend.OwnedHubExited)
+        {
+            const string channel = "hyperade:update-status";
+            try
+            {
+                if (stopping.IsCancellationRequested || !Trusted(core.Source)) return;
+                await Publish(core, channel, new { status = "working" });
+                if (stopping.IsCancellationRequested || !Trusted(core.Source) || !backend.OwnsHub || backend.OwnedHubExited)
+                    throw new InvalidOperationException("本机 Hub 已改变，更新已取消。");
+                await UpdateCoordinator.StartAsync(readyOffer, backend.Origin.Port, stopping.Token);
+                preparedOffer = null;
+                ExitShell();
+            }
+            catch (Exception ex)
+            {
+                preparedOffer = null;
+                if (!stopping.IsCancellationRequested)
+                    await Publish(core, channel, new { status = "error", message = ex is InvalidOperationException
+                        ? ex.Message : "更新文件未能安全暂存或通过复核，当前版本未改变。" });
+            }
+            finally { updateOperation = false; }
+            return;
+        }
+        await ApplyUpdateAsync(core, version);
+    }
+
     private async Task ApplyUpdateAsync(CoreWebView2 core, string version)
     {
         const string channel = "hyperade:update-status";
@@ -460,14 +551,18 @@ internal sealed class ShellWindow : Window
                 return;
             }
             await Publish(core, channel, new { status = "working" });
-            var offer = await backend.PrepareUpdateAsync(version, stopping.Token);
-            if (stopping.IsCancellationRequested || !Trusted(core.Source) || backend.OwnedHubExited)
+            var offer = preparedOffer is { } ready && ready.Version == version
+                ? ready
+                : await backend.PrepareUpdateAsync(version, stopping.Token);
+            if (stopping.IsCancellationRequested || !Trusted(core.Source) || !backend.OwnsHub || backend.OwnedHubExited)
                 throw new InvalidOperationException("本机 Hub 已改变，更新已取消。");
             await UpdateCoordinator.StartAsync(offer, backend.Origin.Port, stopping.Token);
+            preparedOffer = null;
             ExitShell();
         }
         catch (Exception ex)
         {
+            if (preparedOffer?.Version == version) preparedOffer = null;
             if (!stopping.IsCancellationRequested)
                 await Publish(core, channel, new { status = "error", message = ex is InvalidOperationException
                     ? ex.Message : "更新文件未能安全暂存或通过复核，当前版本未改变。" });
@@ -507,6 +602,7 @@ internal sealed class ShellWindow : Window
     {
         _ = Dispatcher.BeginInvoke(new Func<Task>(async () =>
         {
+            preparedOffer = null;
             // Startup failures belong to LoadPageAsync, not a second concurrent launch.
             if (IsStopping || hubOperation || backend.ExternalHubOnly || !backend.BrowserVerified ||
                 !backend.OwnedHubExited || web?.CoreWebView2 is not { } core) return;
@@ -533,6 +629,7 @@ internal sealed class ShellWindow : Window
         if (restart && !backend.OwnsHub) return;
         var ct = attempt.Token;
         hubOperation = true;
+        preparedOffer = null;
         try
         {
             if (restart || startManaged) EndRender();
