@@ -1,0 +1,32 @@
+@layer views {
+  .add-hub-grid {
+    display: grid;
+    gap: 12px;
+  }
+
+  .add-hub-card {
+    position: relative;
+    display: grid;
+    gap: 8px;
+    padding: 14px 16px;
+    border-radius: 0;
+    clip-path: var(--chamfer-8);
+    background: var(--surface-grad),var(--card);
+    box-shadow: var(--well-lip);
+  }
+
+  .add-hub-card h3 {
+    font-size: 14px;
+    font-weight: 700;
+    color: var(--ink);
+  }
+
+  .add-hub-card p {
+    font-size: 12px;
+    line-height: 1.45;
+  }
+
+  .add-hub-actions {
+    margin-top: 4px;
+  }
+}

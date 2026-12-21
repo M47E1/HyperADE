@@ -335,6 +335,8 @@ export default {
   "updateCancelCheck": "Cancel check",
   "upToDate": "You’re up to date.",
   "manifestReady": "Manifest available · Not verified yet",
+  "updatePreparedReady": "Downloaded & verified · Ready to restart",
+  "restartToUpdate": "Restart to update",
   "sourceMode": "Source mode · No binary replacement",
   "noAsset": "Matching asset or checksum manifest missing",
   "dirty": "Workspace changes detected or clean state unknown. Files preserved. Review changes before updating manually.",
@@ -457,5 +459,17 @@ export default {
   "inboxRiskNormal": "Normal risk",
   "inboxRiskMedium": "Medium risk",
   "inboxRiskHigh": "High risk",
-  "inboxRiskCritical": "Critical risk"
+  "inboxRiskCritical": "Critical risk",
+  "addHubTitle": "Add device, compute, or extension",
+  "addHubDeviceTitle": "Connect a phone or another computer",
+  "addHubDeviceDesc": "Scan a QR code on your network or pair with a 6-digit code",
+  "addHubMobileQr": "Phone QR",
+  "addHubComputeTitle": "Connect a remote server or cloud GPU",
+  "addHubComputeDesc": "Attach an SSH host, Google Colab runtime, or local compute node",
+  "addHubSshBtn": "SSH server",
+  "addHubColabBtn": "Google Colab",
+  "addHubLocalCompute": "Local compute",
+  "addHubExtTitle": "Install extensions & peripherals",
+  "addHubExtDesc": "Enable extension modules or attach peripheral plugins",
+  "addHubOpenExt": "Open extensions"
 };

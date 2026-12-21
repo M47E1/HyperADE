@@ -18,8 +18,8 @@ export interface UpdateCheck {
   asset: { name: string; size: number } | null;
 }
 
-export default function UpdateModal({ info: propInfo, checking: parentChecking, error, recheck, close }: {
-  info?: UpdateCheck; checking: boolean; error: string; recheck: () => void; close: () => void;
+export default function UpdateModal({ info: propInfo, checking: parentChecking, error, preparedVersion, recheck, close }: {
+  info?: UpdateCheck; checking: boolean; error: string; preparedVersion?: string; recheck: () => void; close: () => void;
 }) {
   const [version, setVersion] = useState('');
   const [localInfo, setLocalInfo] = useState<UpdateCheck>();
@@ -60,6 +60,11 @@ export default function UpdateModal({ info: propInfo, checking: parentChecking, 
   const [applying, setApplying] = useState(false);
   const [progress, setProgress] = useState('');
   const [issue, setIssue] = useState('');
+  const source = info?.deployment_mode.startsWith('source');
+  const update = info?.update_available;
+  const applicable = native && update && !!info.asset && info.sha256_status === 'manifest_available' &&
+    (info.deployment_mode === 'installer' || info.deployment_mode === 'portable');
+  const prepared = !!preparedVersion && preparedVersion === info?.latest_version && applicable;
   useEffect(() => {
     if (!applying) return;
     function result(event: Event) {
@@ -84,19 +89,18 @@ export default function UpdateModal({ info: propInfo, checking: parentChecking, 
       setApplying(false);
       setIssue(t('desktopTimeout'));
     }, 290_000);
-    try { post('apply_update:' + info?.latest_version); }
+    try {
+      if (prepared) post('install_prepared_update:' + info?.latest_version);
+      else post('apply_update:' + info?.latest_version);
+    }
     catch { setApplying(false); setIssue(t('desktopLost')); }
     return () => {
       clearTimeout(timer);
       window.removeEventListener('hyperade:update-status', result);
       window.removeEventListener('system.update_progress', report);
     };
-  }, [applying, info?.latest_version]);
+  }, [applying, info?.latest_version, prepared]);
 
-  const source = info?.deployment_mode.startsWith('source');
-  const update = info?.update_available;
-  const applicable = native && update && !!info.asset && info.sha256_status === 'manifest_available' &&
-    (info.deployment_mode === 'installer' || info.deployment_mode === 'portable');
   const safeRelease = info?.release_url && /^https:\/\/github\.com\/M47E1\/HyperADE\/releases\/tag\/[A-Za-z0-9.+%_-]+$/.test(info.release_url);
   return <Modal title={t('checkUpdates')} close={close} busy={applying}>
     <div class="stack">
@@ -111,7 +115,8 @@ export default function UpdateModal({ info: propInfo, checking: parentChecking, 
       {(issue || (local === undefined && error)) && <Notice error>{issue || error}</Notice>}
       {update && info?.release_notes && <div class="update-notes update-tile">{info.release_notes}</div>}
       {update && <div class="update-tile row spread wrap"><span>SHA-256</span>
-        <span>{progress || (info?.sha256_status === 'manifest_available' ? t('manifestReady')
+        <span>{progress || (prepared ? t('updatePreparedReady')
+          : info?.sha256_status === 'manifest_available' ? t('manifestReady')
           : source ? t('sourceMode') : t('noAsset'))}</span></div>}
       {update && source && <p class="muted">{info?.deployment_mode === 'source_dirty'
         ? t('dirty')
@@ -126,7 +131,7 @@ export default function UpdateModal({ info: propInfo, checking: parentChecking, 
         }}>{t('checkAgain')}</button>
         {applicable && !notice && <button type="button" class="primary" disabled={checking || applying} onClick={() => {
           setIssue(''); setProgress(t('desktopWaiting')); setApplying(true);
-        }}>{t('installUpdate')}</button>}
+        }}>{prepared ? t('restartToUpdate') : t('installUpdate')}</button>}
         {safeRelease && <a class="update-release" href={info.release_url} target="_blank" rel="noreferrer noopener">{t('releases')}</a>}
       </div>
     </div>

@@ -335,6 +335,8 @@ export default {
   "updateCancelCheck": "取消检查",
   "upToDate": "当前已是最新版本。",
   "manifestReady": "清单可用 · 尚未校验",
+  "updatePreparedReady": "已下载并校验就绪 · 重启即可生效",
+  "restartToUpdate": "重启升级",
   "sourceMode": "源码模式，不替换二进制",
   "noAsset": "缺少匹配资产或校验清单",
   "dirty": "工作区有改动或无法确认干净状态。保留现有文件，整理改动后再手动更新。",
@@ -457,5 +459,17 @@ export default {
   "inboxRiskNormal": "常规风险",
   "inboxRiskMedium": "中风险",
   "inboxRiskHigh": "高风险",
-  "inboxRiskCritical": "高危"
+  "inboxRiskCritical": "高危",
+  "addHubTitle": "添加设备、算力或扩展",
+  "addHubDeviceTitle": "连接手机、平板或另一台电脑",
+  "addHubDeviceDesc": "局域网扫码秒连，或输入跨机配对码组网",
+  "addHubMobileQr": "手机扫码",
+  "addHubComputeTitle": "接入远程服务器或云算力",
+  "addHubComputeDesc": "连接 SSH 远程主机、Google Colab 或本机推理节点",
+  "addHubSshBtn": "SSH 服务器",
+  "addHubColabBtn": "Google Colab",
+  "addHubLocalCompute": "本机算力节点",
+  "addHubExtTitle": "安装扩展与外设插件",
+  "addHubExtDesc": "开启扩展功能模块或接入外设插件",
+  "addHubOpenExt": "打开扩展中心"
 };

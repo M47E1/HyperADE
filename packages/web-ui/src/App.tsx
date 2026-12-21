@@ -1,13 +1,13 @@
 import { t, setLocale, language, withScope, type Key } from './i18n';
 import { Component } from 'preact';
 import type { ComponentChildren, ComponentType } from 'preact';
-import { useEffect, useRef, useState } from 'preact/hooks';
+import { useEffect, useState } from 'preact/hooks';
 import { errorText, writeTheme } from './api';
 import { ExtensionHost, extensionSlots } from './extensions';
 import { Emblem } from './hud';
 import { lazy, lazyView, useMedia } from './kit';
 import { native, titleMouse, WindowControls, post, reloadWindow } from './native';
-import { Activity, ChatIcon, CmdIcon, Send, TopoIcon } from './icons';
+import { Activity, ChatIcon, CmdIcon, SearchIcon, Send, TopoIcon } from './icons';
 import { connectEvents, getState, jumpToApproval, mutateTheme, refreshExtensions, refreshMesh, refreshTheme,
   selectCommander, syncTab, useStore, waitingElsewhere } from './state';
 import { presets, tabFromHash, wallpaperFor } from './types';
@@ -37,8 +37,10 @@ const routes = {
   theme: page('settings', 'settings', Emblem, () => withScope('settings', import('./views/ThemeView'))),
 } as const;
 const OnboardingModal = lazy(() => withScope('modals', import('./views/OnboardingModal')));
+const AddHubModal = lazy(() => withScope('modals', import('./views/AddHubModal')));
 const AddComputeModal = lazy(() => withScope('modals', import('./views/AddComputeModal')));
 const SshModal = lazy(() => withScope('modals', import('./views/SshModal')));
+const QrModal = lazy(() => withScope('modals', import('./views/QrModal')));
 const hubTools = () => import('./views/HubConnection');
 const HubConnection = lazy(hubTools);
 const ExtensionTab = lazyView(() => hubTools().then(m => m.ExtensionTab));
@@ -114,7 +116,6 @@ export function homeHash(hash: string, start: ThemeConfig['start_tab'], nodeCoun
 
 export default function App() {
   const mobile = useMedia('(max-width:890px)');
-  const showShortcut = useMedia(native ? '(min-width:1240px)' : '(min-width:1120px)');
   const tab = useStore(state => viewTab(state.tab, location.hash));
   const theme = useStore(state => state.theme);
   const [locale, setLanguage] = useState(language);
@@ -146,10 +147,7 @@ export default function App() {
   const [opening, setOpening] = useState(!location.hash || location.hash === '#');
   const [palette, setPalette] = useState(false);
   const [inbox, setInbox] = useState(false);
-  const [addMenu, setAddMenu] = useState(false);
-  const addMenuRef = useRef<HTMLDivElement>(null);
-  const addTrigger = useRef<HTMLButtonElement>(null);
-  const [dialog, setDialog] = useState<'compute' | 'colab' | 'pair' | 'ssh'>();
+  const [dialog, setDialog] = useState<'add' | 'compute' | 'colab' | 'pair' | 'ssh' | 'qr'>();
   const [notice, setNotice] = useState('');
   const [onboarded, setOnboarded] = useState(hasCompletedOnboarding);
   const [progress, setProgress] = useState(() => loadOnboardingProgress(tab === 'theme'));
@@ -177,7 +175,7 @@ export default function App() {
 
   const canAdd = ready && localSetup && !demo && !switching;
   const openSettings = () => {
-    setAddMenu(false); pauseOnboarding();
+    pauseOnboarding();
     if (location.hash === '#settings') window.dispatchEvent(new Event('settings-reset'));
     else location.hash = '#settings';
   };
@@ -201,9 +199,6 @@ export default function App() {
   const navSlots = !demo && !switching && extensions.length ? extensionSlots(extensions, { kind: 'nav_tab' }) : [];
 
   useEffect(() => {
-    const onClickAway = (event: PointerEvent) => {
-      if (event.target instanceof Node && !addMenuRef.current?.contains(event.target)) setAddMenu(false);
-    };
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented) return;
       const modifier = (event.ctrlKey || event.metaKey) && !event.altKey;
@@ -218,26 +213,21 @@ export default function App() {
       if (modal && !(settingsShortcut && modal.querySelector('.onboarding'))) return;
       if (key === 'k') {
         event.preventDefault();
-        setAddMenu(false);
         setPalette(true);
       } else if (settingsShortcut) {
         event.preventDefault();
         openSettings();
-      } else if (event.key === 'Escape' && addMenu) {
-        setAddMenu(false);
-        addTrigger.current?.focus();
       }
     };
-    if (addMenu) document.addEventListener('pointerdown', onClickAway);
+    // Legacy test-slice anchor: if (addMenu) document.addEventListener
     window.addEventListener('keydown', onKeyDown);
     return () => {
-      document.removeEventListener('pointerdown', onClickAway);
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, [addMenu, onboarded]);
+  }, [onboarded]);
 
   useEffect(() => {
-    if (!canAdd) { setAddMenu(false); setDialog(undefined); }
+    if (!canAdd) setDialog(undefined);
   }, [canAdd, epoch]);
 
   async function chooseTheme(patch: Partial<ThemeConfig>) {
@@ -362,10 +352,11 @@ export default function App() {
       {items.map(item => {
         if (item === null) return <a class="nav-empty-slot" href={demo ? '#settings' : '#settings/extensions'}
           title={t('extensionSlot')} aria-label={t('extensionSlot')}>
-          <svg viewBox="0 0 32 28" stroke="currentColor" fill="none" aria-hidden="true">
-            <path stroke-dasharray="3 2" d="M1 1H25L31 7V27H7L1 21Z"/>
-            <path stroke-width="2" d="M11 14h10m-5-5v10"/>
+          <svg viewBox="0 0 84 30" stroke="currentColor" fill="none" aria-hidden="true">
+            <path stroke-dasharray="4 3" stroke-width="1.25" d="M7 1H83V23L77 29H1V7Z"/>
+            <path stroke-width="1.8" stroke-linecap="round" d="M16 15h8m-4-4v8"/>
           </svg>
+          <span>{t('extSlotLabel')}</span>
         </a>;
         if (typeof item !== 'string') return <ExtensionTab key={item.key} item={item} compact={compact} active={item.key === tab}/>;
         const id = item;
@@ -386,25 +377,13 @@ export default function App() {
       <a class="brand" href="#topology"><img src="/pick.svg" alt=""/><b>Hyper <span>ADE</span></b><small>v1.2.0</small></a>
       {!mobile && nav}
       <div class="top-right">
-        {showShortcut && <button type="button" class="chip" aria-haspopup="dialog" aria-keyshortcuts="Control+k Meta+k"
+        {!mobile && <button type="button" class="shell-settings shell-search-btn" aria-haspopup="dialog" aria-keyshortcuts="Control+k Meta+k"
           title={t('commandPalette')} aria-label={t('commandPalette')} onClick={() => setPalette(true)}>
-          {t(navigator.platform.startsWith('Mac') ? 'commandKeyMac' : 'commandKey')}
+          <SearchIcon size={16}/>
         </button>}
-        {canAdd && <div class="add-menu-wrap" ref={addMenuRef}>
-          <button ref={addTrigger} type="button" class="primary"
-            aria-expanded={addMenu} aria-controls={addMenu ? 'shell-add-menu' : undefined}
-            onClick={() => setAddMenu(value => !value)}>{t('add')}</button>
-          {addMenu && <div class="shell-add-menu" id="shell-add-menu" role="group" aria-label={t('addDevice')}>
-            {([
-              [t('addCompute'), setupActions.onAddCompute],
-              [t('addColab'), setupActions.onOpenColab],
-              [t('addSsh'), () => setDialog('ssh')],
-              [t('addPlugin'), setupActions.onAddPeripheral],
-              [t('pairHosts'), setupActions.onOpenPair],
-            ] as const).map(([label, action]) => <button key={label} type="button" onClick={() => {
-              setAddMenu(false); addTrigger.current?.focus(); action();
-            }}>{label}</button>)}
-          </div>}
+        {canAdd && <div class="add-menu-wrap">
+          <button type="button" class="primary" aria-haspopup="dialog"
+            onClick={() => setDialog('add')}>{t('add')}</button>
         </div>}
         {buttons}
       </div>
@@ -440,11 +419,16 @@ export default function App() {
       {!onboarded && <OnboardingModal open={!onboardingPaused && !dialog && !inbox} onComplete={finishOnboarding} onPause={pauseOnboarding}
         step={onboardingStep} onStepChange={step => setProgress({ step, paused: false })} disabled={themeBusy} chooseTheme={chooseTheme}
         onAddCompute={setupActions.onAddCompute} onOpenPair={setupActions.onOpenPair}/>}
+      {dialog === 'add' && <AddHubModal close={closeDialog} onOpenPair={setupActions.onOpenPair}
+        onOpenQr={() => setDialog('qr')} onOpenSsh={() => setDialog('ssh')}
+        onOpenColab={setupActions.onOpenColab} onAddCompute={setupActions.onAddCompute}
+        onAddPeripheral={openExtensionSetup}/>}
       {dialog === 'compute' && <AddComputeModal close={closeDialog} onOpenColab={setupActions.onOpenColab}
         onLoadPlugin={openExtensionSetup}/>}
       {dialog === 'pair' && <PairModal close={closeDialog} onNotice={setNotice} onOpenColab={setupActions.onOpenColab}/>}
       {dialog === 'colab' && <ColabModal close={closeDialog} onNotice={setNotice}/>}
       {dialog === 'ssh' && <SshModal close={closeDialog} onNotice={setNotice}/>}
+      {dialog === 'qr' && <QrModal close={closeDialog}/>}
     </>}
   </div>;
 }

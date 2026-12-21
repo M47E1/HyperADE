@@ -24,6 +24,13 @@ test('v1.3 Project Edge defines chamfer and micro-bevel craft tokens across all 
   for (const cut of ['--chamfer-4', '--chamfer-6', '--chamfer-8', '--chamfer-12']) {
     assert.match(rootTokens[cut], /^polygon\(/, cut);
   }
+  for (const [cut, px] of [['--chamfer-top-4', '4px'], ['--chamfer-top-6', '6px'], ['--chamfer-top-8', '8px']]) {
+    assert.equal(
+      rootTokens[cut],
+      `polygon(${px} 0,100% 0,100% calc(100% - ${px}),calc(100% - ${px}) 100%,0 100%,0 ${px})`,
+      cut,
+    );
+  }
   for (const theme of [':root', ':root[data-theme=light]', ':root[data-theme=geek]']) {
     const tokens = { ...ruleProps(style, ':root'), ...ruleProps(style, theme) };
     assert.match(tokens['--bevel-edge'], /^linear-gradient\(165deg,/, theme + ' --bevel-edge');
@@ -50,11 +57,12 @@ test('v1.3 Project Edge defines chamfer and micro-bevel craft tokens across all 
 });
 
 test('v1.3 three-zone geometry separates chamfered main/modal UI, rounded settings, and circular primitives', async () => {
-  const [style, controls, forms, ops, onboarding, update, room, pair, colab, inbox, palette, diff, updateModal] =
+  const [style, controls, forms, ops, onboarding, update, room, pair, colab, inbox, palette, diff, updateModal, addHub] =
     await Promise.all([
       'style.css', 'controls.css', 'formControls.css', 'ops.css', 'views/onboarding.css',
       'views/update.css', 'views/room.css', 'views/pair.css', 'views/colab.css',
       'views/decisionInbox.css', 'views/commandPalette.css', 'views/diff.css', 'views/updateModal.css',
+      'views/addHubModal.css',
     ].map(readCss));
 
   // Zone 1: Main UI + Modals use chamfer geometry and zero outer radius
@@ -81,6 +89,11 @@ test('v1.3 three-zone geometry separates chamfered main/modal UI, rounded settin
   assert.equal(ruleProps(updateModal, '.update-tile')['clip-path'], 'var(--chamfer-8)');
   assert.equal(ruleProps(room, '.room-message')['clip-path'], 'var(--chamfer-8)');
   assert.equal(ruleProps(diff, '.diff-review button')['clip-path'], 'var(--chamfer-6)');
+  assert.equal(ruleProps(addHub, '.add-hub-card')['clip-path'], 'var(--chamfer-8)');
+  assert.equal(ruleProps(style, '.top-right button:not(.theme-dot)')['clip-path'], 'var(--chamfer-top-6)');
+  assert.equal(ruleProps(style, '.top nav .nav-count')['clip-path'], 'var(--chamfer-top-4)');
+  assert.equal(ruleProps(style, '.window-controls button')['clip-path'], 'none');
+  assert.equal(ruleProps(style, '.window-controls button')['border-radius'], '0');
 
   // Text inputs keep crisp micro-radius without chamfer cursor clipping
   const formInput = ruleProps(forms, ':where(dialog,.panel,.theme-page) :where(input:not([type=checkbox],[type=radio]),textarea,select)');

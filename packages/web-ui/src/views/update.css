@@ -3,6 +3,24 @@
     position: relative;
   }
 
+  .shell-update-pill {
+    min-height: 28px;
+    padding: 0 10px;
+    font: 650 11px/1 var(--ui);
+    white-space: nowrap;
+    border: 1px solid color-mix(in srgb,var(--accent) 52%,var(--hair));
+    background: color-mix(in srgb,var(--accent) 18%,var(--card));
+    color: var(--accent-ink);
+    clip-path: var(--chamfer-top-6);
+  }
+
+  .shell-update-pill.is-ready {
+    background: var(--accent);
+    border-color: color-mix(in srgb,var(--accent),#fff 28%);
+    color: var(--btn-primary-ink);
+    font-weight: 700;
+  }
+
   .update-dot {
     width: 6px;
     height: 6px;
@@ -11,18 +29,26 @@
     background: var(--accent-ink);
   }
 
+  .shell-inbox:has(.inbox-badge) {
+    align-items: flex-end;
+    padding-bottom: 3px;
+  }
+
   .inbox-badge {
+    position: absolute;
+    top: 1px;
+    right: 0;
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    min-width: 16px;
-    height: 16px;
+    min-width: 15px;
+    height: 15px;
     padding: 0 4px;
     border-radius: 999px;
     clip-path: none;
     background: var(--warn);
     color: var(--warn-ink);
-    font: 700 10px/1 var(--mono);
+    font: 700 9px/1 var(--mono);
   }
 
   @media (max-width:450px),(min-width:891px) and (max-width:1440px) {
@@ -33,18 +59,14 @@
     }
 
     .shell-inbox:has(.inbox-badge) {
-      align-items: flex-end;
       padding-bottom: 2px;
     }
 
     .inbox-badge {
-      position: absolute;
       top: 0;
-      right: 0;
       min-width: 13px;
-      height: 12px;
+      height: 13px;
       padding: 0 3px;
-      font-size: 9px;
     }
   }
 }

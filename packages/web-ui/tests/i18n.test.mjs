@@ -129,14 +129,17 @@ test('shared switches send only the selected preference; minimal and commercial 
     const { ThemeSwitches } = await import(await moduleUrl('views/TopbarTools.tsx', {
       ...jsx, 'preact/hooks': hooks, '../uiCore': await moduleUrl('uiCore.tsx', jsx),
       '../types': types, '../state': state, '../api': apiUrl, '../icons': await moduleUrl('icons.tsx', jsx),
+      '../native': 'data:text/javascript,export const native=false,post=()=>{};',
       '../updatePreferences': await moduleUrl('updatePreferences.ts'),
     }, s => s.replace("import './update.css';", '')));
     const buttons = () => ThemeSwitches({ chooseTheme: patch => patch }).props.children.filter(Boolean);
     theme.sprite_enabled = true;
     await i18n.setLocale('en');
     assert.equal(buttons().length, commercial ? 1 : 2);
+    assert.equal(buttons().at(-1).props.children, '中文');
     assert.deepEqual(buttons().at(-1).props.onClick(), { locale: 'zh-CN' });
     await i18n.setLocale('zh-CN');
+    assert.equal(buttons().at(-1).props.children, 'EN');
     assert.deepEqual(buttons().at(-1).props.onClick(), { locale: 'en' });
     if (!commercial) {
       assert.deepEqual(buttons()[0].props.onClick(), { sprite_enabled: false });

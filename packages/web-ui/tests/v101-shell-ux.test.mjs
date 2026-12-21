@@ -320,7 +320,7 @@ test('native shortcuts use the guarded reload once and preserve the hash when co
   const { press } = await import(await moduleUrl('App.tsx', {}, src => `
     export function press(native, event, reloadWindow) {
       const document = { querySelector: () => ({}) };
-      ${src.slice(src.indexOf('const onKeyDown ='), src.indexOf('if (addMenu) document.addEventListener'))}
+      ${src.slice(src.indexOf('const onKeyDown ='), src.indexOf("window.addEventListener('keydown', onKeyDown)"))}
       onKeyDown(event);
     }`));
   for (const native of [true, false]) {
@@ -341,7 +341,7 @@ test('native shortcuts use the guarded reload once and preserve the hash when co
   assert.deepEqual(calls, ['prevent', 'confirm', 'prevent']);
 });
 
-test('Refresh window is native only; cancel protects drafts and open dialogs without bridge messages', async ctx => {
+test('WindowControls exposes 3 clean native window buttons; reloadWindow remains guarded for shortcuts', async ctx => {
   const calls = [];
   let dialog = false, allow = false;
   const previous = { window: globalThis.window, document: globalThis.document, location: globalThis.location };
@@ -354,22 +354,19 @@ test('Refresh window is native only; cancel protects drafts and open dialogs wit
   window.chrome = { webview: { postMessage: msg => calls.push('bridge:' + msg) } };
   const native = await import(source + '#shell');
   const controls = native.WindowControls().props.children;
-  assert.equal(controls.length, 4);
-  const button = controls[0].props;
-  assert.equal(button['aria-label'], i18n.t('reloadWindow'));
-  assert.match(button.title, /F5 .*Ctrl\+R/);
-  assert.equal(button.onClick, native.reloadWindow);
-  button.onClick();
+  assert.equal(controls.length, 3);
+  assert.ok(controls.every(btn => btn.props['aria-label'] !== i18n.t('reloadWindow')));
+  native.reloadWindow();
   dialog = true;
-  button.onClick();
+  native.reloadWindow();
   dialog = false;
   location.hash = '#commander';
-  button.onClick();
+  native.reloadWindow();
   allow = true;
   location.hash = '#settings/extensions';
-  button.onClick();
+  native.reloadWindow();
   assert.deepEqual(calls, ['#topology', 'confirm', 'confirm', 'confirm', '#settings/extensions']);
-  for (const btn of controls.slice(1)) btn.props.onClick();
+  for (const btn of controls) btn.props.onClick();
   assert.deepEqual(calls.slice(-3), ['bridge:minimize', 'bridge:maximize', 'bridge:close']);
 });
 
@@ -514,10 +511,39 @@ test('1280px toolbar, 390px safe areas, passive mission text and no left accent 
   for (const selector of ['.mobile-tabs button', '.app.is-mobile .add-menu-wrap>button']) {
     assert.ok(parseInt(at(390, selector)['min-height']) >= 44);
   }
+  assert.equal(at(1280, '.window-controls button')['clip-path'], 'none');
+  assert.equal(at(1280, '.window-controls button')['border-radius'], '0');
+  assert.equal(at(1280, '.window-controls button')['border-bottom'], '0');
   assert.notEqual(at(1280, '.mission-pill').cursor, 'pointer');
   assert.match(await read('views/TopologyView.tsx'), /<span class="mission-pill"/);
   css.walkDecls(({ prop, value }) => {
     assert.doesNotMatch(prop, /^border-(left|inline-start)\b/i);
     if (prop === 'box-shadow') assert.doesNotMatch(value, /\binset\s+[1-9][\d.]*\w+\s+0\b/);
   });
+});
+
+test('AddHubModal renders 3 plain-language wizard cards and dispatches every route action', async () => {
+  const { default: AddHubModal } = await import(await moduleUrl('views/AddHubModal.tsx', {
+    ...jsx, '../ui': data('export function Modal({ title, children }) { return { type: "modal", props: { title, children } }; }'),
+  }, src => src.replace("import './addHubModal.css';", '')));
+  await i18n.withScope('modals', Promise.resolve());
+  await i18n.setLocale('zh-CN');
+  const fired = [];
+  const tree = AddHubModal({
+    close: () => fired.push('close'),
+    onOpenPair: () => fired.push('pair'),
+    onOpenQr: () => fired.push('qr'),
+    onOpenSsh: () => fired.push('ssh'),
+    onOpenColab: () => fired.push('colab'),
+    onAddCompute: () => fired.push('compute'),
+    onAddPeripheral: () => fired.push('ext'),
+  });
+  const walk = node => !node ? [] : Array.isArray(node) ? node.flatMap(walk)
+    : node.props?.children ? [node, ...walk(node.props.children)] : [node];
+  const nodes = walk(tree);
+  assert.equal(nodes.filter(n => n.type === 'section' && n.props.class === 'add-hub-card').length, 3);
+  const buttons = nodes.filter(n => n.type === 'button');
+  assert.equal(buttons.length, 6);
+  for (const btn of buttons) btn.props.onClick();
+  assert.deepEqual(fired, ['pair', 'qr', 'ssh', 'colab', 'compute', 'ext']);
 });

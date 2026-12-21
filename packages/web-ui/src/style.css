@@ -115,6 +115,10 @@
     --chamfer-6: polygon(0 0,calc(100% - 6px) 0,100% 6px,100% 100%,6px 100%,0 calc(100% - 6px));
     --chamfer-8: polygon(0 0,calc(100% - 8px) 0,100% 8px,100% 100%,8px 100%,0 calc(100% - 8px));
     --chamfer-12: polygon(0 0,calc(100% - 12px) 0,100% 12px,100% 100%,12px 100%,0 calc(100% - 12px));
+    /* Header mirrored diagonal cuts: top left and bottom right. */
+    --chamfer-top-4: polygon(4px 0,100% 0,100% calc(100% - 4px),calc(100% - 4px) 100%,0 100%,0 4px);
+    --chamfer-top-6: polygon(6px 0,100% 0,100% calc(100% - 6px),calc(100% - 6px) 100%,0 100%,0 6px);
+    --chamfer-top-8: polygon(8px 0,100% 0,100% calc(100% - 8px),calc(100% - 8px) 100%,0 100%,0 8px);
     --accent-ink: var(--accent);
     --second-ink: var(--second);
     --mint-ink: #34e0b8;
@@ -414,13 +418,31 @@
   }
 
   .nav-empty-slot {
+    position: relative;
     align-self: center;
     flex: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 84px;
+    height: 30px;
     color: var(--muted);
+    font: 600 12px/1 var(--ui);
   }
 
   .top .nav-empty-slot svg {
-    width: 32px;
+    position: absolute;
+    inset: 0;
+    width: 84px;
+    height: 30px;
+    pointer-events: none;
+  }
+
+  .nav-empty-slot span {
+    position: relative;
+    z-index: 1;
+    padding-left: 20px;
+    letter-spacing: .3px;
   }
 
   .nav-empty-slot:hover {
@@ -436,19 +458,27 @@
     margin-left: auto;
     display: flex;
     align-items: center;
-    gap: clamp(6px,1vw,16px);
+    gap: clamp(6px,1vw,14px);
+  }
+
+  .top-right button:not(.theme-dot) {
+    clip-path: var(--chamfer-top-6);
+  }
+
+  .top-right .chip,.top-right .sprite-quick-pill {
+    clip-path: var(--chamfer-top-4);
   }
 
   .theme-switch {
     display: flex;
-    gap: 7px;
+    gap: 8px;
     align-items: center;
   }
 
   .theme-dot {
     position: relative;
-    width: 20px;
-    height: 20px;
+    width: 22px;
+    height: 22px;
     border: 2px solid var(--panel);
     outline: 1px solid color-mix(in srgb,var(--hair) 65%,transparent);
     color: #211723;
@@ -518,12 +548,13 @@
   }
 
   .window-controls button {
-    background: var(--panel);
-    border-bottom: 1px solid var(--hair);
-    /* Four controls fit the previous 111px footprint. */
-    width: 27px;
+    background: transparent;
+    border-bottom: 0;
+    border-radius: 0;
+    clip-path: none;
+    width: 34px;
     padding: 0;
-    height: 28px;
+    height: 30px;
     display: grid;
     place-items: center;
     color: var(--ink);
@@ -555,6 +586,10 @@
     color: #211622;
     font: 700 10px/1.15 var(--mono);
     clip-path: var(--chamfer-4);
+  }
+
+  .top nav .nav-count {
+    clip-path: var(--chamfer-top-4);
   }
 
   @media (min-width:891px) and (max-width:1440px) {
@@ -592,11 +627,15 @@
 
     .top nav {
       width: 100%;
-      min-height: 33px;
+      min-height: 35px;
       height: auto;
       flex-wrap: wrap;
       order: 1;
       justify-content: space-evenly;
+      margin-top: 3px;
+      padding-top: 3px;
+      border-top: 1px solid color-mix(in srgb,var(--hair) 45%,transparent);
+      background: color-mix(in srgb,var(--bg) 24%,transparent);
     }
 
     .top nav button {

@@ -1,7 +1,7 @@
 const key = 'hyperade-auto-check-updates';
 
 export function autoCheckUpdates() {
-  try { return localStorage.getItem(key) === '1'; } catch { return false; }
+  try { return localStorage.getItem(key) !== '0'; } catch { return false; }
 }
 
 export function saveAutoCheckUpdates(enabled: boolean) {
