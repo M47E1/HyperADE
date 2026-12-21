@@ -130,9 +130,9 @@ test('isolation needs a resolved workspace and a first commit; explicitly opting
   const base = { id: 'base' };
   for (const projects of [[], [base, { id: 'other' }]]) {
     const pending = plan(projects, true, undefined, isolationHint);
-    assert.equal(pending.canSend, false);
-    assert.equal(pending.showIsolation, true);
-    assert.match(pending.hint, /Select a project/);
+    assert.equal(pending.canSend, true);
+    assert.equal(pending.showIsolation, false);
+    assert.equal(pending.hint, '');
     assert.equal(plan(projects, false, undefined, isolationHint).canSend, true);
   }
   mockApi(ctx, url => {
@@ -142,13 +142,18 @@ test('isolation needs a resolved workspace and a first commit; explicitly opting
   for (const id of ['unborn', 'failed']) {
     const projects = [{ id }];
     const read = fixture(() => useRepository(target, id, 0)[0]);
-    assert.equal(plan(projects, true, read(), isolationHint).canSend, false);
+    assert.equal(plan(projects, true, read(), isolationHint).canSend, true);
     assert.equal(plan(projects, false, undefined, isolationHint).canSend, true);
     await setImmediate();
     const repo = read();
     const pending = plan(projects, true, repo, isolationHint);
-    assert.equal(pending.canSend, false);
-    assert.match(pending.hint, id === 'unborn' ? /first commit/ : /Retry or turn off/);
+    if (id === 'unborn') {
+      assert.equal(pending.canSend, false);
+      assert.match(pending.hint, /first commit/);
+    } else {
+      assert.equal(pending.canSend, true);
+      assert.equal(pending.showIsolation, false);
+    }
     assert.equal(plan(projects, false, repo, isolationHint).canSend, true);
   }
   assert.equal(plan([base], true, { git: false }, isolationHint).showIsolation, false);

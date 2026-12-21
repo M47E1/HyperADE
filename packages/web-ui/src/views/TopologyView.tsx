@@ -1,8 +1,7 @@
 import { t, withScope } from '../i18n';
-import { lazy, lazyView, useEffect, useState, useMedia } from '../kit';
-import { Activity, LayoutGrid, ShieldCheck, Sparkles } from '../icons';
+import { lazy, lazyView, useState, useMedia } from '../kit';
+import { LayoutGrid, ShieldCheck, Sparkles } from '../icons';
 import { useTopology } from '../topologyData';
-import { nodeRtt } from '../hud';
 import { focusFleetNode, useStore } from '../state';
 import { ColabModal, Notice, PairModal } from '../uiCore';
 
@@ -14,19 +13,9 @@ const QrModal = lazy(() => withScope('modals', import('./QrModal')));
 const ComputeModal = lazy(() => withScope('modals', import('./ComputeModal')));
 const AgentManagerModal = lazy(() => withScope('modals', import('./AgentManagerModal')));
 
-function LiveClock() {
-  const [time, setTime] = useState(() => new Date());
-  useEffect(() => {
-    const id = setInterval(() => setTime(new Date()), 1000);
-    return () => clearInterval(id);
-  }, []);
-  return <time>{time.toLocaleTimeString('en-GB', { hour12: false })}</time>;
-}
-
 function Statusline({ online, running, single }: { online: number; running: number; single: boolean }) {
   const state = useStore(s => s);
   const pending = state.pendingApprovals;
-  const linkTag = state.demo ? 'SIM' : state.connection === 'live' ? 'SSE' : t('syncTag');
   const missionText = (running ? t('activeAgents', { running }) : t('allIdle', { online }))
     + (pending ? t('pendingCount', { pending }) : '');
   return <div class="statusline">
@@ -35,8 +24,6 @@ function Statusline({ online, running, single }: { online: number; running: numb
       <span class="dim">/</span> {state.demo ? t('simMesh') : single ? t('soloMode') : t('mesh')}</div>
     <div class="status-center"><span class="mission-pill" data-idle={!running}><i/><b>{running ? t('activeTag') : t('idleTag')}</b>
       <span>{missionText}</span></span></div>
-    <div><span class="dim">{t('clock')}</span><LiveClock/><span title={t('rtt')}><Activity size={13}/> {linkTag} {t('getRtt')}</span>
-      {state.demo ? 'SIM' : nodeRtt(state.hubRtt)}</div>
   </div>;
 }
 

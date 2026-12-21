@@ -476,7 +476,7 @@ test('usage counts observed turns once, ignores redirects and excludes old or un
     applyEvent({ type, seq: ++seq, ts: day && new Date(2026, 5, day).toISOString(), payload: { turn_id, ...extra } },
       false, selection, thread, threadKey(selection, thread));
   assert.equal(usageStats(getState().usage), undefined);
-  assert.equal(fixture(UsageBadge)().props.children[0].props.children[1], 'N/A');
+  assert.equal(fixture(UsageBadge)().props.children[0].props.children[1], i18n.t('cmdTaskDigest'));
   emit('turn.completed', 13, 'old', { duration_ms: 500 });
   emit('turn.completed', undefined, 'undated');
   emit('turn.completed', 20, 'two');

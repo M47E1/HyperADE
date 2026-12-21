@@ -44,11 +44,52 @@ export const verifyLocked = (roundIdx: number, result?: VerifyRunResponse, circu
 
 export function parseVerifyArgv(raw: string): string[] | null {
   const value = raw.trim();
-  if (!value.startsWith('[')) return value ? value.split(/\s+/) : [];
-  try {
-    const args: unknown = JSON.parse(value);
-    return Array.isArray(args) && args.length && args.every(arg => typeof arg === 'string' && arg.trim()) ? args : null;
-  } catch { return null; }
+  if (!value) return [];
+  if (value.startsWith('[')) {
+    try {
+      const args: unknown = JSON.parse(value);
+      return Array.isArray(args) && args.length && args.every(arg => typeof arg === 'string' && arg.trim()) ? args : null;
+    } catch { return null; }
+  }
+  const tokens: string[] = [];
+  let quote: '' | "'" | '"' = '';
+  let token = '';
+  let hasToken = false;
+  for (let i = 0; i < value.length; i++) {
+    const ch = value[i];
+    if (quote) {
+      if (quote === '"' && ch === '\\' && i + 1 < value.length && (value[i + 1] === '"' || value[i + 1] === '\\')) {
+        token += value[++i];
+      } else if (ch === quote) {
+        quote = '';
+      } else {
+        token += ch;
+      }
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (hasToken) {
+        if (!token.trim()) return null;
+        tokens.push(token);
+        token = '';
+        hasToken = false;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      hasToken = true;
+      continue;
+    }
+    token += ch;
+    hasToken = true;
+  }
+  if (quote) return null;
+  if (hasToken) {
+    if (!token.trim()) return null;
+    tokens.push(token);
+  }
+  return tokens;
 }
 
 export function formatUsageCapsule(summary: ThreadUsageSummary) {

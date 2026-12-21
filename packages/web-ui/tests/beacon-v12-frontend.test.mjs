@@ -86,34 +86,37 @@ async function verify(ctx, run, threadId = '', persisted = {}) {
   return { paint, calls, click, props, repairs };
 }
 
-test('verify reads and saves the profile, runs only saved argv, shows green and clears via PUT', async ctx => {
+test('verify reads and saves the profile, runs via single save-and-run button, shows green and clears via PUT', async ctx => {
   const { calls, paint, click } = await verify(ctx, () => green);
   assert.deepEqual(calls[0], ['/api/verify-profiles?workspace_id=w+1', 'GET', undefined]);
   assert.equal(find(paint(), 'input')[0].value, JSON.stringify(profile.argv));
   input(paint(), 0, 'pytest -q');
-  assert.ok(button(paint(), 'Run verify').disabled);
+  assert.equal(button(paint(), 'Save & run verify').disabled, false);
   for (const value of ['0', '601', '-1']) {
     input(paint(), 1, value);
-    assert.ok(button(paint(), 'Save profile').disabled);
+    assert.ok(button(paint(), 'Save & run verify').disabled);
   }
   const timeout = find(paint(), 'input')[1];
   assert.equal(timeout.min, undefined);
   assert.equal(timeout.step, 'any');
   for (const value of ['2.5', '0.05']) {
     input(paint(), 1, value);
-    await click('Save profile');
-    assert.deepEqual(calls.at(-1), ['/api/verify-profiles', 'PUT', {
+    await click('Save & run verify');
+    assert.deepEqual(calls.at(-2), ['/api/verify-profiles', 'PUT', {
       workspace_id: 'w 1', argv: ['pytest', '-q'], timeout_s: Number(value),
     }]);
+    assert.deepEqual(calls.at(-1), ['/api/nodes/desk/agents/codex/verify', 'POST', { workspace_id: 'w 1', round_idx: 0, max_rounds: 2 }]);
     assert.equal(find(paint(), 'input')[1].value, value);
   }
-  await click('Run verify');
+  const countBefore = calls.length;
+  await click('Save & run verify');
+  assert.equal(calls.length, countBefore + 1);
   assert.deepEqual(calls.at(-1), ['/api/nodes/desk/agents/codex/verify', 'POST', { workspace_id: 'w 1', round_idx: 0, max_rounds: 2 }]);
   assert.match(text(paint()), /VERIFIED.*124 ms.*Exit 0/);
   assert.equal(text(find(paint(), 'pre')[0].children), green.output_tail);
   await click('Clear profile');
   assert.deepEqual(calls.at(-1), ['/api/verify-profiles', 'PUT', { workspace_id: 'w 1', argv: null }]);
-  assert.ok(button(paint(), 'Run verify').disabled);
+  assert.ok(button(paint(), 'Save & run verify').disabled);
   assert.equal(find(paint(), 'input')[0].value, '');
 });
 
@@ -134,7 +137,7 @@ test('a reloaded thread stays locked until the Hub accepts its reset-only reques
   assert.equal(calls[0][0], '/api/verify-profiles?workspace_id=w+1&adapter_id=codex&thread_id=t%2F1');
   assert.equal(props.circuitBroken, true);
   assert.match(text(paint()), /NEEDS HUMAN/);
-  await click('Run verify');
+  await click('Save & run verify');
   const path = '/api/nodes/desk/agents/codex/verify';
   assert.deepEqual(calls.at(-1), [path, 'POST', { workspace_id: 'w 1', thread_id: 't/1', round_idx: 2, max_rounds: 2 }]);
   await click('Reset round counter');
@@ -173,7 +176,7 @@ test('reopening after each repair restores the next attempt without locking befo
     assert.equal(props.circuitBroken, persisted.circuit_broken);
   }
   for (const idx of [0, 1]) {
-    await click('Run verify');
+    await click('Save & run verify');
     assert.equal(calls.at(-1)[2].round_idx, idx);
     assert.equal(props.result.round_idx, idx);
     assert.deepEqual(persisted, { round_idx: idx + 1, circuit_broken: false });
@@ -183,7 +186,7 @@ test('reopening after each repair restores the next attempt without locking befo
     assert.ok(button(paint(), 'Reset round counter'));
   }
   assert.deepEqual(repairs, [['fix 0', 1], ['fix 1', 2]]);
-  await click('Run verify');
+  await click('Save & run verify');
   assert.equal(calls.at(-1)[2].round_idx, 2);
   assert.deepEqual(persisted, { round_idx: 2, circuit_broken: true });
   assert.match(text(paint()), /NEEDS HUMAN/);
@@ -199,7 +202,7 @@ test('two confirmed repair turns only, then human reset even if a retry is sugge
     next_step: round_idx < 2 ? 'retry_turn' : 'circuit_broken_needs_human',
   }));
   for (const round of [0, 1]) {
-    await click('Run verify');
+    await click('Save & run verify');
     assert.equal(calls.at(-1)[2].round_idx, round);
     assert.ok(text(paint()).includes('Round ' + round + '/2'));
     props.canSendRepair = false;
@@ -211,7 +214,7 @@ test('two confirmed repair turns only, then human reset even if a retry is sugge
     await click('Send repair to thread');
   }
   assert.deepEqual(repairs, [['fix 0', 1], ['fix 1', 2]]);
-  await click('Run verify');
+  await click('Save & run verify');
   assert.equal(calls.at(-1)[2].round_idx, 2);
   for (const step of ['circuit_broken_needs_human', 'retry_turn']) {
     props.result.next_step = step;
@@ -220,7 +223,7 @@ test('two confirmed repair turns only, then human reset even if a retry is sugge
   }
   await click('Reset round counter');
   assert.equal(calls.some(([, , body]) => body?.reset_only), false);
-  await click('Run verify');
+  await click('Save & run verify');
   assert.equal(calls.at(-1)[2].round_idx, 0);
 });
 
@@ -300,7 +303,7 @@ test('Commander restores the header, retains per-thread results and counts only 
 test('verify maps Hub error codes instead of showing raw details or a stale success', async ctx => {
   let response = green;
   const { paint, click } = await verify(ctx, () => response);
-  await click('Run verify');
+  await click('Save & run verify');
   assert.match(text(paint()), /VERIFIED/);
   for (const [status, error, key] of [
     [403, 'owner_loopback_required', 'verifyOwnerOnly'], [403, 'invalid_verify_cwd', 'verifyInvalidCwd'],
@@ -309,7 +312,7 @@ test('verify maps Hub error codes instead of showing raw details or a stale succ
     [400, 'invalid_request', 'verifyInvalid'],
   ]) {
     response = Response.json({ error, message: 'raw detail' }, { status });
-    await click('Run verify');
+    await click('Save & run verify');
     assert.ok(text(paint()).includes(i18n.t(key)));
     assert.doesNotMatch(text(paint()), /raw detail|VERIFIED/);
   }
@@ -324,40 +327,42 @@ test('usage capsule never infers missing tokens from duration or counts', () => 
   assert.equal(formatUsageCapsule({ ...summary, total_duration_ms: 0 }), 'Tokens N/A');
 });
 
-test('Commander offers a quota handoff on live errors and idle reloads, with the first online suggestion', async () => {
-  const { alert } = await import(await moduleUrl('views/CommanderView.tsx', deps, src => [
+test('Commander offers a friendly rate-limit relay card on quota errors with the first healthy online fallback', async () => {
+  const cooldownUrl = await moduleUrl('cooldown.ts');
+  const { alert } = await import(await moduleUrl('views/CommanderView.tsx', { ...deps, '../cooldown': cooldownUrl }, src => [
     "import { t } from '../i18n'; import { agentDisplay } from '../types';",
+    "import { buildRelayPrompt, formatCooldownTime, getAdapterCooldown, isAdapterCooling, isRateLimitError, markAdapterCooldown, pickHealthyFallbackAdapter } from '../cooldown';",
     src.slice(src.indexOf('function isOfflineError('), src.indexOf('function threadListStatus(')),
-    "export function alert(onOpenHandoff, quota_hint, {error, running=false, demo=false, thread='t', online}={}) {",
-    "const live={error,detail:{quota_hint,title:'Title'}}, target={node:'desk',adapter:'codex'}, busy=false;",
-    "const node={online,adapters:[{id:'other',online:false},{id:'opencode',online:true}]}, offlineHint='offline';",
-    "const activeWorkspaceId='w', activeWorkspaceName='Workspace', listedThread=null;",
+    "export function alert(onSelect, quota_hint, {error, running=false, demo=false, thread='t', online}={}) {",
+    "const live={error,detail:{quota_hint,title:'Title',messages:[]}}, target={node:'desk',adapter:'codex'}, busy=false;",
+    "const node={id:'desk',online,adapters:[{id:'codex',online:true},{id:'other',online:false},{id:'opencode',online:true}]}, offlineHint='offline';",
+    "const label='Codex', activeWorkspaceId='w', activeWorkspaceName='Workspace', selection={workspace:'w'}, listedThread=null, primaryTargetKey='k';",
+    "const earlier=[], rows=[], draft='', activeRateHit=undefined, autoSwitch429=false, relayedThreads={}, workspaceList=[], activeWorkspace=undefined;",
+    "const pendingRelayRef={}, lastPromptRef={}, X='i', useMemo=fn=>fn(), useEffect=()=>{}, toggleAutoSwitch429=()=>{}, setRateLimitHit=()=>{}, setActionError=()=>{}, setShowChat=()=>{};",
+    "const selectCommander=onSelect, onOpenHandoff=()=>{}, targetFresh=true, blocked=false, readiness='', unbound=false, hint='', uploading=false, setDraft=()=>{}, sendPrompt=()=>{};",
+    "const threadKey=(t,id)=>t.node+':'+t.adapter+':'+id, getState=()=>({selection:{}});",
     src.slice(src.indexOf('  const openHandoff ='), src.indexOf('  const globalSearchButton =')),
-    'return threadAlert; }',
+    'return { rateLimitCard, threadAlert }; }',
   ].join('\n')));
-  let sent;
-  const show = (hint, options) => alert(value => { sent = value; }, hint, options);
+  let relayed;
+  const show = (hint, options) => alert(value => { relayed = value; }, hint, options);
   const quota = { is_quota_error: true, suggested_adapters: ['other', 'opencode'] };
-  for (const options of [{ error: '429' }, {}]) {
+  for (const options of [{ error: 'HTTP 429 rate limited' }, {}]) {
     const offline = show(quota, { ...options, online: false });
-    assert.match(text(offline), options.error ? /429/ : /rate limit/);
-    assert.equal(find(offline, 'button').length, 0);
+    assert.match(text(offline.rateLimitCard), /Codex reached its usage limit/);
+    assert.doesNotMatch(text(offline.rateLimitCard), /HTTP 429/);
+    assert.equal(find(offline.rateLimitCard, 'button').length, 0);
     const bar = show(quota, options);
-    assert.match(text(bar), options.error ? /429/ : /rate limit/);
-    button(bar, 'Handoff → OpenCode').onClick();
-    assert.deepEqual(sent, { paneId: 'primary', nodeId: 'desk', adapterId: 'codex', threadId: 't',
-      workspaceId: 'w', workspaceName: 'Workspace', title: 'Title', preferredAdapterId: 'opencode' });
+    assert.match(text(bar.rateLimitCard), /Codex reached its usage limit/);
+    assert.ok(!bar.threadAlert);
+    const relayBtn = find(bar.rateLimitCard, 'button').find(b => text(b.children).includes('OpenCode'));
+    assert.ok(relayBtn);
+    relayBtn.onClick();
+    assert.deepEqual(relayed, { node: 'desk', adapter: 'opencode', workspace: 'w', thread: '' });
   }
-  for (const suggested_adapters of [['other'], ['missing'], []]) {
-    const bar = show({ ...quota, suggested_adapters });
-    assert.match(text(bar), /rate limit/);
-    assert.equal(find(bar, 'button').length, 0);
-    assert.equal(find(show({ ...quota, suggested_adapters }, { error: '429' }), 'button').length, 0);
+  for (const options of [{ running: true }, { demo: true }, { thread: '' }]) {
+    assert.equal(show(quota, options).rateLimitCard, false);
   }
-  for (const hint of [undefined, { ...quota, is_quota_error: false }, { ...quota, suggested_adapters: [] }]) {
-    assert.equal(find(show(hint, { error: '429' }), 'button').length, 0);
-  }
-  for (const options of [{ running: true }, { demo: true }, { thread: '' }]) assert.equal(find(show(quota, options), 'button').length, 0);
 });
 
 test('HandoffModal preselects the preferred adapter without overriding a manual choice', async ctx => {

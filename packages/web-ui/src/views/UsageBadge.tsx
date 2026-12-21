@@ -50,15 +50,15 @@ export default function UsageBadge({ health, loaded }: { health?: AgentHealth; l
   const reported = live ? reportedUsage(health) ?? reportedUsage(mesh) : undefined;
   const stats = usageStats(useStore(state => state.usage));
   const counts = reported ? t('usageCounts', reported)
-    : stats ? t('usageCounts', { today: stats.today.turns, week: stats.week.turns }) : t('usageMissing');
-  const totals = t(reported ? 'cmdServerTurns' : 'usageLabel', { counts });
+    : stats ? t('usageCounts', { today: stats.today.turns, week: stats.week.turns }) : '';
+  const totals = counts ? t(reported ? 'cmdServerTurns' : 'usageLabel', { counts }) : '';
   const fallback = loaded == null ? '' : t('cmdLoadedThreads', { count: loaded });
   const caption = reported || stats ? totals : fallback;
   const metric = reported || stats ? counts : loaded == null ? '' : t('threadCount', { count: loaded });
-  const label = live ? t('usageOverview') + (caption ? ' · ' + caption : '') : totals;
+  const label = live ? t('usageOverview') + (caption ? ' · ' + caption : '') : (totals || t('usageTitle'));
   return <>
     <button type="button" class="war-mini-btn" title={label} aria-label={label} aria-haspopup="dialog"
-      onClick={() => setOpen(true)}><Activity/>{live ? t('cmdTaskDigest') : counts}
+      onClick={() => setOpen(true)}><Activity/>{live ? t('cmdTaskDigest') : (counts || t('cmdTaskDigest'))}
       {live && metric && <small>{metric}</small>}
     </button>
     {open && <Modal title={t(live ? 'usageOverview' : 'usageTitle')} close={() => setOpen(false)}>
@@ -76,12 +76,13 @@ export default function UsageBadge({ health, loaded }: { health?: AgentHealth; l
         {reported && <strong>{totals}</strong>}
         {live && !reported && fallback && <small>{fallback}</small>}
         {live && stats && <strong>{t('usageTitle')}</strong>}
-        {(!live || stats) && (['today', 'week'] as const).map(period => {
-          const row = stats?.[period];
+        {!live && !stats && <small class="muted">{t('usageEmpty')}</small>}
+        {stats && (['today', 'week'] as const).map(period => {
+          const row = stats[period];
           return <div key={period}>
             <strong>{t(period === 'today' ? 'usageToday' : 'usageWeek')}</strong>
-            <p>{row ? t('usageTotals', { turns: row.turns, done: row.done, failed: row.failed }) : t('usageMissing')}</p>
-            <small>{t('usageAverage', { ms: row?.average == null ? t('usageMissing') : t('usageMs', { ms: row.average }) })}</small>
+            <p>{t('usageTotals', { turns: row.turns, done: row.done, failed: row.failed })}</p>
+            {row.average != null && <small>{t('usageAverage', { ms: t('usageMs', { ms: row.average }) })}</small>}
           </div>;
         })}
       </div>

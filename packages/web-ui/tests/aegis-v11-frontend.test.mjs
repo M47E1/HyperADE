@@ -90,12 +90,12 @@ test('selector gates unsupported tiers, reports actual enforcement and allows a 
   const { adapters, error_codes } = await fixture('execution_policy');
   const changes = [], props = { value: 'full_access', canFullAccess: true, inWorktree: true, onChange: p => changes.push(p) };
   const full = PolicySelector({ ...props, policySupport: adapters.codex.policy_support });
-  assert.deepEqual(find(full, 'button').slice(0, 4).map(b => text(b.children)), ['Default', 'Read onlyENFORCED', 'Workspace auto', 'Full access']);
-  assert.match(text(full), /FULL ACCESS/);
+  assert.deepEqual(find(full, 'button').slice(0, 4).map(b => text(b.children)), ['Default', 'Read onlyStrict read-only', 'Workspace auto', 'Full access']);
+  assert.match(text(full), /Full access/);
   button(full, 'Return to default').onClick();
   assert.deepEqual(changes, ['default']);
   assert.ok(find(PolicySelector(props), 'button').slice(1, 4).every(b => b.disabled));
-  assert.match(text(PolicySelector({ ...props, policySupport: adapters.experimental_acp.policy_support })), /PROMPT-ONLY/);
+  assert.match(text(PolicySelector({ ...props, policySupport: adapters.experimental_acp.policy_support })), /Soft limit/);
   for (const key of Object.keys(error_codes)) assert.ok(i18n.lookup(policyErrorKey({ code: key })));
   assert.equal(policyErrorKey({ code: '__proto__' }), undefined);
   for (const gates of [{ canFullAccess: false, inWorktree: false }, { policySupport: { workspace_auto: 'unsupported', full_access: 'unsupported' } }]) {
@@ -140,7 +140,7 @@ test('explicit read-only support overrides legacy claims in both selectors, incl
     const selector = PolicySelector({ value: 'default', policySupport: adapter.policy_support });
     const read = find(selector, 'button')[1];
     assert.equal(read.disabled, mode === 'unsupported');
-    assert.equal(text(read.children), { enforced: 'Read onlyENFORCED', prompt_only: 'Read onlyPROMPT-ONLY', unsupported: 'Read only' }[mode]);
+    assert.equal(text(read.children), { enforced: 'Read onlyStrict read-only', prompt_only: 'Read onlySoft limit', unsupported: 'Read only' }[mode]);
     assert.equal(text(paint()).includes(i18n.t('secondLookModeEnforced')), mode === 'enforced');
     assert.equal(text(paint()).includes(i18n.t('secondLookModePromptOnly')), mode === 'prompt_only');
     assert.equal(find(paint(), 'button').find(b => b.type === 'submit').disabled, mode === 'unsupported');

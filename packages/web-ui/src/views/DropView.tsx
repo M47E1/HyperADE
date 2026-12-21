@@ -695,7 +695,7 @@ export default function DropView() {
           onClick={() => fileInput.current?.click()}>
           <UploadCloud size={30}/>
           <strong>{offline ? t('offline') : activeJob ? t('delivering', { pct }) : t('tapSelect', { name: node?.name ?? t('targetNode') })}</strong>
-          <small>{activeJob ? `${activeJob.name} · ${activeJob.speed.toFixed(1)} MiB/s` : t('chunks')}</small>
+          <small>{activeJob ? `${activeJob.name} · ${activeJob.speed.toFixed(1)} MB/s` : t('chunks')}</small>
           {activeJob && <span class="drop-bar"><i style={{ width: pct + '%' }}/></span>}
         </button>
         {inlineCompose}
@@ -774,8 +774,9 @@ export default function DropView() {
     </section>;
   }
 
+  const transferActive = jobs.length > 0 || speed > 0;
   return <section class="freight" aria-label={t('drop')}>
-    <section class="readiness">
+    <section class={'readiness' + (transferActive ? '' : ' is-idle')}>
       <div class="read-link">
         <div class="read-device">
           <DeviceGlyph src={source && (icons?.[source.id] ?? source.icon)}/>
@@ -791,7 +792,7 @@ export default function DropView() {
           <div><b>{node?.name ?? '—'}</b><small title={targetCloud ? '/content/hyperade-drop/' : undefined}>{offline ? t('offline') : targetCloud ? t('colabDir') : canSend ? t('peerOnline') : t('targetNode')}</small></div>
         </div>
       </div>
-      <div class="read-meters">
+      {transferActive && <div class="read-meters">
         <div class="read-metric out">
           <small><ArrowUp size={13}/> {t('thisSession')}</small>
           <strong>{sentNum} <em>{sentUnit}</em></strong>
@@ -807,7 +808,7 @@ export default function DropView() {
           </div>
           <RateSpark values={rates}/>
         </div>
-      </div>
+      </div>}
     </section>
 
     <div class="freight-work">
@@ -891,7 +892,7 @@ export default function DropView() {
             {inlineCompose}
           </div>
 
-          <div class="job-bin" data-empty={!jobs.length}>
+          {transferActive && <div class="job-bin" data-empty={!jobs.length}>
             <div class="jobs-head">
               <Activity size={14}/>
               <strong>{t('queue')}</strong>
@@ -924,7 +925,7 @@ export default function DropView() {
                 </article>;
               })}
             </div>}
-          </div>
+          </div>}
         </div>
       </section>
 

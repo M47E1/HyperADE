@@ -44,7 +44,7 @@ export default function VerifyModal({ target, workspaceId, threadId, roundIdx, c
     setTimeoutValue(String(next?.timeout_s ?? 120));
   }
 
-  async function perform(action: 'load' | 'save' | 'clear' | 'run' | 'reset') {
+  async function perform(action: 'load' | 'clear' | 'run' | 'reset') {
     setBusy(true);
     setError('');
     try {
@@ -55,7 +55,15 @@ export default function VerifyModal({ target, workspaceId, threadId, roundIdx, c
         }
         if (!signal.aborted) onReset();
       } else if (action === 'run') {
-        if (result && !locked) onResult(undefined);
+        if (!saved) {
+          if (!valid) return;
+          const response = await saveVerifyProfile(workspaceId, argv, seconds, signal);
+          if (signal.aborted) return;
+          populate(response.profile);
+          if (!locked) onResult(undefined);
+        } else if (result && !locked) {
+          onResult(undefined);
+        }
         const next = await runVerify(target, {
           workspace_id: workspaceId, thread_id: threadId || undefined, round_idx: roundIdx, max_rounds: 2,
         }, signal);
@@ -67,7 +75,7 @@ export default function VerifyModal({ target, workspaceId, threadId, roundIdx, c
         populate(profile);
         if (round_idx != null && circuit_broken != null) onSyncState(round_idx, circuit_broken);
       } else {
-        const response = await saveVerifyProfile(workspaceId, action === 'clear' ? null : argv, action === 'clear' ? undefined : seconds, signal);
+        const response = await saveVerifyProfile(workspaceId, null, undefined, signal);
         if (!signal.aborted) {
           populate(response.profile);
           if (!locked) onResult(undefined);
@@ -88,7 +96,7 @@ export default function VerifyModal({ target, workspaceId, threadId, roundIdx, c
   return <Modal title={t('verifyTitle')} close={close}>
     <div class="stack">
       <label class="field">{t('verifyCommand')}
-        <input value={raw} disabled={busy} placeholder='["pytest", "-q"]' onInput={e => setRaw(e.currentTarget.value)}/>
+        <input value={raw} disabled={busy} placeholder="pytest -q" onInput={e => setRaw(e.currentTarget.value)}/>
       </label>
       <label class="field">{t('verifyTimeout')}
         <input type="number" max="600" step="any" placeholder="120" disabled={busy}
@@ -96,9 +104,8 @@ export default function VerifyModal({ target, workspaceId, threadId, roundIdx, c
       </label>
       {raw.trim() && !valid && <span role="alert">{t('verifyInvalid')}</span>}
       <div class="row wrap">
-        <button type="button" disabled={busy || !valid || saved} onClick={() => valid && perform('save')}>{t('verifySave')}</button>
+        <button type="button" class="primary" disabled={busy || !valid} onClick={() => valid && perform('run')}>{t('verifySaveAndRun')}</button>
         <button type="button" disabled={busy || !profile} onClick={() => perform('clear')}>{t('verifyClear')}</button>
-        <button type="button" class="primary" disabled={busy || !saved} onClick={() => perform('run')}>{t('verifyRun')}</button>
         {busy && <span role="status">{t('verifyBusy')}</span>}
       </div>
       {error && <Notice error>{error}</Notice>}

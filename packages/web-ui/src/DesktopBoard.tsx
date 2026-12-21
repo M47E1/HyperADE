@@ -2,7 +2,7 @@ import { t } from './i18n';
 import './board.css';
 
 import { useEffect, useRef, useState, type ReactNode } from './kit';
-import { Send, ShieldCheck } from './icons';
+import { ShieldCheck } from './icons';
 import { ArrowLeftRight, ArrowUpRight, Cable, ChevronDown, Cloud, Cpu, Monitor, Plus, Radio, Route, Smartphone, Terminal } from './IconsExtra';
 import { OrbitRipple, Section, Topology, useThemeTone } from './Effects';
 import { ExtensionHost, extensionSlots, getExtLinks, subscribeExtLinks } from './extensions';
@@ -61,7 +61,7 @@ function ComputeStage({ node, nodes, onColab, onCompute }: {
       </div>
       {total > 0 && <div class="compute-bar" aria-label={t('vram', { pct })}><i style={{ width: pct + '%' }}/></div>}
       <div class="compute-meta">
-        {total > 0 && <span>VRAM {(used / 1024).toFixed(1)} / {(total / 1024).toFixed(0)} GiB ({pct}%)</span>}
+        {total > 0 && <span>VRAM {(used / 1024).toFixed(1)} / {(total / 1024).toFixed(0)} GB ({pct}%)</span>}
         {c?.tok_s != null && <span>{c.tok_s.toFixed(1)} tok/s</span>}
         <span>{node.online === false ? t('offline') : proxyReady ? t('proxyReady') : t('telemetryOnly')}</span>
       </div>
@@ -355,23 +355,15 @@ export function DesktopBoard({ data, onPair, onQr, onColab, onCompute, onManage,
                 <b>{data.hubOffline ? t('offline') : busy ? t('liveRoute') : data.meshOnline ? t(single ? 'directReady' : 'idleRoute') : t('waitLink')}</b>
                 <em>{route || t('nodesOnline', { online: data.online, total: data.nodes.length })}</em>
               </div>
-              <span className="chan-leds" aria-hidden="true"><i className={data.ready ? '' : 'off'}/><i className={data.meshOnline ? '' : 'off'}/><i className={busy ? '' : 'off'}/></span>
             </div>
             <div className="rail-tools classic-tools">
-              {patchExtSlots.length > 0 ? <>
-                <ExtensionHost kind="patch_bay_item" extensions={data.extensions}/>
-                <a className="transit-node" href="#commander"><Terminal/><div><strong>{data.fleetMode ? t('cmdNodes', { count: data.nodes.length }) : t('commander')}</strong><small>{t('commanderTag')}</small></div><ArrowUpRight size={14}/></a>
-                <a className="transit-node" href="#drop"><Send/><div><strong>{t('drop')}</strong><small>{route || t('stream')}</small></div><ArrowUpRight size={14}/></a>
-              </> : <>
-                <button type="button" className="transit-node" disabled={pairDisabled} onClick={onPair}>
-                  <Radio/><div><strong>{single ? t('addSecond') : t('discoveryHint')}</strong><small>{single ? t('channels') : t('pairTag')}</small></div><ArrowUpRight size={14}/>
-                </button>
-                <a className="transit-node" href="#commander"><Terminal/><div><strong>{data.fleetMode ? t('cmdNodes', { count: data.nodes.length }) : t('commander')}</strong><small>{t('commanderTag')}</small></div><ArrowUpRight size={14}/></a>
-                <a className="transit-node" href="#drop"><Send/><div><strong>{t('drop')}</strong><small>{single ? t('localDrop') : route || t('peerDrop')}</small></div><ArrowUpRight size={14}/></a>
-              </>}
+              {patchExtSlots.length > 0
+                ? <ExtensionHost kind="patch_bay_item" extensions={data.extensions}/>
+                : <button type="button" className="transit-node" disabled={pairDisabled} onClick={onPair}>
+                    <Radio/><div><strong>{single ? t('addSecond') : t('discoveryHint')}</strong><small>{single ? t('channels') : t('pairTag')}</small></div><ArrowUpRight size={14}/>
+                  </button>}
             </div>
             <div className="module-foot">
-              <div className="barcode"/>
               <small>{t('bus')} {patchExtSlots.length ? t('privateTag') : t('openCore')}</small>
             </div>
           </div>

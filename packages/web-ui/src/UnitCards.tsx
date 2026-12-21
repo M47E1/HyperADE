@@ -60,6 +60,7 @@ export function AgentCard({ node, agent, active, simulated, demo, code, canProbe
   const [editing, setEditing] = useState(false);
   const offline = node.online === false || agent.online === false;
   const running = active && !offline;
+  const showProbe = !demo && canProbe && (offline || agent.probe_status !== 'ready');
   const state = node.online === false ? t('offline') : demo ? (simulated && running ? t('simRun') : t('idle'))
     : running && agent.probe_status === 'ready' ? t('working') : t(probeLabel[agent.probe_status ?? 'unverified']);
   const features = [agent.capabilities?.models && t('model'), agent.capabilities?.approvals && t('approval'), agent.capabilities?.media && t('attachments')]
@@ -72,8 +73,8 @@ export function AgentCard({ node, agent, active, simulated, demo, code, canProbe
       ? <InlineDescription descKey={node.id + ':' + agent.id} fallback={sub} close={() => setEditing(false)}/>
       : undefined}>
     {running && <div class="agent-brief"><i/><span>{simulated ? t('simBrief') : t('liveBrief')}</span></div>}
-    <div class="chips">{!demo && canProbe && <ProbeButton target={target}/>}
-      {running && <button type="button" class="chip chip-cmd" onClick={() => openCommander(target)}><ArrowUpRight size={12}/>{t('openCmd')}</button>}</div>
+    {(showProbe || running) && <div class="chips">{showProbe && <ProbeButton target={target}/>}
+      {running && <button type="button" class="chip chip-cmd" onClick={() => openCommander(target)}><ArrowUpRight size={12}/>{t('openCmd')}</button>}</div>}
   </Card>;
 }
 
@@ -82,6 +83,7 @@ export function MicroAgentCard({ node, agent, demo, active, canProbe = true }: {
 }) {
   const target = { node: node.id, adapter: agent.id };
   const offline = node.online === false || agent.online === false;
+  const showProbe = !demo && canProbe && (offline || agent.probe_status !== 'ready');
   const state = node.online === false ? t('offline') : demo ? t('idle')
     : active && agent.probe_status === 'ready' ? t('working') : t(probeLabel[agent.probe_status ?? 'unverified']);
   const name = agentDisplay(agent.id, agent.display_name);
@@ -94,6 +96,6 @@ export function MicroAgentCard({ node, agent, demo, active, canProbe = true }: {
       <strong><i class={'micro-dot' + (offline ? ' off' : '')}/>{name}</strong>
       <small>{state}</small>
     </div>
-    {!demo && canProbe && <div class="micro-ops"><ProbeButton target={target}/></div>}
+    {showProbe && <div class="micro-ops"><ProbeButton target={target}/></div>}
   </article>;
 }

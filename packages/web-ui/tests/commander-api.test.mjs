@@ -50,7 +50,7 @@ test('attachment upload uses raw bytes and a single Unicode-safe encoding, prese
   const name = decodeURIComponent(wireName);
   assert.ok(name.endsWith('.png'));
   assert.ok(long.name.startsWith(name.slice(0, -4)));
-  await assert.rejects(uploadMedia('local', { size: MAX_MEDIA_SIZE + 1 }, signal), /25 MiB/);
+  await assert.rejects(uploadMedia('local', { size: MAX_MEDIA_SIZE + 1 }, signal), /25 M(?:i)?B/);
   assert.equal(requests.length, 2);
 });
 

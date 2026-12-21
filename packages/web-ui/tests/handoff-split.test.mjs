@@ -341,8 +341,8 @@ async function openHandoff(ctx, respond) {
   return { view, calls, completed };
 }
 
-test('handoff defaults to isolated with patch, restores redacted text and invalidates the preview on each edit', async ctx => {
-  const { view, calls } = await openHandoff(ctx, () => ({}));
+test('handoff defaults to isolated with patch, restores redacted text, allows explicit re-prepare and auto-prepares on stale confirm', async ctx => {
+  const { view, calls, completed } = await openHandoff(ctx, () => ({ workspace_id: 'child', thread_id: 'new' }));
   assert.deepEqual(find(view(), 'input').map(i => i.checked), [true, true]);
   assert.equal(calls.find(([path]) => path === prepare)[2].include_patch, true);
   const redacted = ['safe\nfiltered', 'redacted step', 'redacted question', 'redacted constraint'];
@@ -351,13 +351,19 @@ test('handoff defaults to isolated with patch, restores redacted text and invali
     assert.deepEqual(fields.map(f => f.value), redacted);
     assert.equal(button(view(), 'handoffConfirm').disabled, false);
     fields[i].onInput({ currentTarget: { value: 'edited' } });
-    assert.equal(button(view(), 'handoffConfirm').disabled, true);
-    await submit(view());
+    assert.equal(button(view(), 'handoffConfirm').disabled, false);
     button(view(), 'handoffRePrepare').onClick();
     await setImmediate();
   }
   assert.equal(calls.filter(([path]) => path === prepare).length, 5);
   assert.equal(calls.some(([path]) => path === apply), false);
+  // Editing and clicking confirm directly auto-prepares then applies in one step
+  find(view(), 'textarea')[1].onInput({ currentTarget: { value: 'direct step' } });
+  await submit(view());
+  await setImmediate();
+  assert.equal(calls.filter(([path]) => path === prepare).length, 6);
+  assert.equal(calls.filter(([path]) => path === apply).length, 1);
+  assert.equal(completed.length, 1);
 });
 
 test('only a 409 repo mismatch offers override; a retry requires checking the box and resubmitting', async ctx => {
@@ -1267,6 +1273,7 @@ const cmdControl = {
 const cmdControlUrl = data(`export const ctrl = globalThis.__hyperadeCmdCtrl;`);
 globalThis.__hyperadeCmdCtrl = cmdControl;
 const cmdDeps = {
+  '../cooldown': await moduleUrl('cooldown.ts'),
   '../draftStore': await moduleUrl('draftStore.ts'),
   ...deps,
   'preact/compat': data('export const lazy = () => "lazy", memo = f => f, Suspense = ({ children }) => children;'),
@@ -2144,6 +2151,8 @@ test('AgentPane compares race diffs concurrently, isolates results, aborts reads
   }));
   const compare = () => nodes(view()).find(n => n.type?.name === 'RaceDiffCompareDialog');
   const open = () => {
+    const trigger = find(view(), 'button').find(b => b.class === 'war-mini-btn cmd-more-trigger');
+    if (trigger && !trigger['aria-expanded']) trigger.onClick();
     button(view(), 'raceCompareDiffs').onClick();
     const node = compare();
     assert.ok(node);
@@ -2259,6 +2268,7 @@ test('RaceDiffCompareDialog uses raceMeta.workspaceId before thread detail loads
   const withMeta = fixture(ctx, () => AgentPane(launchedProps));
   withMeta();
   await setImmediate();
+  find(withMeta(), 'button').find(b => b.class === 'war-mini-btn cmd-more-trigger').onClick();
   button(withMeta(), 'raceCompareDiffs').onClick();
   const cmp1 = nodes(withMeta()).find(n => n.type?.name === 'RaceDiffCompareDialog');
   const d1 = fixture(ctx, () => cmp1.type(cmp1.props));
@@ -2289,6 +2299,7 @@ test('RaceDiffCompareDialog uses raceMeta.workspaceId before thread detail loads
   }));
   withoutMeta();
   await setImmediate();
+  find(withoutMeta(), 'button').find(b => b.class === 'war-mini-btn cmd-more-trigger').onClick();
   button(withoutMeta(), 'raceCompareDiffs').onClick();
   const cmp2 = nodes(withoutMeta()).find(n => n.type?.name === 'RaceDiffCompareDialog');
   const d2 = fixture(ctx, () => cmp2.type(cmp2.props));
@@ -2328,6 +2339,7 @@ test('RaceDiffCompareDialog uses raceMeta.workspaceId before thread detail loads
   }));
   mismatchView();
   await setImmediate();
+  find(mismatchView(), 'button').find(b => b.class === 'war-mini-btn cmd-more-trigger').onClick();
   button(mismatchView(), 'raceCompareDiffs').onClick();
   const cmp3 = nodes(mismatchView()).find(n => n.type?.name === 'RaceDiffCompareDialog');
   const d3 = fixture(ctx, () => cmp3.type(cmp3.props));

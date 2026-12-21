@@ -227,23 +227,61 @@ export default function HandoffModal({ source, epoch, close, onComplete }: {
   const hasValidWorkspace = wsReady && Boolean(targetWorkspaceId) && workspaces.some(w => w.id === targetWorkspaceId);
 
   async function runApply() {
-    if (inFlightRef.current || !prepared || stale || applying || preparing || wsLoading || demo) return;
-    if (!targetValid || !hasValidWorkspace) return;
+    if (inFlightRef.current || applying || preparing || wsLoading || demo) return;
+    if (!targetValid || !hasValidWorkspace || !nextStep.trim()) return;
     if (mismatch && !allowMismatch) return;
     const reqEpoch = epoch;
     const reqPaneId = source.paneId;
     const reqNodeId = targetNodeId;
     const reqAdapterId = targetAdapterId;
     const reqWorkspaceId = targetWorkspaceId;
-    const reqApplyScope = applyScope;
-    const reqAllowMismatch = mismatch && allowMismatch ? true : undefined;
+    let reqApplyScope = applyScope;
+    let reqAllowMismatch = mismatch && allowMismatch ? true : undefined;
     const reqUseWorktree = canReuseWorkspace ? useWorktree : true;
-    const reqPrepared = prepared;
+    let reqPrepared = prepared;
+    const needsPrepare = !reqPrepared || stale;
     inFlightRef.current = true;
     setApplying(true);
     setError('');
     let end: (() => void) | undefined;
     try {
+      if (needsPrepare) {
+        const step = sliceCodePoints(nextStep.trim(), HANDOFF_MAX_NEXT_CHARS);
+        if (!step) { setError(t('handoffNextRequired')); return; }
+        prepareAbort.current?.abort();
+        const abort = prepareAbort.current = new AbortController();
+        try {
+          const fresh = await prepareHandoff({
+            node_id: source.nodeId,
+            adapter_id: source.adapterId,
+            thread_id: source.threadId,
+            workspace_id: source.workspaceId,
+            done_items: parseHandoffLines(doneText),
+            next_step: step,
+            open_questions: parseHandoffLines(questionsText),
+            constraints: parseHandoffLines(constraintsText),
+            include_patch: includePatch,
+          }, abort.signal);
+          if (abort.signal.aborted || !mountedRef.current || epochRef.current !== reqEpoch || getState().epoch !== reqEpoch) return;
+          setPrepared(fresh);
+          setStale(false);
+          setDoneText(fresh.handoff.done_items.join('\n'));
+          setNextStep(fresh.handoff.next_step);
+          setQuestionsText(fresh.handoff.open_questions.join('\n'));
+          setConstraintsText(fresh.handoff.constraints.join('\n'));
+          reqPrepared = fresh;
+          reqApplyScope = JSON.stringify([
+            fresh.handoff.handoff_id, fresh.handoff.patch_sha256 ?? '', reqNodeId, reqAdapterId, reqWorkspaceId, reqUseWorktree,
+          ]);
+          reqAllowMismatch = undefined;
+        } catch (err) {
+          if (!abort.signal.aborted && mountedRef.current && epochRef.current === reqEpoch) {
+            setError(handoffErrorMessage(err, 'prepare'));
+          }
+          return;
+        }
+      }
+      if (!reqPrepared) return;
       end = beginWrite(reqEpoch);
       const result = await applyHandoff({
         target_node_id: reqNodeId,
@@ -285,12 +323,12 @@ export default function HandoffModal({ source, epoch, close, onComplete }: {
   const busy = preparing || applying;
   const patchInfo = prepared ? formatPatchSummary(prepared.handoff.patch_sha256, prepared.handoff.patch_bytes) : null;
   const canPrepare = !demo && !busy && hosts.length > 0 && Boolean(nextStep.trim());
-  const canConfirm = !demo && !busy && !wsLoading && Boolean(prepared) && !stale &&
+  const canConfirm = !demo && !busy && !wsLoading && Boolean(nextStep.trim()) &&
     targetValid && hasValidWorkspace && (!mismatch || allowMismatch);
   const busyHint = applying ? t('handoffApplying') : preparing ? t('handoffPreparing') : undefined;
   const blockedHint = demo ? t('handoffErrForbidden') : busyHint || (!hosts.length ? t('handoffNoTargets') : undefined);
-  const confirmHint = blockedHint || (wsLoading ? t('handoffLoadingWorkspaces') : !prepared ? t('cmdHandoffPreviewFirst')
-    : stale ? t('handoffStaleHint') : !targetValid || !hasValidWorkspace ? t('cmdHandoffWorkspace')
+  const confirmHint = blockedHint || (wsLoading ? t('handoffLoadingWorkspaces') : !nextStep.trim() ? t('handoffNextRequired')
+    : !targetValid || !hasValidWorkspace ? t('cmdHandoffWorkspace')
     : mismatch && !allowMismatch ? t('handoffErrRepoMismatch') : undefined);
   const remoteLabel = prepared?.handoff.repo_ref.remote
     ? prepared.handoff.repo_ref.remote.startsWith('redacted:')
@@ -421,12 +459,12 @@ export default function HandoffModal({ source, epoch, close, onComplete }: {
       <div class="row wrap spread">
         <button type="button" disabled={applying} title={applying ? busyHint : undefined} onClick={close}>{t('cancel')}</button>
         <div class="row wrap">
-          <button type="button" class={!prepared || stale ? 'primary' : undefined} disabled={!canPrepare}
+          <button type="button" disabled={!canPrepare}
             title={!canPrepare ? blockedHint || t('handoffNextRequired') : undefined}
             onClick={() => void runPrepare()}>
             {preparing ? t('handoffPreparing') : prepared ? t('handoffRePrepare') : t('handoffPrepare')}
           </button>
-          <button type="submit" class={prepared && !stale ? 'primary' : undefined} disabled={!canConfirm} title={confirmHint}>
+          <button type="submit" class="primary" disabled={!canConfirm} title={confirmHint}>
             {applying ? t('handoffApplying') : t('handoffConfirm')}
           </button>
         </div>

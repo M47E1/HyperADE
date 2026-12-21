@@ -27,11 +27,11 @@ export function PolicySelector({ value, onChange, policySupport, canFullAccess, 
         title={hint || undefined} disabled={disabled || !!hint} onClick={() => !disabled && !hint && onChange(policy)}>
         {t(labels[policy])}
         {policy === 'read_only' && mode !== 'unsupported' && (mode === 'enforced'
-          ? <span class="badge good">ENFORCED</span> : <span class="badge warning">PROMPT-ONLY</span>)}
+          ? <span class="badge good">{t('policyEnforced')}</span> : <span class="badge warning">{t('policyPromptOnly')}</span>)}
       </button>;
     })}
     {value === 'full_access' && <div class="cmd-policy-alert row" role="alert">
-      <strong>FULL ACCESS</strong>
+      <strong>{t('policyFullAlert')}</strong>
       <button type="button" class="btn" onClick={() => onChange('default')}>{t('policyReset')}</button>
     </div>}
   </div>;

@@ -2,6 +2,11 @@ import { t, language, translationFailed, withScope } from '../i18n';
 import { lazy, memo, Suspense } from 'preact/compat';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { ApiError, errorText, post, segment } from '../api';
+import {
+  buildRelayPrompt, formatCooldownTime, getAdapterCooldown, getAutoSwitchOn429,
+  isAdapterCooling, isRateLimitError, markAdapterCooldown, pickHealthyFallbackAdapter,
+  setAutoSwitchOn429, subscribeCooldown,
+} from '../cooldown';
 import { createWorktree, formatUsageCapsule, isLoopbackHost, readCheckpointDiff, readVerifyProfile, slotPorts, verifyLocked, worktreePort,
   type CreatedTree, type GitAction, type SecondLookResponse, type VerifyRunResponse } from '../commanderOpsApi';
 import { answerApproval, createWorkspace, MAX_MEDIA_COUNT, MAX_MEDIA_SIZE, readAgent, readGitDiff, readModels, readThreads, readWorkspaces, startTurn, turnConflict, uploadMedia } from '../routeApi';
@@ -88,8 +93,8 @@ const shortAdapter = (id: string, displayName?: string) =>
 
 const engineToken: Record<string, string> = { codex: 'CDX', 'claude-code': 'CLD', 'agy-acp': 'AGY', dsh: 'DSH', 'pi-rpc': 'PI' };
 
-const attachmentSize = (bytes: number) => bytes >= 2 ** 20 ? `${(bytes / 2 ** 20).toFixed(1)} MiB`
-  : bytes >= 1024 ? `${(bytes / 1024).toFixed(1)} KiB` : `${bytes} B`;
+const attachmentSize = (bytes: number) => bytes >= 2 ** 20 ? `${(bytes / 2 ** 20).toFixed(1)} MB`
+  : bytes >= 1024 ? `${(bytes / 1024).toFixed(1)} KB` : `${bytes} B`;
 
 function isOfflineError(message: string) {
   return /^(?:(?:agent|adapter|node|codex)[_ -])?offline$/i.test(message.trim());
@@ -461,6 +466,34 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
   const [terminalScope, setTerminalScope] = useState('');
   const switching = useStore(state => state.switching);
   const [exportOpen, setExportOpen] = useState(false);
+  const [moreOpen, setMoreOpen] = useState(false);
+  const moreMenuRef = useRef<HTMLDivElement>(null);
+  const [, setCooldownTick] = useState(0);
+  useEffect(() => subscribeCooldown(() => setCooldownTick(v => v + 1)), []);
+  const [autoSwitch429, setAutoSwitch429State] = useState(() => getAutoSwitchOn429());
+  const toggleAutoSwitch429 = (next: boolean) => {
+    setAutoSwitchOn429(next);
+    setAutoSwitch429State(next);
+  };
+  const [rateLimitHit, setRateLimitHit] = useState<{ targetKey: string; prompt: string; until: number }>();
+  const activeRateHit = rateLimitHit?.targetKey === primaryTargetKey ? rateLimitHit : undefined;
+  const [relayedThreads, setRelayedThreads] = useState<Record<string, string>>({});
+  const pendingRelayRef = useRef<{ node: string; adapter: string; workspace: string; prompt: string; toLabel: string; auto: boolean }>();
+  const lastPromptRef = useRef<{ targetKey: string; prompt: string }>();
+  useEffect(() => {
+    if (!moreOpen || typeof window === 'undefined' || typeof document === 'undefined') return;
+    const onKey = (event: KeyboardEvent) => { if (event.key === 'Escape') setMoreOpen(false); };
+    const onDown = (event: Event) => {
+      const el = moreMenuRef.current;
+      if (el && typeof Node !== 'undefined' && event.target instanceof Node && !el.contains(event.target)) setMoreOpen(false);
+    };
+    window.addEventListener('keydown', onKey);
+    document.addEventListener('pointerdown', onDown);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      document.removeEventListener('pointerdown', onDown);
+    };
+  }, [moreOpen]);
   const [exportFile, setExportFile] = useState('');
   useEffect(() => {
     if (!exportFile) return;
@@ -692,6 +725,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
   useLayoutEffect(() => {
     pinned.current = true;
     setExportOpen(false);
+    setMoreOpen(false);
     setPolicy('default');
     setHygiene('');
     const blank = JSON.stringify(['primary', target.node, target.adapter, '', '']);
@@ -815,14 +849,34 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
     return () => cancelAnimationFrame(frame);
   }, [earlier.length, rows, artifacts, live.approvals]);
 
-  async function act(kind: string, operation: () => Promise<void>, reportError: (message: string) => void = setActionError) {
+  async function act(
+    kind: string,
+    operation: () => Promise<void>,
+    reportError: (message: string) => void = setActionError,
+    meta?: { prompt?: string; isRelay?: boolean; toLabel?: string },
+  ) {
     if (busyForTarget()) return;
     setCommanderBusy(epoch, target, kind);
     setActionError('');
+    if (kind === 'send') {
+      if (meta?.prompt) lastPromptRef.current = { targetKey: primaryTargetKey, prompt: meta.prompt };
+      setRateLimitHit(undefined);
+    }
     let end: (() => void) | undefined;
     try { end = beginWrite(epoch); await operation(); }
     catch (error) {
       if (isCurrent()) {
+        if (kind === 'send' && !demo && isRateLimitError(error)) {
+          retryId.current = undefined;
+          const entry = markAdapterCooldown(target.node, target.adapter);
+          const fallback = pickHealthyFallbackAdapter(node, target.adapter);
+          if (!meta?.isRelay && getAutoSwitchOn429() && fallback) {
+            startRelay(fallback, true, meta?.prompt ?? draft);
+            return;
+          }
+          setRateLimitHit({ targetKey: primaryTargetKey, prompt: meta?.prompt ?? draft, until: entry.until });
+          return;
+        }
         if (kind === 'project' && error instanceof ApiError) {
           switch (error.code) {
             case 'already_exists': return reportError(t('projectAlreadyExists'));
@@ -913,7 +967,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
     && (capabilities.workspaces === true || workspaces.length > 0)
     && (!activeWorkspaceId || (workspaceList !== undefined && !activeWorkspace));
   const [repo, retryRepo] = useRepository(target, demo ? '' : activeWorkspaceId, recovery, activeWorkspace?.path);
-  const showIsolation = !demo && !thread && (!!draftTree || !repo || repo.git || !!repo.error);
+  const showIsolation = !demo && !thread && (!!draftTree || !!(repo && repo.git));
   const isolate = showIsolation && isolated && !draftTree;
   const hint = isolate ? isolationHint(source, repo) : '';
   const tree = draftTree ?? (sessionTree?.workspace_id === activeWorkspaceId ? sessionTree : repo?.tree);
@@ -1137,6 +1191,8 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
     setSearch('');
     setGlobalSearch(false);
     setExportOpen(false);
+    setMoreOpen(false);
+    setRateLimitHit(undefined);
     setRedact(true);
     setUploadScope('');
     setPatch(undefined);
@@ -1334,7 +1390,12 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
     });
   }
 
-  function sendPrompt(prompt: string, delivered?: () => void, report?: (message: string) => void) {
+  function sendPrompt(
+    prompt: string,
+    delivered?: () => void,
+    report?: (message: string) => void,
+    relay?: { isRelay?: boolean; toLabel?: string },
+  ) {
     if (!ready || !isCurrent() || (!running && batch.current?.scope === scope)) return;
     pinned.current = true;
     void act(running ? 'steer' : 'send', async () => {
@@ -1388,7 +1449,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
       }
       delivered?.();
       if (isCurrent()) retryId.current = undefined;
-    }, report);
+    }, report, { prompt, isRelay: relay?.isRelay, toLabel: relay?.toLabel });
   }
 
   async function fetchContext(provider: ActiveContextProvider, rawQuery: string, strip?: TriggerMatch) {
@@ -1560,6 +1621,11 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
     && node.transport === 'loopback' && previewPortBase != null && slotPorts(previewPortBase).length === 10
     && isLoopbackHost(location.hostname);
   const canSendToThread = !!thread && ready && !running && !switching;
+  useEffect(() => {
+    if (madeScope || verifyOpen || previewOpen || hygiene || terminalScope || exportOpen || compareOpen || busy) {
+      setMoreOpen(false);
+    }
+  }, [madeScope, verifyOpen, previewOpen, hygiene, terminalScope, exportOpen, compareOpen, busy]);
   const openHandoff = (preferredAdapterId?: string) => onOpenHandoff({
     paneId: 'primary', nodeId: target.node, adapterId: target.adapter, threadId: thread,
     workspaceId: activeWorkspaceId || undefined, workspaceName: activeWorkspaceName,
@@ -1567,16 +1633,93 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
   });
   const quota = live.detail?.quota_hint;
   const quotaError = !demo && !!thread && quota?.is_quota_error;
+  const liveRateLimited = !demo && Boolean((!running && quotaError) || (live.error && isRateLimitError(live.error)));
+  useEffect(() => {
+    if (!liveRateLimited) return;
+    if (!getAdapterCooldown(target.node, target.adapter)) {
+      markAdapterCooldown(target.node, target.adapter);
+    }
+  }, [liveRateLimited, target.node, target.adapter]);
   const suggestions = quotaError ? quota.suggested_adapters : [];
   const quotaFallbackAdapter = node.online !== false
     ? suggestions.find(id => node.adapters.some(a => a.id === id && a.online !== false))
     : undefined;
-  const threadAlert = (live.error || (!running && quotaError)) && <div class="cmd-alert">
-    <span role="alert">{live.error ? (isOfflineError(live.error) ? offlineHint : live.error) : t('cmdQuotaLimit')}</span>
-    {quotaFallbackAdapter && <button type="button" class="cmd-quota-switch" disabled={!!busy}
-      onClick={() => openHandoff(quotaFallbackAdapter)}>{t('cmdQuotaHandoff', {
-        label: agentDisplay(quotaFallbackAdapter, node.adapters.find(a => a.id === quotaFallbackAdapter)?.display_name),
-      })}</button>}
+  const currentCooldown = !demo ? getAdapterCooldown(target.node, target.adapter) : undefined;
+  const showRateCard = !demo && !running && Boolean(activeRateHit || liveRateLimited);
+  const rateUntil = activeRateHit?.until ?? currentCooldown?.until ?? (Date.now() + 15 * 60_000);
+  const fallbackAdapter = useMemo(() => {
+    if (!showRateCard && !liveRateLimited) return undefined;
+    if (quotaFallbackAdapter) {
+      const suggested = node.adapters.find(a => a.id === quotaFallbackAdapter && a.online !== false);
+      if (suggested && !isAdapterCooling(node.id, suggested.id)) return suggested;
+    }
+    return pickHealthyFallbackAdapter(node, target.adapter);
+  }, [showRateCard, liveRateLimited, quotaFallbackAdapter, node, target.adapter]);
+  const fallbackLabel = fallbackAdapter ? agentDisplay(fallbackAdapter.id, fallbackAdapter.display_name) : '';
+  const relayedBy = thread ? relayedThreads[threadKey(target, thread)] : undefined;
+  const invalidWorkspace = !demo && !thread && Boolean(selection.workspace) && workspaceList !== undefined && !activeWorkspace;
+
+  function startRelay(fallback: MeshAdapter, auto: boolean, blockedPrompt?: string) {
+    if (demo) return;
+    const recentMsgs = (live.detail?.messages ?? [...earlier, ...rows]).map(m => ({ role: m.role, text: m.text }));
+    const rawPrompt = (
+      blockedPrompt
+      ?? activeRateHit?.prompt
+      ?? (lastPromptRef.current?.targetKey === primaryTargetKey ? lastPromptRef.current.prompt : '')
+      ?? draft
+    ).trim();
+    const relayPrompt = buildRelayPrompt(rawPrompt, recentMsgs, label);
+    const nextWorkspace = activeWorkspaceId || selection.workspace;
+    const toLabel = agentDisplay(fallback.id, fallback.display_name);
+    pendingRelayRef.current = {
+      node: target.node,
+      adapter: fallback.id,
+      workspace: nextWorkspace,
+      prompt: relayPrompt,
+      toLabel,
+      auto,
+    };
+    setRateLimitHit(undefined);
+    setActionError('');
+    setShowChat(true);
+    selectCommander({ node: target.node, adapter: fallback.id, workspace: nextWorkspace, thread: '' });
+  }
+
+  useEffect(() => {
+    const pending = pendingRelayRef.current;
+    if (!pending || !targetFresh || demo) return;
+    if (pending.node !== target.node || pending.adapter !== target.adapter || thread) return;
+    if (blocked || readiness || unbound || hint || uploading) return;
+    pendingRelayRef.current = undefined;
+    setDraft(pending.prompt);
+    sendPrompt(pending.prompt, () => {
+      const latest = getState().selection;
+      if (latest.node === pending.node && latest.adapter === pending.adapter && latest.thread) {
+        setRelayedThreads(prev => ({ ...prev, [threadKey(pending, latest.thread)]: pending.toLabel }));
+      }
+    }, undefined, { isRelay: true, toLabel: pending.toLabel });
+  }, [targetFresh, demo, target.node, target.adapter, thread, blocked, readiness, unbound, hint, uploading]);
+
+  const rateLimitCard = showRateCard && <div class="cmd-rate-card" role="alert">
+    <div class="cmd-rate-head">
+      <strong>{t('cmdRateLimitTitle', { agent: label, time: formatCooldownTime(rateUntil) })}</strong>
+      {activeRateHit && <button type="button" class="cmd-icon-btn" aria-label={t('dismiss')} onClick={() => setRateLimitHit(undefined)}><X size={13}/></button>}
+    </div>
+    <div class="cmd-rate-actions">
+      {fallbackAdapter
+        ? <button type="button" class="primary cmd-rate-relay-btn" disabled={!!busy}
+            onClick={() => startRelay(fallbackAdapter, false)}>
+            ⚡ {t('cmdRateRelayBtn', { agent: fallbackLabel })}
+          </button>
+        : <span class="muted">{t('cmdRateNoFallback')}</span>}
+      <label class="cmd-rate-auto">
+        <input type="checkbox" checked={autoSwitch429} onChange={e => toggleAutoSwitch429(e.currentTarget.checked)}/>
+        <span>{t('cmdRateAutoSwitch')}</span>
+      </label>
+    </div>
+  </div>;
+  const threadAlert = live.error && !isRateLimitError(live.error) && <div class="cmd-alert">
+    <span role="alert">{isOfflineError(live.error) ? offlineHint : live.error}</span>
   </div>;
   const globalSearchButton = <button type="button" class="war-mini-btn" style={{ display: 'inline-flex', flexShrink: 0 }}
     title={wait || t('cmdSearchShortcut')} aria-label={t('globalSearch')} aria-haspopup="dialog"
@@ -1584,13 +1727,17 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
     <Search size={15}/>{t('globalSearch')}
   </button>;
 
-  function renderSidebar(node: typeof roster[number], target: AgentTarget) {
+  function renderSidebar(rawNode: typeof roster[number], target: AgentTarget) {
+    const node = {
+      ...rawNode,
+      adapters: rawNode.adapters.map(entry => ({ ...entry, cooling: !demo && isAdapterCooling(rawNode.id, entry.id) })),
+    };
     const agent = sidebarAgent;
     const label = agentDisplay(target.adapter, agent?.display_name);
     const accent = spriteFamily(target.adapter)[1];
     const sidebarThread = focusedExtra?.threadId ?? thread;
     const running = sidebarPage?.threads.some(row => row.id === sidebarThread && row.running);
-    const pickMachine = (row: typeof node) => {
+    const pickMachine = (row: typeof roster[number]) => {
       if (row.id === node.id) return;
       const next = row.adapters.find(entry => entry.id === target.adapter && entry.online !== false)
         ?? row.adapters.find(entry => entry.online !== false) ?? row.adapters[0];
@@ -1601,7 +1748,6 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
         <div class={'cmd-hero' + (running || sidebarThread ? ' is-active' : '')}>
           <Art family={target.adapter} expression={running ? 'full' : undefined} className="cmd-hero-art"/>
           <div class="cmd-hero-copy">
-            <small>{t('cmdTag')} {target.adapter.toUpperCase()}</small>
             <strong title={node.name + ' · ' + label}>{node.name} · {shortAdapter(target.adapter, agent?.display_name)}</strong>
           </div>
           <div class="cmd-quota">
@@ -1621,26 +1767,29 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
               <span class="cmd-switch-label" aria-hidden="true">{t('engine')}</span>
               {node.adapters.length <= 3 ? <SegmentedSwitch kind="engine" label={t('engines')} accent={accent}
                 active={Math.max(0, node.adapters.findIndex(entry => entry.id === target.adapter))} count={node.adapters.length}>
-                {node.adapters.map(({ id, display_name }) => {
+                {node.adapters.map(({ id, display_name, cooling }) => {
                   const name = shortAdapter(id, display_name);
-                  return <button key={id} type="button" aria-pressed={id === target.adapter} title={name} aria-label={name} data-token={engineToken[id]}
+                  return <button key={id} type="button" aria-pressed={id === target.adapter} title={name} aria-label={name}
+                    data-token={engineToken[id]} data-cooling={cooling || undefined}
                     disabled={sidebarLocked} onClick={() => { if (id !== target.adapter) pickThread('', '', { ...target, adapter: id }); }}>
                     <span>{name}</span>
+                    {cooling && <em class="cmd-cool-tag">{t('cmdCooling')}</em>}
                   </button>;
                 })}
               </SegmentedSwitch> : <div class="cmd-pill-strip is-engine" role="group" aria-label={t('engines')}>
-                {node.adapters.map(({ id, display_name, online }) => {
+                {node.adapters.map(({ id, display_name, online, cooling }: MeshAdapter & { cooling?: boolean }) => {
                   const name = shortAdapter(id, display_name);
                   return <button key={id} type="button" title={name} aria-label={name} data-token={engineToken[id]}
-                    data-online={online !== false} aria-pressed={id === target.adapter}
+                    data-online={online !== false} data-cooling={cooling || undefined} aria-pressed={id === target.adapter}
                     disabled={sidebarLocked} onClick={() => { if (id !== target.adapter) pickThread('', '', { ...target, adapter: id }); }}>
                     <i aria-hidden="true"/><span>{name}</span>
+                    {cooling && <em class="cmd-cool-tag">{t('cmdCooling')}</em>}
                   </button>;
                 })}
               </div>}
               {mesh?.local_setup === true && !demo && <button type="button" class="cmd-slot-add" disabled={sidebarOffline} title={sidebarOffline ? sidebarHint : undefined} onClick={onManage}>{t('addAgent')}</button>}
             </div>
-            <div class="cmd-switch-group cmd-host-row">
+            {(roster.length > 1 || computeOnly.length > 0) && <div class="cmd-switch-group cmd-host-row">
               <span class="cmd-switch-label" aria-hidden="true">{t('machine')}</span>
               {roster.length === 1 ? <span class="cmd-host-single" aria-current="true" data-online={nodeIsOnline(node)} title={node.name}>
                 <i aria-hidden="true"/><span>{node.name}</span>
@@ -1663,21 +1812,29 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
               </div>}
               <button type="button" class="cmd-slot-add cmd-add-host" title={demo ? t('simulated') : t('connectPc')} aria-label={t('addDeviceLabel')}
                 disabled={demo} onClick={onAddNode}><Plus size={12}/>{roster.length === 1 ? t('connectDevice') : t('connect')}</button>
-            </div>
+            </div>}
           </div>
         </header>
         <div class={'cmd-actions' + (searchOpen ? ' is-searching' : '')}>
           {!searchOpen
-            ? <button type="button" class="cmd-new" disabled={sidebarLocked} title={sidebarLocked ? t('splitPaneBusy') : undefined} onClick={() => pickThread('')}><Plus size={15}/><span>{t('buildToday')}</span></button>
+            ? <button type="button" class="cmd-new" disabled={sidebarLocked} title={sidebarLocked ? t('splitPaneBusy') : undefined} onClick={() => pickThread('')}><Plus size={15}/><span>{t('cmdNewChat')}</span></button>
             : <div class="cmd-search-wrap"><Search size={14} aria-hidden="true"/><input ref={searchInput} class="cmd-search" type="search"
                 aria-label={t('searchThreads')} placeholder={t('searchHint')} value={search}
                 onInput={e => setSearch(e.currentTarget.value)}
-                onKeyDown={e => { if (e.key === 'Escape') { setSearchOpen(false); setSearch(''); } }}/></div>}
+                onKeyDown={e => { if (e.key === 'Escape') { setSearchOpen(false); setSearch(''); } }}/>
+                <div class="cmd-search-scope" role="group" aria-label={t('searchThreads')}>
+                  <button type="button" aria-pressed="true">{t('cmdSearchLocal')}</button>
+                  <button type="button" disabled={!!busy} title={wait || t('cmdSearchShortcut')} onClick={() => {
+                    setSearchOpen(false);
+                    setSearch('');
+                    openGlobalSearch();
+                  }}>{t('cmdSearchAll')}</button>
+                </div>
+              </div>}
           <button type="button" class="cmd-find" title={searchOpen ? t('closeSearch') : t('searchThreads')} aria-expanded={searchOpen} aria-label={searchOpen ? t('closeSearch') : t('searchThreads')}
             onClick={() => { const next = !searchOpen; setSearchOpen(next); setSearch(''); if (next) requestAnimationFrame(() => searchInput.current?.focus()); }}>
             {searchOpen ? <X size={16}/> : <Search size={16}/>}
           </button>
-          {globalSearchButton}
         </div>
         <div class="cmd-viewbar" role="group" aria-label={t('groupBy')}>
           <button type="button" aria-pressed={!byProject} onClick={() => setByProject(false)}><Clock size={12}/>{t('recent')}</button>
@@ -1749,68 +1906,75 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
             <h3>{live.detail?.title || listedThread?.title || (thread ? t('threadInfo') : t('newThread', { node: node.name, label }))}</h3>
             <small>{node.name} · {label}{activeWorkspaceName ? ' · ' + activeWorkspaceName : ''}{demo ? t('simulated') : ''}</small>
           </div>
-          {thread && live.detail?.usage_summary && <span class="badge cmd-usage-pill">{formatUsageCapsule(live.detail.usage_summary)}</span>}
           {(mobile || indexCollapsed) && globalSearchButton}
           {isSplit && <span class="badge cmd-focus-badge" aria-hidden={focusedPaneId !== 'primary'}>{t('splitFocused')}</span>}
           {tree && !demo && <WorktreeBadge key={scope + tree.task_id} target={target} tree={tree}
             workspace={activeWorkspaceId} disabled={gitDisabled} busy={busy === 'git'} allowForce={!primaryRaceMeta} run={runGit}
             removed={treeRemoved}/>}
-          {!mobile && mesh?.can_open_workspace && node.id === mesh.self?.id && activeWorkspace?.id &&
-            <select class="war-mini-btn" aria-label={t('openIn')} disabled={!!busy} title={busy ? t('cmdBusy') : undefined} value="" onChange={event => {
-              const target = event.currentTarget.value;
-              event.currentTarget.value = '';
-              void act('open', () => post('/api/local/open-workspace', { workspace_id: activeWorkspace.id, target }),
-                () => setActionError(t('openFailed')));
-            }}>
-              <option value="" disabled>{t('openIn')}</option>
-              <option value="vscode">{t('openCode')}</option>
-              <option value="cursor">{t('openCursor')}</option>
-              <option value="antigravity">{t('openAgy')}</option>
-              <option value="terminal">{t('openTerminal')}</option>
-              <option value="explorer">{t('openExplorer')}</option>
-            </select>}
-          {canOpenTerminal && <button type="button" class="war-mini-btn" aria-haspopup="dialog"
-            title={t('terminalTitle')} onClick={() => setTerminalScope(terminalTarget)}>{t('terminalTitle')}</button>}
-          {canOpenMade && <button type="button" class="war-mini-btn" aria-haspopup="dialog"
-            title={t('madeTitle')} onClick={() => setMadeScope(scope)}>{t('madeOpen')}</button>}
-          {canVerify && <button type="button" class="war-mini-btn" aria-haspopup="dialog"
-            onClick={() => setVerifyOpen(diffScope)}>{t('cmdVerify')}
-            {verifyLocked(roundIdx, result, circuitBroken) ? <span class="badge danger">{t('cmdVerifyHuman')}</span>
-              : result?.next_step === 'verified_green' && <span class="badge good">{t('cmdVerifyGreen')}</span>}
-          </button>}
-          {canPreview && <button type="button" class="war-mini-btn" aria-haspopup="dialog"
-            onClick={() => setPreviewOpen(diffScope)}>{t('cmdPreview')}</button>}
-          {repo?.git && !demo && activeWorkspaceId && <button type="button" class="war-mini-btn" aria-haspopup="dialog"
-            disabled={blocked} onClick={() => setHygiene(diffScope)}>{t('treeHygiene')}</button>}
           {activeWorkspaceId && <button type="button" class="war-mini-btn" aria-pressed={diffOpen && !patch.seq}
             onClick={() => rowProps.openDiff({})}>{t('gitChanges')}</button>}
-          {thread && !demo && checkpoint != null && <button type="button" class="war-mini-btn"
-            title={t('checkpointTitle', { seq: checkpoint })} onClick={() => rowProps.openDiff({ seq: checkpoint })}>
-            <Clock size={13}/>{t('checkpointTitle', { seq: checkpoint })}
-          </button>}
-          {thread && <button type="button" class="cmd-icon-btn" title={blockHint || t('exportThread')} aria-label={t('exportThread')}
-            disabled={blocked} onClick={() => { setRedact(true); setExportOpen(true); }}>
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
-              <path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/>
-            </svg>
-          </button>}
-          {thread && !demo && <button type="button" class="war-mini-btn cmd-handoff-btn" disabled={blocked}
-            title={blockHint || t('handoffTitle')} onClick={() => openHandoff()}><ArrowLeftRight size={13}/>{t('handoffOpen')}</button>}
-          {!mobile && !demo && <button type="button" class="war-mini-btn cmd-fanout-btn" disabled={Boolean(busy)}
-            title={wait || t('fanoutTitle')} onClick={() => onOpenFanout({ workspaceId: activeWorkspaceId, workspaceName: activeWorkspaceName })}><Route size={13}/>{t('fanoutOpen')}</button>}
-          {canCompare && <button type="button" class="war-mini-btn"
-            onClick={() => { setPatch(undefined); onCloseSplitDiff(); setCompareOpen(true); }}>{t('raceCompareDiffs')}</button>}
           {maxCols >= 2 && <button type="button" class="war-mini-btn cmd-split-btn" aria-pressed={isSplit}
             onClick={onToggleSplit}>{isSplit ? t('splitCount', { count: cols }) : t('splitOpen')}</button>}
           {maxCols >= 3 && isSplit && cols < maxCols && <button type="button" class="war-mini-btn cmd-split-btn"
             aria-label={t('splitAddPane')} title={t('splitAddPane')} onClick={onAddPane}><Plus size={13}/></button>}
+          {thread && live.detail?.usage_summary && <span class="badge cmd-usage-pill">{formatUsageCapsule(live.detail.usage_summary)}</span>}
           <span class="cmd-badge" data-online={!unavailable && !readiness}>{readiness || (unavailable ? t('cmdOffline') : running ? t('running') : (health?.online ?? agent?.online) === true ? t('cmdOnline') : t('unconfirmed'))}</span>
+          {((!mobile && mesh?.can_open_workspace && node.id === mesh.self?.id && activeWorkspace?.id)
+            || canOpenTerminal || (thread && !demo && checkpoint != null) || canOpenMade || canVerify || canPreview
+            || (repo?.git && !demo && activeWorkspaceId) || (thread && !demo) || (!mobile && !demo) || canCompare || thread) && (
+            <div class="cmd-more-wrap" ref={moreMenuRef}>
+              <button type="button" class="war-mini-btn cmd-more-trigger" aria-haspopup="menu" aria-expanded={moreOpen}
+                aria-label={t('cmdMoreTools')} title={t('cmdMoreTools')} onClick={() => setMoreOpen(v => !v)}>···</button>
+              {moreOpen && <div class="cmd-more-menu" role="menu" aria-label={t('cmdMoreTools')}>
+                {!mobile && mesh?.can_open_workspace && node.id === mesh.self?.id && activeWorkspace?.id &&
+                  <select class="war-mini-btn cmd-more-select" aria-label={t('openIn')} disabled={!!busy} title={busy ? t('cmdBusy') : undefined} value="" onChange={event => {
+                    const dest = event.currentTarget.value;
+                    event.currentTarget.value = '';
+                    void act('open', () => post('/api/local/open-workspace', { workspace_id: activeWorkspace.id, target: dest }),
+                      () => setActionError(t('openFailed')));
+                  }}>
+                    <option value="" disabled>{t('openIn')}</option>
+                    <option value="vscode">{t('openCode')}</option>
+                    <option value="cursor">{t('openCursor')}</option>
+                    <option value="antigravity">{t('openAgy')}</option>
+                    <option value="terminal">{t('openTerminal')}</option>
+                    <option value="explorer">{t('openExplorer')}</option>
+                  </select>}
+                {canOpenTerminal && <button type="button" role="menuitem" class="cmd-more-item" aria-haspopup="dialog"
+                  title={t('terminalTitle')} onClick={() => setTerminalScope(terminalTarget)}>{t('terminalTitle')}</button>}
+                {thread && !demo && checkpoint != null && <button type="button" role="menuitem" class="cmd-more-item"
+                  title={t('checkpointTitle', { seq: checkpoint })} onClick={() => { setMoreOpen(false); rowProps.openDiff({ seq: checkpoint }); }}>
+                  <Clock size={13}/>{t('checkpointTitle', { seq: checkpoint })}
+                </button>}
+                {canOpenMade && <button type="button" role="menuitem" class="cmd-more-item" aria-haspopup="dialog"
+                  title={t('madeTitle')} onClick={() => setMadeScope(scope)}>{t('madeOpen')}</button>}
+                {canVerify && <button type="button" role="menuitem" class="cmd-more-item" aria-haspopup="dialog"
+                  onClick={() => setVerifyOpen(diffScope)}>{t('cmdVerify')}
+                  {verifyLocked(roundIdx, result, circuitBroken) ? <span class="badge danger">{t('cmdVerifyHuman')}</span>
+                    : result?.next_step === 'verified_green' && <span class="badge good">{t('cmdVerifyGreen')}</span>}
+                </button>}
+                {canPreview && <button type="button" role="menuitem" class="cmd-more-item" aria-haspopup="dialog"
+                  onClick={() => setPreviewOpen(diffScope)}>{t('cmdPreview')}</button>}
+                {repo?.git && !demo && activeWorkspaceId && <button type="button" role="menuitem" class="cmd-more-item" aria-haspopup="dialog"
+                  disabled={blocked} onClick={() => setHygiene(diffScope)}>{t('treeHygiene')}</button>}
+                {thread && !demo && <button type="button" role="menuitem" class="cmd-more-item cmd-handoff-btn" disabled={blocked}
+                  title={blockHint || t('handoffTitle')} onClick={() => { setMoreOpen(false); openHandoff(); }}><ArrowLeftRight size={13}/>{t('handoffOpen')}</button>}
+                {!mobile && !demo && <button type="button" role="menuitem" class="cmd-more-item cmd-fanout-btn" disabled={Boolean(busy)}
+                  title={wait || t('fanoutTitle')} onClick={() => { setMoreOpen(false); onOpenFanout({ workspaceId: activeWorkspaceId, workspaceName: activeWorkspaceName }); }}><Route size={13}/>{t('fanoutOpen')}</button>}
+                {canCompare && <button type="button" role="menuitem" class="cmd-more-item"
+                  onClick={() => { setPatch(undefined); onCloseSplitDiff(); setCompareOpen(true); }}>{t('raceCompareDiffs')}</button>}
+                {thread && <button type="button" role="menuitem" class="cmd-more-item" title={blockHint || t('exportThread')}
+                  disabled={blocked} onClick={() => { setRedact(true); setExportOpen(true); }}>{t('exportThread')}</button>}
+              </div>}
+            </div>
+          )}
           {isSplit && <button type="button" class="cmd-icon-btn" aria-label={t('splitClosePane')}
             title={closePrimaryBusy ? t('splitPaneBusy') : t('splitClosePane')}
             disabled={closePrimaryBusy} onClick={onClosePrimary}><X size={15}/></button>}
         </header>
         {readiness && <div class="cmd-alert">
           <span role="alert">{label} · {readiness}</span>
+          <button type="button" class="cmd-quota-switch" onClick={() => { location.hash = '#settings/agents'; }}>{t('cmdGoSettings')}</button>
           <button type="button" class="cmd-quota-switch" disabled={probing} onClick={retryProbe}>{t('cmdRetryProbe')}</button>
         </div>}
         {primaryRaceMeta && !demo && thread && <Suspense fallback={null}>
@@ -1831,7 +1995,10 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
           pinned.current = box.scrollHeight - box.scrollTop - box.clientHeight < 60;
         }}>
           {detailError && <div class="cmd-alert"><span role="alert" title={detailError}>{isOfflineError(detailError) ? offlineHint : readHint(detailError)}</span>
-            <button type="button" aria-label={t('retry')} onClick={() => setDetailRefresh(v => v + 1)}><RefreshCw size={13}/></button>
+            <button type="button" class="cmd-quota-switch" onClick={() => setDetailRefresh(v => v + 1)}><RefreshCw size={12}/> {t('cmdReconnect')}</button>
+          </div>}
+          {relayedBy && <div class="cmd-relay-banner" role="status">
+            <Sparkles size={13}/><span>{running ? t('cmdRelaying', { agent: relayedBy }) : t('cmdRelayedDone', { agent: relayedBy })}</span>
           </div>}
           {loading && !live.detail && <p class="cmd-caption">{t('reading')}</p>}
           {!earlier.length && !rows.length && !loading && !detailError && <div class="cmd-empty war-empty">
@@ -1839,16 +2006,19 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
             <Sparkles size={22}/>
             <h3>{t('buildToday')}</h3>
             <p>{t('sendDirect')} {node.name} · {label}{capabilities.media ? t('mediaHint') : t('period')}</p>
-            {!thread && <label class="cmd-project">
-              <FolderKanban size={16}/><span>{t('existingProject')}</span>
-              <select aria-label={t('pickProject')} value={selection.workspace} disabled={Boolean(busy)}
-                onChange={e => selectCommander({ ...target, workspace: e.currentTarget.value, thread: '' })}>
-                <option value="">{workspaces.length ? t('defaultWorkspace') : t('noProjects')}</option>
-                {workspaces.map(w => <option key={w.id} value={w.id} title={w.path}>{w.path ? `${w.name} — ${w.path}` : w.name}</option>)}
-              </select>
-              {capabilities.workspaces && <button type="button" class="cmd-icon-btn" title={blockHint || t('newProject')} aria-label={t('newProject')}
-                disabled={blocked} onClick={() => openProject()}><Plus size={15}/></button>}
-            </label>}
+            {!thread && (workspaces.length === 0 && capabilities.workspaces
+              ? <button type="button" class="primary cmd-empty-new-proj" disabled={blocked} title={blockHint || t('newProject')}
+                  onClick={() => openProject()}><Plus size={15}/>{t('newProject')}</button>
+              : <label class="cmd-project">
+                  <FolderKanban size={16}/><span>{t('existingProject')}</span>
+                  <select aria-label={t('pickProject')} value={selection.workspace} disabled={Boolean(busy)}
+                    onChange={e => selectCommander({ ...target, workspace: e.currentTarget.value, thread: '' })}>
+                    <option value="">{workspaces.length ? t('defaultWorkspace') : t('noProjects')}</option>
+                    {workspaces.map(w => <option key={w.id} value={w.id} title={w.path}>{w.path ? `${w.name} — ${w.path}` : w.name}</option>)}
+                  </select>
+                  {capabilities.workspaces && <button type="button" class="cmd-icon-btn" title={blockHint || t('newProject')} aria-label={t('newProject')}
+                    disabled={blocked} onClick={() => openProject()}><Plus size={15}/></button>}
+                </label>)}
           </div>}
           <EarlierMessages key={key} rows={earlier} {...rowProps} lastReply={lastReply} onSecondLook={openSecondLook}/>
           {rows.map((message, index) => <MessageRow key={key + ':' + (earlier.length + index)} streaming={running && index === rows.length - 1}
@@ -1862,9 +2032,14 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
             confirm={target.adapter === 'pi-rpc'} answer={decision => {
               if (!blocked && isCurrent()) void act('approval', () => submitApproval(target, thread, epoch, approval, decision));
             }}/>)}
+          {rateLimitCard}
           {threadAlert}
         </div>
         <div class="cmd-dock">
+          {invalidWorkspace && <div class="cmd-alert">
+            <span role="alert">{t('cmdInvalidWorkspace')}</span>
+            <button type="button" class="cmd-quota-switch" onClick={() => selectCommander({ ...target, workspace: '', thread: '' })}>{t('cmdFallbackDefaultDir')}</button>
+          </div>}
           {unbound && <div class="row wrap">
             <span role="alert">{t('cmdUnbound')}</span>
             <select aria-label={t('pickProject')} value="" disabled={!!busy}
@@ -1873,6 +2048,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
               {workspaces.map(w => <option key={w.id} value={w.id} title={w.path}>{w.path ? `${w.name} — ${w.path}` : w.name}</option>)}
             </select>
             {capabilities.workspaces && <button type="button" disabled={blocked} onClick={() => openProject(true)}>+ {t('newProject')}</button>}
+            <button type="button" onClick={() => selectCommander({ ...target, workspace: '', thread: '' })}>{t('cmdFallbackDefaultDir')}</button>
           </div>}
           {exportFile && <div class="cmd-alert" role="status">{t('cmdExportReady', { file: exportFile })}</div>}
           {treeNotice && <div class="cmd-alert">
@@ -1882,6 +2058,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
           {hint && <div class="cmd-alert">
             <span role="status">{hint}</span>
             {(repo?.error || repo?.unborn) && <button type="button" aria-label={t('retry')} onClick={retryRepo}><RefreshCw size={13}/></button>}
+            {isolate && <button type="button" class="cmd-quota-switch" onClick={() => setIsolated(false)}>{t('cmdDisableIsolation')}</button>}
           </div>}
           {(actionError || mediaError) && <div class="cmd-alert">
             <span role="alert">{actionError || mediaError}</span>

@@ -123,7 +123,7 @@ const { AgentPane } = await import(await moduleUrl('views/CommanderView.tsx', {
   '../draftStore': await moduleUrl('draftStore.ts'),
   'preact/jsx-runtime': jsx, 'preact/hooks': hooksUrl,
   'preact/compat': data('export const lazy = () => "lazy", memo = f => f, Suspense = ({ children }) => children;'),
-  '../api': apiUrl, '../commanderOpsApi': opsUrl, '../routeApi': routeApiUrl, '../state': stateUrl, '../types': typesUrl,
+  '../api': apiUrl, '../cooldown': await moduleUrl('cooldown.ts'), '../commanderOpsApi': opsUrl, '../routeApi': routeApiUrl, '../state': stateUrl, '../types': typesUrl,
   '../ui': uiUrl, '../uiCore': data('export const Notice = "notice", PairModal = "lazy", ColabModal = "lazy";'),
   '../handoff': data('export const subscribeHandoffs = () => () => {}, takeHandoffs = () => [];'),
   '../extensionsApi': extApiUrl,

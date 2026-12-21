@@ -732,8 +732,10 @@ test('AgentCard returns its flex card directly for both idle and running agents'
     assert.equal(card.props.extra.props['aria-label'], '编辑描述');
     const hasProbe = n => Array.isArray(n) ? n.some(hasProbe) : n?.type?.name === 'ProbeButton' || !!n?.props && hasProbe(n.props.children);
     for (const Card of [AgentCard, MicroAgentCard]) {
+      assert.equal(hasProbe(Card({ node, agent, active, code: 'A.01', demo: false, canProbe: true })), false);
+      const unready = { ...agent, probe_status: 'error' };
       for (const [demo, canProbe, expected] of [[false, undefined, true], [false, false, false], [false, true, true], [true, true, false]]) {
-        assert.equal(hasProbe(Card({ node, agent, active, code: 'A.01', demo, canProbe })), expected);
+        assert.equal(hasProbe(Card({ node, agent: unready, active, code: 'A.01', demo, canProbe })), expected);
       }
     }
     for (const [probe_status, label] of [['needs_login', '待登录'], ['error', '启动异常'],
