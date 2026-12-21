@@ -185,6 +185,15 @@ export function listChronicle(id: string, { limit = 200, before }: { limit?: num
   return apiFetch<ChroniclePage>(`${roomPath(id)}/chronicle?${query}`, { signal });
 }
 
+export interface AutomationSchedule {
+  mode: 'daily' | 'every_days' | 'weekdays' | 'interval_only' | 'webhook';
+  time?: string;
+  every_days?: number;
+  anchor_date?: string;
+  days?: number[];
+  notify_desktop: boolean;
+  notify_mobile: boolean;
+}
 export interface Automation {
   id: string;
   name: string;
@@ -200,6 +209,7 @@ export interface Automation {
   max_concurrent: number;
   max_runs_per_hour: number;
   timeout_s: number;
+  schedule?: AutomationSchedule;
   last_triggered_at: number | null;
   created_at: number;
   updated_at: number;
@@ -251,12 +261,14 @@ async function saveRule(path: string, { secret, ...fields }: Partial<AutomationI
 
 const automationInputFields = [
   'name', 'enabled', 'trigger_kind', 'interval_s', 'webhook_mode', 'allow_tunnel', 'target_kind', 'target',
-  'prompt_template', 'cooldown_s', 'max_concurrent', 'max_runs_per_hour', 'timeout_s', 'secret',
+  'prompt_template', 'cooldown_s', 'max_concurrent', 'max_runs_per_hour', 'timeout_s', 'schedule', 'secret',
 ] satisfies (keyof AutomationInput)[];
 const automationFields = new Set<string>([
   ...automationInputFields, 'cron', 'id', 'automation',
   'target.room_id', 'target.node_id', 'target.adapter_id', 'target.workspace_id',
   'target.thread_id', 'target.model', 'target.effort', 'target.inject_memory',
+  'schedule.mode', 'schedule.time', 'schedule.every_days', 'schedule.anchor_date', 'schedule.days',
+  'schedule.notify_desktop', 'schedule.notify_mobile',
 ]);
 
 function automationValidation(error: ApiError, secret?: string | null) {
@@ -284,5 +296,7 @@ export const updateAutomation = (id: string, input: Partial<AutomationInput>) =>
   safeAutomationWrite(() => saveRule(rulePath(id), input), input.secret);
 export const deleteAutomation = (id: string) =>
   safeAutomationWrite(() => apiFetch<{ ok: true }>(rulePath(id), { method: 'DELETE' }));
+export const runAutomation = (id: string) =>
+  safeAutomationWrite(() => post<{ run_id: string; status: 'running' | string }>(`${rulePath(id)}/run`, {}));
 export const listRuns = (id: string, signal?: AbortSignal) =>
   apiFetch<{ runs: AutomationRun[] }>(`${rulePath(id)}/runs?limit=${pageSize}`, { signal });

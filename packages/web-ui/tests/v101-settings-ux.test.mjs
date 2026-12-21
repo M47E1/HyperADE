@@ -199,8 +199,8 @@ const api = await import(roomUrl);
 const { RuleEditor, default: Automations } = await import(await viewUrl('AutomationsView', { '../roomApi': roomUrl }, 'export { RuleEditor };'));
 
 test('C3 timeout 9, fractional and blank reject even direct submits; 10 and secret whitespace survive retry', async () => {
-  const rule = { name: 'Nightly', prompt_template: '  prompt\n', target_kind: 'thread', target: { thread_id: 't' },
-    secret: { configured: true } };
+  const rule = { name: 'Nightly', trigger_kind: 'webhook', webhook_mode: 'custom_v2', prompt_template: '  prompt\n',
+    target_kind: 'thread', target: { thread_id: 't' }, secret: { configured: true } };
   let ok = false;
   const edit = mount(() => RuleEditor({ rule, save: async input => { calls.push(input); return ok; } }));
   const field = { value: '  synthetic  ' };
@@ -222,7 +222,7 @@ test('C3 timeout 9, fractional and blank reject even direct submits; 10 and secr
   assert.equal(calls[0].timeout_s, 10);
   assert.equal(calls[0].prompt_template, rule.prompt_template);
   assert.equal(calls[0].secret, field.value);
-  const clear = () => props(edit(), 'input').filter(p => p.type === 'checkbox').at(-1);
+  const clear = () => props(edit(), 'input').find(p => p.type === 'checkbox' && p.role !== 'switch');
   clear().onChange({ currentTarget: { checked: true } });
   await submit(edit());
   assert.equal(calls[1].secret, null);
@@ -233,17 +233,14 @@ test('C3 timeout 9, fractional and blank reject even direct submits; 10 and secr
   assert.equal(field.value, '');
 });
 
-test('automation refresh and field-specific API errors are visible, with raw or secret-bearing bodies suppressed', async ctx => {
+test('automation field-specific API errors are visible, with raw or secret-bearing bodies suppressed', async ctx => {
   let body = { error: 'invalid_automation', field: 'timeout_s', reason: 'minimum 10 seconds' };
   ctx.mock.method(globalThis, 'fetch', async (_, init) => init.method === 'POST'
     ? Response.json(body, { status: 400 }) : Response.json({ automations: [] }));
   const show = mount(Automations);
   show();
   await flush();
-  button(show(), 'roomRefresh').onClick();
-  assert.equal(button(show(), 'roomRefresh')['aria-busy'], true);
-  await flush();
-  assert.ok(text(show()).includes(t('autoRun_ok')));
+  assert.equal(button(show(), 'roomRefresh'), undefined);
   button(show(), 'autoCreate').onClick();
   const editor = () => props(show(), RuleEditor)[0];
   assert.equal(await editor().save({ secret: 'synthetic' }), false);
@@ -251,6 +248,10 @@ test('automation refresh and field-specific API errors are visible, with raw or 
   body = { error: 'git_subdirectory_unsupported', field: 'target.workspace_id', message: 'Use the Git repository root.' };
   await assert.rejects(api.updateAutomation('a', { target: { workspace_id: 'subdir' } }), {
     status: 400, detail: 'target.workspace_id: Use the Git repository root.',
+  });
+  body = { error: 'invalid_schedule', field: 'schedule', reason: 'invalid time format' };
+  await assert.rejects(api.updateAutomation('a', { schedule: { mode: 'daily', time: '99:99', notify_desktop: true, notify_mobile: false } }), {
+    status: 400, detail: 'schedule: invalid time format',
   });
   for (body of [{ message: 'synthetic' }, { field: '__proto__', reason: 'bad' },
     { field: 'target.unknown', message: 'bad' }, { field: 'secret', reason: 'echo synthetic' }]) {

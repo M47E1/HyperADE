@@ -36,7 +36,7 @@ const flush = () => act(async () => { await setImmediate(); });
 
 // Run the real hooks, selectors and request layer. Capture returned vnodes instead of mounting a browser DOM.
 async function fixture(ctx, respond, { compact = false, ua = 'Desktop', userAgentData } = {}) {
-  const roots = new Set(), calls = [], streams = [];
+  const roots = new Set(), calls = [], streams = [], controllers = [];
   const media = Object.assign(new EventTarget(), { matches: compact });
   const globals = {
     location: { hash: '#rooms', origin: 'https://unit.test' }, navigator: { userAgent: ua, userAgentData },
@@ -57,7 +57,10 @@ async function fixture(ctx, respond, { compact = false, ua = 'Desktop', userAgen
     if (path.startsWith('/api/events')) {
       streams.push(init.signal);
       return new Response(new ReadableStream({
-        start(controller) { init.signal.addEventListener('abort', () => controller.close(), { once: true }); },
+        start(controller) {
+          controllers.push(controller);
+          init.signal.addEventListener('abort', () => { try { controller.close(); } catch {} }, { once: true });
+        },
       }), { headers: { 'Content-Type': 'text/event-stream' } });
     }
     const reply = await respond(path, method);
@@ -79,7 +82,13 @@ async function fixture(ctx, respond, { compact = false, ua = 'Desktop', userAgen
       '../draftStore': await moduleUrl('draftStore.ts') + '#' + encodeURIComponent(ctx.name) },
       src => src.replace(/import '\.\/\w+\.css';/, '')));
   }
-  return { state, url, load, mount, calls, streams, media };
+  let seq = 1;
+  async function emitRoomUpdate(room_id) {
+    const frame = 'data: ' + JSON.stringify({ seq: seq++, type: 'room.updated', payload: { room_id }, node_id: 'hub', adapter_id: 'system' }) + '\n\n';
+    controllers.at(-1).enqueue(new TextEncoder().encode(frame));
+    await act(async () => { await new Promise(r => setTimeout(r, 80)); });
+  }
+  return { state, url, load, mount, calls, streams, media, emitRoomUpdate };
 }
 
 for (const mode of [{ compact: true, ua: 'Android Mobile' }, { ua: 'iPad' }, { userAgentData: { mobile: true } }]) {
@@ -89,7 +98,8 @@ for (const mode of [{ compact: true, ua: 'Android Mobile' }, { ua: 'iPad' }, { u
     const view = mount((await load('RoomView')).default);
     const tree = view();
     notice(tree, 'roomDesktopOnly');
-    assert.ok(button(tree, 'roomCreate').disabled && button(tree, 'roomRefresh').disabled);
+    assert.ok(button(tree, 'roomCreate').disabled && button(tree, 'roomFilter_all').disabled);
+    assert.equal(button(tree, 'roomRefresh'), undefined);
     await flush();
     assert.deepEqual(calls, []);
   });
@@ -103,7 +113,8 @@ test('T4: direct #automations waits for a primary mesh and closes access after c
   view();
   act(() => state.applyMesh(remote));
   notice(view(), 'autoLocalOnly');
-  assert.ok(button(view(), 'autoCreate').disabled && button(view(), 'roomRefresh').disabled);
+  assert.ok(button(view(), 'autoCreate').disabled);
+  assert.equal(button(view(), 'roomRefresh'), undefined);
   assert.deepEqual(calls, []);
   act(() => state.applyMesh(local));
   await flush();
@@ -136,7 +147,8 @@ test('T4: remote Room 403 sticks across remounts and polling, not across recover
   state.applyMesh(remote);
   const next = mount(Rooms);
   notice(next(), 'roomUnavailable');
-  assert.equal(button(next(), 'roomRefresh').disabled, true);
+  assert.equal(button(next(), 'roomRefresh'), undefined);
+  assert.equal(button(next(), 'roomCreate').disabled, true);
   assert.equal(calls.length, 1);
   status = 200;
   await act(async () => state.recoverThreads(new AbortController().signal));
@@ -237,7 +249,7 @@ const roomReads = ['/api/rooms/r1', '/api/rooms/r1/messages?limit=50', '/api/roo
 for (const path of roomReads) {
   test('T4: remote 403 after list success removes stale detail, navigation and SSE: ' + path, async ctx => {
     let reject = false;
-    const { state, tree, view, tabs, calls, streams } = await roomTree(ctx, remote, url =>
+    const { state, tree, view, tabs, calls, streams, emitRoomUpdate } = await roomTree(ctx, remote, url =>
       reject && url === path ? denied() : undefined);
     assert.deepEqual(tabs(), ['rooms']);
     assert.ok(tree.feed);
@@ -245,7 +257,7 @@ for (const path of roomReads) {
     const before = calls.length;
     reject = true;
     if (path.includes('before_id')) act(() => { void button(tree.feed, 'roomEarlier').onClick(); });
-    else act(() => button(view(), 'roomRefresh').onClick());
+    else await emitRoomUpdate('r1');
     await flush();
     assert.ok(calls.slice(before).some(([, url]) => url === path));
     assert.equal(state.getState().roomsUnavailable, true);
@@ -284,12 +296,12 @@ for (const change of ['recovery', 'epoch']) {
     const gate = Promise.withResolvers();
     const path = roomReads[change === 'epoch' ? 2 : 1];
     let hold = false;
-    const { state, view, tree, tabs, streams, calls } = await roomTree(ctx, remote, url =>
+    const { state, view, tree, tabs, streams, calls, emitRoomUpdate } = await roomTree(ctx, remote, url =>
       hold && url === path ? gate.promise : undefined);
     const before = calls.length;
     hold = true;
     if (change === 'epoch') act(() => { void button(tree.feed, 'roomEarlier').onClick(); });
-    else act(() => button(view(), 'roomRefresh').onClick());
+    else await emitRoomUpdate('r1');
     await flush();
     assert.ok(calls.slice(before).some(([, url]) => url === path));
     hold = false;
@@ -332,7 +344,8 @@ test('T4: tunnel rooms stay browsable but all mutations, even stale local callba
   await flush();
   notice(view(), 'roomReadOnly');
   assert.equal(button(view(), 'roomCreate').disabled, true);
-  assert.equal(button(view(), 'roomRefresh').disabled, false);
+  assert.equal(button(view(), 'roomRefresh'), undefined);
+  assert.equal(button(view(), 'roomFilter_all').disabled, false);
   for (const p of [localPanel, panel()]) {
     let writes = 0;
     assert.equal(await p.write(async () => { writes++; }), false);

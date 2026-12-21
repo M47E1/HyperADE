@@ -335,6 +335,8 @@ test('editor does not prefill secrets, clearing is explicit, and webhook headers
   const saved = [];
   const edit = () => render(() => autos.RuleEditor({ rule, save: item => saved.push(item) }));
   const field = tree => props(tree, 'input').find(p => p.type === 'password');
+  const clearBox = tree => props(tree, 'input').find(p => p.type === 'checkbox' && p.role !== 'switch');
+  const btn = (tree, key) => props(tree, 'button').find(p => p.children === i18n.t(key));
   const submit = () => props(edit(), 'form')[0].onSubmit({ preventDefault() {} });
   const tree = edit();
   assert.equal(field(tree).value, undefined);
@@ -343,7 +345,7 @@ test('editor does not prefill secrets, clearing is explicit, and webhook headers
   submit();
   assert.equal(saved[0].secret, undefined);
   assert.deepEqual(saved[0].target, rule.target);
-  props(tree, 'input').filter(p => p.type === 'checkbox').at(-1).onChange({ currentTarget: { checked: true } });
+  clearBox(tree).onChange({ currentTarget: { checked: true } });
   assert.equal(field(edit()).disabled, true);
   submit();
   assert.equal(saved[1].secret, null);
@@ -356,13 +358,14 @@ test('editor does not prefill secrets, clearing is explicit, and webhook headers
     for (const header of mode === 'github' ? ['X-Hub-Signature-256'] :
       ['X-HyperADE-Signature-V2', 'X-HyperADE-Timestamp', 'X-HyperADE-Nonce']) assert.ok(text.includes(header));
   }
-  props(edit(), 'select')[0].onChange({ currentTarget: { value: 'interval' } });
+  btn(edit(), 'autoAdvLoop').onClick();
+  assert.equal(field(edit()), undefined, 'non-webhook hides secret field');
   assert.equal(props(edit(), 'input').find(p => p.type === 'number').min, 60);
   submit();
   assert.equal(saved[2].allow_tunnel, false);
   assert.equal(saved[2].webhook_mode, null);
-  props(edit(), 'select').at(-1).onChange({ currentTarget: { value: 'thread' } });
-  assert.equal(props(edit(), 'textarea')[0].value, '');
+  assert.equal(saved[2].schedule.mode, 'interval_only');
+  btn(edit(), 'autoTarget_thread').onClick();
   submit();
   assert.equal(saved.length, 3, 'never reuse a room target as a thread');
 });

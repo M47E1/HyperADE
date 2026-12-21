@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { setImmediate } from 'node:timers/promises';
-import { apiUrl, i18n, moduleUrl, routeApiUrl } from './load.mjs';
+import { apiUrl, i18n, moduleUrl, routeApiUrl, typesUrl } from './load.mjs';
 
 const read = name => readFile(new URL('../src/' + name, import.meta.url), 'utf8');
 const data = src => 'data:text/javascript;base64,' + Buffer.from(src).toString('base64');
@@ -61,7 +61,8 @@ const deps = {
   '../ui': data('export const Modal = "modal", Notice = "notice", NodeIcon = "icon";'),
   '../RefreshButton': data('export const RefreshButton = "button";'),
   '../openIcons': data('export const RefreshCw = "icon";'),
-  '../routeApi': data('export const discoverMesh = async () => ({ peers: [] }), pairPeer = null, unpairPeer = null;'),
+  '../routeApi': data('export const discoverMesh = async () => ({ peers: [] }), pairPeer = null, unpairPeer = null, readWorkspaces = async () => [], readNotifyConfig = async () => ({ enabled: false, channels: [] });'),
+  '../types': typesUrl,
   '../roomApi': await moduleUrl('roomApi.ts', { './api': apiUrl }),
 };
 const { default: Drawer } = await import(await moduleUrl('views/MadeArtifactsDrawer.tsx', deps));
@@ -318,60 +319,39 @@ const targetJson = { node_id: target.node, adapter_id: target.adapter, workspace
 const rule = { id: 'r1', name: 'Report', target_kind: 'thread', target: targetJson, trigger_kind: 'interval',
   interval_s: 300, prompt_template: '  Check\nresults.  ', secret: { configured: true } };
 
-test('memory switch follows JSON in both directions, preserves other fields and leaves clear-secret last', async ctx => {
+test('memory switch toggles inject_memory, preserves existing thread fields and warning text', async ctx => {
   const saved = [];
   const view = mount(ctx, () => RuleEditor({ rule, save: value => saved.push(value) }));
-  const field = () => props(view(), 'textarea')[0];
-  assert.equal(toggle(view()).checked, false);
+  const memSwitch = () => props(view(), 'input').find(p => p.id === 'auto-memory-switch');
+  assert.equal(memSwitch().checked, false);
   assert.match(text(view()), /SOUL\.md.*MEMORY\.md.*plaintext keys or tokens.*SOUL\.md.*MEMORY\.md/);
-  change(toggle(view()), true);
-  const enabled = { ...targetJson, inject_memory: true };
-  assert.deepEqual(JSON.parse(field().value), enabled);
+  change(memSwitch(), true);
   await submit(view());
-  assert.deepEqual(saved[0].target, enabled);
+  assert.deepEqual(saved[0].target, { ...targetJson, inject_memory: true });
   assert.equal(saved[0].prompt_template, rule.prompt_template);
-  change(toggle(view()), false);
-  assert.deepEqual(JSON.parse(field().value), { ...targetJson, inject_memory: false });
-  for (const invalid of ['not json', '[]', 'null']) {
-    input(field(), invalid);
-    assert.equal(toggle(view()).disabled, true);
-    change(toggle(view()), true);
-    assert.equal(field().value, invalid);
-    await submit(view());
-  }
-  input(field(), '{"inject_memory":"false"}');
-  assert.ok(text(view()).includes(t('autoMemoryInvalid')));
+  change(memSwitch(), false);
   await submit(view());
-  assert.equal(saved.length, 1);
-  const raw = '  ' + JSON.stringify(enabled) + '\n';
-  input(field(), raw);
-  assert.equal(toggle(view()).checked, true);
-  assert.equal(field().value, raw);
-  const last = props(view(), 'input').filter(p => p.type === 'checkbox').at(-1);
-  change(last, true);
-  await submit(view());
-  assert.equal(saved[1].secret, null);
-  assert.deepEqual(saved[1].target, enabled);
+  assert.deepEqual(saved[1].target, { ...targetJson, inject_memory: false });
 });
 
-test('thread and room keep independent JSON drafts; even a pasted false flag is invalid for rooms', async ctx => {
+test('thread and room keep independent drafts and room target never includes inject_memory', async ctx => {
   const saved = [];
   const threadRule = { ...rule, target: { ...targetJson, inject_memory: true } };
+  mockApi(ctx, url => url.startsWith('/api/rooms') ? { rooms: [{ id: 'r', title: 'Swarm R', status: 'active' }] } : {});
   const view = mount(ctx, () => RuleEditor({ rule: threadRule, save: value => saved.push(value) }));
-  const kind = value => change(props(view(), 'select').at(-1), value);
-  const field = () => props(view(), 'textarea')[0];
-  assert.equal(toggle(view()).checked, true);
-  kind('room');
-  assert.equal(toggle(view()), undefined);
+  const memSwitch = () => props(view(), 'input').find(p => p.id === 'auto-memory-switch');
+  assert.equal(memSwitch().checked, true);
+  button(view(), 'autoTarget_room').onClick();
+  view();
+  await setImmediate();
+  assert.equal(memSwitch(), undefined);
   assert.doesNotMatch(text(view()), /SOUL\.md|MEMORY\.md/);
-  assert.equal(field().value, '');
-  input(field(), '{"room_id":"r","inject_memory":false}');
   await submit(view());
   assert.equal(saved.length, 0);
-  input(field(), '{"room_id":"r"}');
-  kind('thread');
-  assert.deepEqual(JSON.parse(field().value), threadRule.target);
-  kind('room');
+  change(props(view(), 'select')[0], 'r');
+  button(view(), 'autoTarget_thread').onClick();
+  assert.equal(memSwitch().checked, true);
+  button(view(), 'autoTarget_room').onClick();
   await submit(view());
   assert.equal(saved[0].target_kind, 'room');
   assert.deepEqual(saved[0].target, { room_id: 'r' });

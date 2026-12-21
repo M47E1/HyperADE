@@ -145,7 +145,7 @@ function RoomHeader({ room, disabled, write, leave, onRoom }: Actions & {
   const { id, title, epoch, status, phase } = room;
   return <header class="panel stack">
     <div class="row wrap spread">
-      <div><h2>{title}</h2><small class="muted">{t('roomId', { id })}</small></div>
+      <h2>{title}</h2>
       <div class="row wrap">
         <span class="room-badge">{t(`roomMode_${room.mode}`)}</span>
         <span class="room-badge" data-state={status}>{t(`roomStatus_${status}`)}</span>
@@ -195,7 +195,7 @@ function SeatCard({ seat, snapshots, disabled, write }: Actions & { seat: RoomSe
     {isPromptOnly(tier) && <p class="room-banner" role="status">{t('roomPromptOnlyWarning')}</p>}
     <small class="muted">{node} / {adapter} · {workspace}</small>
     <div class="row wrap">
-      <code>{branch ?? t('roomNA')}</code>
+      {branch && <code>{branch}</code>}
       {seat.worktree_task_id && <button disabled={!canDiff} onClick={() => {
         if (!canDiff) return;
         // Commander gives a thread's workspace precedence over the selected checkout.
@@ -391,7 +391,6 @@ function MessageFeed({ detail, feed, older, paging, offline, hidden, disabled, w
           <span class="room-badge">{t(`roomMessage_${row.kind}`)}</span>
           <strong>{row.from_seat_id ? nickname(seats, row.from_seat_id) : t(row.kind === 'user' ? 'roomMessage_user' : 'roomMessage_system')}
             {' → '}{row.to_seat_id ? nickname(seats, row.to_seat_id) : t('roomEveryone')}</strong>
-          <small>#{row.id} · {t('roomLength', { count: row.char_len })}</small>
           {row.reply_to_msg_id != null && <small>{t('roomReply', { id: row.reply_to_msg_id })}</small>}
         </div>
         <p class="room-copy" dir="auto">{row.body}</p>
@@ -626,10 +625,7 @@ export default function RoomView() {
 
   return <section class="room-ui room-layout" aria-label={t('rooms')}>
     <aside class="panel stack">
-      <div class="row wrap spread">
-        <h1>{t('rooms')}</h1>
-        <button disabled={offline || busy || !canRead} onClick={reload}>{t('roomRefresh')}</button>
-      </div>
+      <h1>{t('rooms')}</h1>
       <div class="row wrap" role="group" aria-label={t('status')}>
         {roomFilters.map(filter => <button key={filter} disabled={offline || busy || !canRead} aria-pressed={filter === status}
           onClick={() => {
