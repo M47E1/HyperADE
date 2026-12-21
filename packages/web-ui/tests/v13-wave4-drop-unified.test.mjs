@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { h, render } from 'preact';
@@ -262,6 +263,42 @@ test('window Ctrl+V paste routes files to enqueue, text to inline compose with f
   assert.equal(textareaNode().props.value, 'secret-snippet-review-first');
   assert.equal(focused, 1);
   assert.deepEqual(calls.sendClip, []);
+
+  // 4. Open <dialog open> modal -> paste is completely ignored (no silent upload or focus steal)
+  document.querySelector = sel => (sel === 'dialog[open]' ? {} : null);
+  prevented = false;
+  act(() => {
+    const ev = Object.assign(new Event('paste'), {
+      clipboardData: { files: [shot], items: [], getData: () => 'modal-text' },
+      preventDefault() { prevented = true; },
+    });
+    window.dispatchEvent(ev);
+  });
+  assert.equal(prevented, false);
+  assert.equal(calls.enqueue.length, 1);
+  assert.equal(textareaNode().props.value, 'secret-snippet-review-first');
+  assert.equal(focused, 1);
+  document.querySelector = () => null;
+
+  // 5. Clipboard has files but receiver is offline (!canSend) -> surfaces pickReceiver error and does NOT fall back to text/plain
+  assert.deepEqual(
+    resolveUnifiedPaste({ files: [shot], items: [], getData: () => 'screenshot.png' }, null, null, { disabled: false, canSend: false }),
+    { kind: 'error', key: 'pickReceiver' },
+  );
+  state.nodes[0].online = false;
+  show();
+  prevented = false;
+  act(() => {
+    const ev = Object.assign(new Event('paste'), {
+      clipboardData: { files: [shot], items: [], getData: type => type === 'text/plain' ? 'screenshot.png' : '' },
+      preventDefault() { prevented = true; },
+    });
+    window.dispatchEvent(ev);
+  });
+  assert.equal(prevented, true);
+  assert.equal(calls.enqueue.length, 1);
+  assert.equal(textareaNode().props.value, 'secret-snippet-review-first');
+  assert.ok(text(show()).includes(t('pickReceiver')));
 });
 
 test('dropping plain text into unified drop zone populates inline compose and focuses without nothingFound error', async () => {
@@ -403,4 +440,21 @@ test('right record stream unifies files and clips with zero drawer, zero empty f
   assert.ok(props(show(), 'div').some(p => p.class === 'drop-inline-compose'));
   assert.equal(props(show(), 'ul').filter(p => p.class === 'transfer-files').length, 1);
   assert.equal(props(show(), 'pre')[0].children, 'mobile quick text');
+
+  // Keyboard Enter/Space expand on clip row marks item as read via toggleClipExpand
+  assert.equal(props(show(), 'li').find(p => typeof p.class === 'string' && p.class.includes('drop-clip-row'))['data-unread'], true);
+  act(() => {
+    props(show(), 'pre')[0].onKeyDown({ key: 'Enter', preventDefault() {} });
+  });
+  const expandedMobileRow = props(show(), 'li').find(p => typeof p.class === 'string' && p.class.includes('drop-clip-row'));
+  assert.equal(expandedMobileRow['data-expanded'], true);
+  assert.equal(expandedMobileRow['data-unread'], false);
+});
+
+test('ops.css .drop-inline-err uses global semantic error token var(--bad) instead of var(--out)', () => {
+  const css = readFileSync(new URL('../src/ops.css', import.meta.url), 'utf8');
+  const match = css.match(/\.drop-inline-err\s*\{[^}]*\}/);
+  assert.ok(match, 'expected .drop-inline-err rule in ops.css');
+  assert.match(match[0], /color:\s*var\(--bad\b/);
+  assert.doesNotMatch(match[0], /var\(--out\)/);
 });

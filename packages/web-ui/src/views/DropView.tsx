@@ -153,7 +153,8 @@ function isEditableElement(el: unknown): boolean {
 export type UnifiedPasteResult =
   | { kind: 'ignore' }
   | { kind: 'files'; files: File[] }
-  | { kind: 'text'; text: string };
+  | { kind: 'text'; text: string }
+  | { kind: 'error'; key: Key };
 
 export function resolveUnifiedPaste(
   clipboardData: Pick<DataTransfer, 'files' | 'items' | 'getData'> | null | undefined,
@@ -170,7 +171,7 @@ export function resolveUnifiedPaste(
       .map(item => item.getAsFile?.())
       .filter((file): file is File => Boolean(file));
   }
-  if (files.length > 0 && canSend) return { kind: 'files', files };
+  if (files.length > 0) return canSend ? { kind: 'files', files } : { kind: 'error', key: 'pickReceiver' };
   const text = clipboardData.getData?.('text/plain') ?? '';
   if (text.trim()) return { kind: 'text', text };
   return { kind: 'ignore' };
@@ -480,12 +481,13 @@ export default function DropView() {
     if (clipText && el.scrollHeight > 0) el.style.height = `${Math.min(el.scrollHeight, 78)}px`;
   }, [clipText]);
 
-  const pasteStateRef = useRef({ disabled, canSend, add });
-  pasteStateRef.current = { disabled, canSend, add };
+  const pasteStateRef = useRef({ disabled, canSend, clipBusy, add });
+  pasteStateRef.current = { disabled, canSend, clipBusy, add };
   useEffect(() => {
     const onPaste = (e: Event) => {
+      if (typeof document !== 'undefined' && document.querySelector?.('dialog[open]')) return;
       const event = e as ClipboardEvent;
-      const { disabled: isDisabled, canSend: canUpload, add: enqueueFiles } = pasteStateRef.current;
+      const { disabled: isDisabled, canSend: canUpload, clipBusy: isClipBusy, add: enqueueFiles } = pasteStateRef.current;
       const result = resolveUnifiedPaste(
         event.clipboardData,
         typeof document !== 'undefined' ? document.activeElement : null,
@@ -496,7 +498,11 @@ export default function DropView() {
         event.preventDefault();
         setError('');
         try { enqueueFiles(result.files); } catch (err) { setError(errorText(err)); }
+      } else if (result.kind === 'error') {
+        event.preventDefault();
+        setError(t(result.key));
       } else if (result.kind === 'text') {
+        if (isClipBusy) return;
         event.preventDefault();
         setClipText(result.text);
         setClipError('');
@@ -586,9 +592,11 @@ export default function DropView() {
         return;
       }
       if (droppedText.trim()) {
-        setClipText(droppedText);
-        setClipError('');
-        clipInputRef.current?.focus();
+        if (!pasteStateRef.current.clipBusy) {
+          setClipText(droppedText);
+          setClipError('');
+          clipInputRef.current?.focus();
+        }
         return;
       }
       throw new Error(t('nothingFound'));
@@ -736,7 +744,7 @@ export default function DropView() {
               <div class="drop-clip-body">
                 <pre class="drop-clip-text" tabIndex={0} role="button" aria-expanded={expanded}
                   onClick={() => toggleClipExpand(item.id)}
-                  onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setExpandedClip(expanded ? null : item.id); } }}>{item.text}</pre>
+                  onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggleClipExpand(item.id); } }}>{item.text}</pre>
                 <small class="drop-clip-meta">
                   <span class="drop-clip-tag">{t('clipTag')}</span>
                   <time>{hhmm}</time>
@@ -947,7 +955,7 @@ export default function DropView() {
                 <div class="drop-clip-body">
                   <pre class="drop-clip-text" tabIndex={0} role="button" aria-expanded={expanded}
                     onClick={() => toggleClipExpand(item.id)}
-                    onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setExpandedClip(expanded ? null : item.id); } }}>{item.text}</pre>
+                    onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggleClipExpand(item.id); } }}>{item.text}</pre>
                   <div class="drop-clip-meta">
                     <span class="drop-clip-tag">{t('clipTag')}</span>
                     <time>{hhmm}</time>

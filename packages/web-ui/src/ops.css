@@ -3275,7 +3275,7 @@
   .drop-inline-err {
     margin: 0;
     font: 11.5px/1.4 var(--ui);
-    color: var(--out);
+    color: var(--bad, var(--accent-ink));
   }
 
   .job-bin,.log-box {
