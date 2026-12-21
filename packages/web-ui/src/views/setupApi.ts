@@ -26,6 +26,7 @@ export type HostNode = {
   enabled: boolean; running: boolean; tailscale_available: boolean; tailscale_ip: string | null; port: number;
   public_key: string | null; fingerprint: string | null; node_id: string | null; name: string | null;
   active_code?: { code: string; expires_in: number; challenge_id: string }; error?: string;
+  error_code?: string; error_port?: number;
   pending_challenge_id?: string; pair_receipt?: PairedPeer;
 };
 
@@ -70,7 +71,7 @@ export const changeAcp = (payload: ({ action: 'add'; args: string[] } & CustomAc
   post<SetupState & { mesh: MeshState }>('/api/setup/custom-acp', payload);
 export const changeExtDir = (action: 'add' | 'remove', path: string) =>
   post<SetupState>('/api/setup/ext-dirs', { action, path });
-export const readHostNode = (signal?: AbortSignal) => apiFetch<HostNode>('/api/mesh/host-node', { signal });
+export const readHostNode = (signal?: AbortSignal) => apiFetch<HostNode>('/api/mesh/host-node', { signal, cache: 'no-store' });
 export const changeHostNode = (action: 'enable' | 'code' | 'disable') =>
   post<HostNode>('/api/mesh/host-node/' + action, {});
 export const changeMobileAccess = (enabled: boolean) =>

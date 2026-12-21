@@ -1,5 +1,6 @@
 """Isolated onboarding tests; no Tailscale interface or production port is used."""
 
+import errno
 import json
 import os
 import tempfile
@@ -630,6 +631,76 @@ class SetupOnboardingTests(unittest.TestCase):
             mobile.server_close.assert_called_once()
             host.shutdown.assert_called_once()
             self.assertTrue(SetupStore(self.data).load()["mobile_tailscale"]["enabled"])
+
+    def test_host_bind_diagnostic_uses_actual_error_without_probing_or_issuing_code(self):
+        hub = self.hub()
+        for number, winerror, expected in (
+            (errno.EADDRINUSE, None, "host_port_in_use"),
+            (errno.EADDRNOTAVAIL, None, "host_address_unavailable"),
+            (errno.EACCES, None, "host_port_restricted"),
+            (errno.EPERM, None, "host_port_restricted"),
+            (errno.EINVAL, 10048, "host_port_in_use"),
+            (errno.EINVAL, 10049, "host_address_unavailable"),
+            (errno.EACCES, 10013, "host_port_restricted"),
+            (errno.EINVAL, None, "host_node_bind_failed"),
+            (None, None, "host_node_bind_failed"),
+        ):
+            exc = OSError(number, "private placeholder") if number else RuntimeError("private placeholder")
+            if winerror:
+                exc.winerror = winerror
+            with self.subTest(number=number, winerror=winerror), \
+                    patch("hyperade_node_agent.NodeServer", side_effect=exc) as bind, \
+                    patch.object(hub, "_save_setup") as save, \
+                    patch.object(hub.local.app, "issue_pairing_code") as issue:
+                with self.assertRaises(AdapterError) as error:
+                    hub.host_node_action("enable", {"port": 19090})
+                self.assertEqual(error.exception.code, expected)
+                for _ in range(2):
+                    state = hub.host_node_state()
+                    self.assertEqual((state["error_code"], state["error_port"]), (expected, 19090))
+                    self.assertEqual(state["error"], error.exception.message)
+                    self.assertNotIn("private placeholder", state["error"])
+                    self.assertFalse(state["enabled"] or state["running"])
+                    self.assertNotIn("active_code", state)
+                bind.assert_called_once_with(hub.local.app, IP, 19090, owns_app=False)
+                save.assert_not_called()
+                issue.assert_not_called()
+
+    def test_host_retry_preserves_configured_port_and_get_does_not_rotate_code(self):
+        SetupStore(self.data).save({"host_node": {"enabled": True, "port": 19090}})
+        with patch("hyperade_node_agent.NodeServer", side_effect=OSError(errno.EADDRINUSE, "busy")) as bind:
+            hub = self.hub()
+            self.assertEqual(hub.host_node_state()["error_code"], "host_port_in_use")
+            self.assertEqual(hub._mutual_host(IP), (None, False))
+            self.assertEqual(hub.host_node_state()["error_port"], 19090)
+            self.assertEqual(bind.call_count, 2)
+        with patch("hyperade_node_agent.NodeServer") as node, \
+                patch("hyperade_hub_gateway.onboarding.start_listener", side_effect=lambda server: server):
+            node.return_value.server_address = IP, 19090
+            node.return_value.app = hub.local.app
+            for bad in ([], None, {"port": 1}, {"port": True}, {"extra": 1}):
+                with self.assertRaises(ValueError):
+                    hub.host_node_action("enable", bad)
+            first = hub.host_node_action("enable", {})
+            for _ in range(2):
+                state = hub.host_node_state()
+                self.assertTrue(state["running"] and state["enabled"])
+                self.assertEqual(state["active_code"]["challenge_id"], first["active_code"]["challenge_id"])
+                self.assertFalse({"error", "error_code", "error_port"} & state.keys())
+            node.assert_called_once_with(hub.local.app, IP, 19090, owns_app=False)
+            hub.host_node_action("disable", {})
+            self.assertNotIn("active_code", hub.host_node_state())
+
+    def test_host_offline_is_not_a_port_conflict(self):
+        hub = self.hub()
+        hub.discover.return_value = {"self": {"online": False, "tailscale_ip": IP}, "peers": []}
+        with patch("hyperade_node_agent.NodeServer") as bind:
+            with self.assertRaises(AdapterError) as error:
+                hub.host_node_action("enable", {})
+            self.assertEqual(error.exception.code, "tailscale_unavailable")
+            self.assertFalse(hub.host_node_state()["tailscale_available"])
+            self.assertEqual(hub.host_node_state()["error_code"], "tailscale_unavailable")
+            bind.assert_not_called()
 
     def test_restore_fail_soft_when_offline_or_port_busy(self):
         SetupStore(self.data).save({"host_node": {"enabled": True}, "mobile_tailscale": {"enabled": True}})

@@ -86,6 +86,8 @@ export default {
   "minutesLeft": "剩余 {m}m",
   "underMinute": "剩余 <1m",
   "windows": "窗口控制",
+  "reloadWindow": "刷新窗口",
+  "reloadWindowConfirm": "刷新当前页面？未保存的输入和当前会话选择可能丢失。刷新不会重启服务。",
   "minimize": "最小化",
   "minimizeWindow": "最小化窗口",
   "maximize": "最大化或还原",

@@ -67,8 +67,8 @@ const deps = {
 const { default: Drawer } = await import(await moduleUrl('views/MadeArtifactsDrawer.tsx', deps));
 const { default: Automations, RuleEditor } = await import(await moduleUrl('views/AutomationsView.tsx', deps,
   src => src.replace("import './room.css';", '') + '\nexport { RuleEditor };'));
-const { default: PairModal, LanSecurityPanel } = await import(await moduleUrl('views/PairModal.tsx', deps,
-  src => src.replace("import './pair.css';", '') + '\nexport { LanSecurityPanel };'));
+const { default: PairModal, LanSecurityPanel, HostNodePanel, networkLabel } = await import(await moduleUrl('views/PairModal.tsx', deps,
+  src => src.replace("import './pair.css';", '') + '\nexport { LanSecurityPanel, HostNodePanel, networkLabel };'));
 
 const nodes = v => Array.isArray(v) ? v.flatMap(nodes) : v?.props ? [v, ...nodes(v.props.children)] : [];
 const props = (tree, type) => nodes(tree).filter(n => n.type === type).map(n => n.props);
@@ -401,6 +401,160 @@ test('LAN API reads uncached and sends partial PUTs without the read-only capabi
   assert.deepEqual(calls.map(r => [r.url, r.method, r.body]), [
     [lanPath, 'GET', undefined], [lanPath, 'PUT', { require_encryption: false }], [lanPath, 'PUT', { lan_pair_cidrs: [] }],
   ]);
+});
+
+const hostPath = '/api/mesh/host-node';
+const inactive = { enabled: false, running: false, tailscale_available: true, port: 19123 };
+const live = { ...inactive, enabled: true, running: true,
+  active_code: { code: 'fixture', challenge_id: 'current', expires_in: 5 } };
+
+function hostFixture(ctx, respond) {
+  const old = globalThis.window, timers = new Set(), prompts = [];
+  globalThis.window = {
+    setTimeout(fn) { timers.add(fn); return fn; }, clearTimeout: fn => timers.delete(fn),
+    setInterval() {}, clearInterval() {},
+    confirm(msg) { prompts.push(msg); return false; },
+  };
+  const view = mount(ctx, () => HostNodePanel({ close() {}, setWorking() {} }));
+  ctx.after(() => { globalThis.window = old; });
+  const calls = mockApi(ctx, respond);
+  function poll() {
+    assert.equal(timers.size, 1);
+    const [fn] = timers;
+    timers.delete(fn); fn();
+  }
+  return { view, calls, poll, prompts };
+}
+
+test('host read is passive, deduplicates offline errors, and preserves the last bind diagnosis after polling', async ctx => {
+  let status = { ...inactive, tailscale_available: false, error_code: 'tailscale_unavailable', error: 'old detail' };
+  const { view, calls, poll } = hostFixture(ctx, (url, init) =>
+    init.method === 'POST' ? failure('host_port_in_use', 503) : status);
+  assert.ok(button(view(), 'hostRefresh').disabled);
+  await setImmediate();
+  assert.equal(props(view(), 'notice').length, 1);
+  assert.ok(text(view()).includes(t('noTailscale')));
+  assert.ok(button(view(), 'allowPair').disabled);
+  button(view(), 'allowPair').onClick();
+  assert.equal(calls.length, 1);
+  status = { ...status, tailscale_available: true };
+  button(view(), 'hostRefresh').onClick();
+  view(); await setImmediate();
+  assert.equal(props(view(), 'notice').length, 0);
+  assert.equal(button(view(), 'allowPair').disabled, false);
+  button(view(), 'allowPair').onClick();
+  await setImmediate();
+  const detail = t('hostPortInUse', { port: 19123 });
+  assert.ok(text(view()).includes(detail));
+  status = { ...inactive, error: 'old detail', error_code: 'host_port_in_use', error_port: 19123 };
+  poll(); await setImmediate();
+  assert.equal(props(view(), 'notice').length, 1);
+  assert.ok(text(view()).includes(t('hostLastFailure', { reason: detail })));
+  assert.ok(!text(view()).includes('old detail'));
+  assert.deepEqual(calls.map(r => [r.url, r.method]), [
+    [hostPath, 'GET'], [hostPath, 'GET'], [hostPath + '/enable', 'POST'], [hostPath, 'GET'],
+  ]);
+  assert.ok(calls.filter(r => r.method === 'GET').every(r => r.cache === 'no-store'));
+});
+
+test('manual read supersedes a late poll, retains the challenge deadline and cannot rotate or stop it', async ctx => {
+  let now = 10000, count = 0, late;
+  ctx.mock.method(Date, 'now', () => now);
+  const { view, poll, calls, prompts } = hostFixture(ctx, () => {
+    count++;
+    if (count === 2) return new Promise(resolve => { late = resolve; });
+    return count === 1 ? live : { ...live, active_code: { ...live.active_code, expires_in: 59 } };
+  });
+  view(); await setImmediate();
+  assert.ok(text(view()).includes(t('remaining', { seconds: 5 })));
+  poll();
+  now += 3000;
+  button(view(), 'hostRefresh').onClick();
+  view(); await setImmediate();
+  assert.ok(calls[1].signal.aborted);
+  late(inactive);
+  await setImmediate();
+  assert.ok(text(view()).includes(t('remaining', { seconds: 2 })));
+  assert.ok(text(view()).includes(t('hostRunning', { port: 19123 })));
+  button(view(), 'refreshCode').onClick();
+  button(view(), 'disablePair').onClick();
+  assert.deepEqual(prompts, [t('hostNewCodeConfirm'), t('hostStopConfirm')]);
+  assert.deepEqual(calls.map(r => r.method), ['GET', 'GET', 'GET']);
+});
+
+test('a failed read hides the old code, blocks writes, and recovers without extending the deadline', async ctx => {
+  let status = live, now = 10000;
+  ctx.mock.method(Date, 'now', () => now);
+  const { view, poll, calls } = hostFixture(ctx, () => status);
+  view(); await setImmediate();
+  assert.ok(text(view()).includes('fixture'));
+  for (const unreadable of [failure('unavailable', 503), {}]) {
+    status = unreadable;
+    poll(); await setImmediate();
+    const tree = view();
+    assert.ok(text(tree).includes(t('hostReadFailed')));
+    assert.ok(!text(tree).includes('fixture'));
+    assert.ok(!text(tree).includes(t('hostRunning', { port: 19123 })));
+    assert.ok(button(tree, 'allowPair').disabled);
+    button(tree, 'allowPair').onClick();
+    assert.equal(button(tree, 'refreshCode'), undefined);
+    assert.equal(button(tree, 'disablePair'), undefined);
+  }
+  now += 3000;
+  status = live;
+  button(view(), 'hostRefresh').onClick();
+  view(); await setImmediate();
+  assert.equal(props(view(), 'notice').length, 0);
+  assert.ok(text(view()).includes(t('remaining', { seconds: 2 })));
+  assert.deepEqual(calls.map(r => r.method), ['GET', 'GET', 'GET', 'GET']);
+});
+
+test('a stalled host read is aborted and a later receipt still matches the attempt', async ctx => {
+  let step = 0;
+  const { view, poll, calls } = hostFixture(ctx, (_, { signal }) => {
+    if (++step === 1) return live;
+    if (step === 2) return new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason)));
+    return { ...inactive, pair_receipt: { name: 'Test peer', challenge_id: 'current' } };
+  });
+  view(); await setImmediate();
+  poll(); poll(); await setImmediate();
+  assert.ok(calls[1].signal.aborted);
+  assert.ok(text(view()).includes(t('hostReadFailed')));
+  assert.equal(button(view(), 'hostRefresh').disabled, false);
+  poll(); await setImmediate();
+  assert.ok(text(view()).includes(t('pairedWith', { name: 'Test peer' })));
+  assert.ok(calls.every(r => r.method === 'GET'));
+});
+
+test('a confirmed replacement runs once, ignores a stale poll and hides the old code on failure', async ctx => {
+  let late;
+  const { view, calls, poll } = hostFixture(ctx, (_, init) => {
+    if (init.method === 'POST') return failure('host_node_not_running', 409);
+    return calls.length === 1 ? live : new Promise(resolve => { late = resolve; });
+  });
+  const confirms = [];
+  window.confirm = msg => { confirms.push(msg); return true; };
+  view(); await setImmediate();
+  poll();
+  const replace = button(view(), 'refreshCode').onClick;
+  replace(); replace();
+  await setImmediate();
+  late(live); await setImmediate();
+  assert.deepEqual(confirms, [t('hostNewCodeConfirm')]);
+  assert.deepEqual(calls.map(r => r.url), [hostPath, hostPath, hostPath + '/code']);
+  assert.ok(text(view()).includes(t('hostNotRunning')));
+  assert.ok(!text(view()).includes('fixture'));
+});
+
+test('discovery names only annotate one exact paired endpoint and never replace the node name', () => {
+  const node = { id: 'peer', name: 'Local node', tailscale_ip: '100.64.0.3', port: 18090 };
+  const row = { node_id: node.id, hostname: 'Test device', tailscale_ip: node.tailscale_ip, paired: true };
+  assert.equal(networkLabel(node, { peers: [row] }), row.hostname);
+  for (const peers of [[row, row], [{ ...row, paired: false }], [{ ...row, node_id: 'other' }],
+    [{ ...row, port: 19999 }], [{ ...row, tailscale_ip: '100.64.0.4' }], [{ ...row, hostname: node.name }]]) {
+    assert.equal(networkLabel(node, { peers }), '');
+  }
+  assert.equal(node.name, 'Local node');
 });
 
 test('only the live local PairModal mounts the LAN panel and a stale handler cannot write', async ctx => {

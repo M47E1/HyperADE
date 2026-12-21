@@ -1,5 +1,6 @@
 """Loopback owner setup and the lifetime of optional private listeners."""
 
+import errno
 import os
 from contextlib import contextmanager, suppress
 from hashlib import sha256
@@ -22,6 +23,27 @@ from .cloudflare_tunnel import CloudflareTunnel, validate_token
 from .extensions import reload_registries, trusted_ext_path
 from .local import EmbeddedNode
 from .setup import CLOUDFLARE_DEFAULTS, SetupStore, ext_path, merge_dirs, validate_cloudflare, validate_setup
+
+
+def _host_bind_failure(exc, port):
+    # Classify the actual bind, not a second probe. Winsock may report access
+    # denied for an exclusive or reserved port; that does not identify its owner.
+    number = getattr(exc, "winerror", None) or getattr(exc, "errno", None)
+    if number in (errno.EADDRINUSE, 10048):
+        return AdapterError(503, "host_port_in_use",
+                            f"本机被控端口 {port} 已被占用。请检查是否同时运行了独立节点或另一份桌面端，确认空闲后再重试。")
+    if number in (errno.EADDRNOTAVAIL, 10049):
+        return AdapterError(503, "host_address_unavailable",
+                            "本机无法绑定当前 Tailscale 地址。请确认本机已连接 Tailscale，再刷新监听状态。")
+    if number in (errno.EACCES, errno.EPERM, 10013):
+        return AdapterError(503, "host_port_restricted",
+                            f"系统拒绝监听本机端口 {port}。请检查端口是否被独占或保留。")
+    return AdapterError(503, "host_node_bind_failed",
+                        f"无法启动本机被控监听（端口 {port}）。请检查本机 Tailscale 和监听服务后重试。")
+
+
+def _host_diagnostic(exc, port):
+    return {"error": exc.message, "error_code": exc.code, "error_port": port}
 
 
 class SetupOnboarding:
@@ -348,8 +370,8 @@ class SetupOnboarding:
         from hyperade_node_agent import NodeServer
         try:
             self._host_server = start_listener(NodeServer(self.local.app, ip, port, owns_app=False))
-        except (OSError, RuntimeError):
-            raise AdapterError(503, "host_node_bind_failed", "无法启动被控监听：Tailscale 地址不可用或端口已占用。") from None
+        except (OSError, RuntimeError) as exc:
+            raise _host_bind_failure(exc, port) from None
         if self._is_closing():
             self._stop_host()
             raise AdapterError(503, "hub_closing", "Hub is shutting down")
@@ -370,7 +392,7 @@ class SetupOnboarding:
         try:
             self._start_host(ip, self._setup["host_node"]["port"])
         except AdapterError as exc:
-            self._host_error = exc.message
+            self._host_error = _host_diagnostic(exc, self._setup["host_node"]["port"])
             return None, False
         self._host_error = None
         return self._host_server, True
@@ -390,15 +412,17 @@ class SetupOnboarding:
                     **({"active_code": asdict(code)} if code else {}),
                     **({"pending_challenge_id": pending} if pending else {}),
                     **({"pair_receipt": receipt} if receipt else {}),
-                    **({"error": self._host_error or self._setup_error} if self._host_error or self._setup_error else {})}
+                    **(self._host_error or ({"error": self._setup_error} if self._setup_error else {}))}
 
     def host_node_action(self, action, payload):
         with self._setup_lock, self.pair_lock:
             self._live_setup(write=action != "code")
             if action == "enable":
-                port = validate_setup({"host_node": payload})["host_node"]["port"]
-                if payload.keys() - {"port"}:
+                if not isinstance(payload, dict) or payload.keys() - {"port"}:
                     raise ValueError("Expected optional host port")
+                # An empty retry must not silently switch a configured listener back to 18090.
+                requested = payload or {"port": self._setup["host_node"]["port"]}
+                port = validate_setup({"host_node": requested})["host_node"]["port"]
                 ip = self._tail_ip()
                 existing = self._host_server
                 try:
@@ -407,7 +431,7 @@ class SetupOnboarding:
                 except AdapterError as exc:
                     if existing is None:
                         self._stop_host()
-                    self._host_error = exc.message
+                    self._host_error = _host_diagnostic(exc, port)
                     raise
                 self._host_error = None
                 self._host_revision += 1
@@ -431,7 +455,7 @@ class SetupOnboarding:
                 try:
                     self._start_host(self._tail_ip(), self._setup["host_node"]["port"])
                 except AdapterError as exc:
-                    self._host_error = exc.message
+                    self._host_error = _host_diagnostic(exc, self._setup["host_node"]["port"])
                 else:
                     self._host_error = None
 

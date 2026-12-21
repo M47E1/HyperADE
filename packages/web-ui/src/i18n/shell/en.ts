@@ -86,6 +86,8 @@ export default {
   "minutesLeft": "{m}m left",
   "underMinute": "<1m left",
   "windows": "Window controls",
+  "reloadWindow": "Refresh window",
+  "reloadWindowConfirm": "Reload this page? Unsaved input and your thread selection may be lost. Services will not restart.",
   "minimize": "Minimize",
   "minimizeWindow": "Minimize window",
   "maximize": "Maximize or restore",

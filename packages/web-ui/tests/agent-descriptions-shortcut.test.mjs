@@ -57,7 +57,7 @@ test('Description editor renders fallback, saves one key live and clears that ke
 test('native shortcut sends only the fixed bridge message; browser exposes no action', async t => {
   const previous = globalThis.window;
   t.after(() => { globalThis.window = previous; });
-  const icons = dataModule('export const Minus = null, Square = null, X = null');
+  const icons = await moduleUrl('icons.tsx', { 'preact/jsx-runtime': jsx });
   globalThis.window = {};
   const source = await moduleUrl('native.tsx', { './icons': icons, 'preact/jsx-runtime': jsx });
   const browser = await import(source);

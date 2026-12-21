@@ -6,7 +6,7 @@ import { errorText, writeTheme } from './api';
 import { ExtensionHost, extensionSlots } from './extensions';
 import { Emblem } from './hud';
 import { lazy, lazyView, useMedia } from './kit';
-import { native, titleMouse, WindowControls, post } from './native';
+import { native, titleMouse, WindowControls, post, reloadWindow } from './native';
 import { Activity, ChatIcon, CmdIcon, Send, TopoIcon } from './icons';
 import { connectEvents, getState, jumpToApproval, mutateTheme, refreshExtensions, refreshMesh, refreshTheme,
   selectCommander, syncTab, useStore, waitingElsewhere } from './state';
@@ -202,7 +202,8 @@ export default function App() {
       const key = modifier && !event.shiftKey && event.key.toLowerCase();
       if ((event.key === 'F5' || key === 'r') && native) {
         event.preventDefault();
-        return location.reload();
+        if (!event.repeat) reloadWindow();
+        return;
       }
       const settingsShortcut = modifier && event.key === ',';
       const modal = document.querySelector('dialog[open]');

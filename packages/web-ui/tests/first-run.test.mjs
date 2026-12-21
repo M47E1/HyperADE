@@ -462,6 +462,33 @@ function pairFixture(ctx, read) {
 
 const receipt = { paired: true, transport: 'lan', peer: { id: 'desk', tailscale_ip: '10.1.1.1', port: 18090 } };
 
+test('the requested direction is explicit, double submission is ignored, and a failed request can retry', async ctx => {
+  locationFor(ctx);
+  const { props, render, fixture } = pairFixture(ctx, async () => ({ nodes: [] }));
+  const confirm = () => render().find(n => n.props.type === 'submit').props.children;
+  assert.equal(confirm(), i18n.t('confirmPair'));
+  Object.assign(props, { localSetup: true, peer: { name: 'peer', ip: '100.64.0.2', port: 18090 } });
+  assert.equal(confirm(), i18n.t('confirmMutualPair'));
+  const requests = [];
+  ctx.mock.method(globalThis, 'fetch', async (_, init) => {
+    requests.push(JSON.parse(init.body).mutual);
+    return Response.json({ error: 'fixture' }, { status: 409 });
+  });
+  const send = () => {
+    const form = render().find(n => n.type === 'form').props;
+    form.onSubmit({ preventDefault() {} });
+    form.onSubmit({ preventDefault() {} });
+  };
+  send(); await setImmediate();
+  assert.deepEqual(requests, [true]);
+  render().find(n => n.props.type === 'checkbox').props.onChange({ currentTarget: { checked: false } });
+  assert.equal(confirm(), i18n.t('confirmPair'));
+  send(); await setImmediate();
+  assert.deepEqual(requests, [true, false]);
+  assert.equal(fixture.end.mock.callCount(), 2);
+  assert.equal(props.success.mock.callCount(), 0);
+});
+
 test('LAN submit is gated; saving does not announce success until a refresh confirms the same node', async ctx => {
   locationFor(ctx);
   let resolveMesh;

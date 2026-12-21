@@ -25,6 +25,15 @@ function discoveredPeer(peer: DiscoveredPeer) {
 
 type PairTarget = ReturnType<typeof discoveredPeer>;
 
+// A discovery name is a hint, never a pairing identity or a routing key.
+function networkLabel(peer: MeshNode, discovery?: Discovery) {
+  const matches = discovery?.peers.map(discoveredPeer).filter(row =>
+    row.paired && row.id === peer.id && row.ip === peer.tailscale_ip && row.port === peer.port);
+  if (matches?.length !== 1) return '';
+  const { name, ip } = matches[0];
+  return name !== peer.name && name !== ip ? name : '';
+}
+
 // This only selects guidance. The Hub still authorizes the exact LAN CIDR.
 function isLanPeer(ip: string) {
   if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(ip)) {
@@ -133,6 +142,8 @@ function PairDialog({ peer, close, success, localSetup, discovery }: {
 
   async function submit() {
     if (!/^[0-9]{6}$/.test(code) || busy || blocked || receipt) return;
+    // Both Enter and a click can reach the same render before busy is committed.
+    if (checking.current && !checking.current.signal.aborted) return;
     const controller = checking.current = new AbortController();
     setBusy(true);
     setError('');
@@ -145,7 +156,13 @@ function PairDialog({ peer, close, success, localSetup, discovery }: {
       setCode('');
       setReceipt(result);
       void checkConnection(result);
-    } catch (err) { if (active(controller)) { setError(pairError(err)); setBusy(false); } }
+    } catch (err) {
+      if (active(controller)) {
+        checking.current = undefined;
+        setError(pairError(err));
+        setBusy(false);
+      }
+    }
     finally { end?.(); }
   }
   if (receipt) return <Modal title={t('pairNode')} close={close}>
@@ -177,13 +194,29 @@ function PairDialog({ peer, close, success, localSetup, discovery }: {
       {localSetup && <label class="row"><input type="checkbox" checked={mutual} disabled={busy}
         onChange={event => setMutual(event.currentTarget.checked)}/>{t('mutual')}</label>}
       {error && <Notice error>{error}</Notice>}
-      <button type="submit" class="primary" disabled={busy || blocked || code.length !== 6}>{busy ? t('pairing') : t('confirmPair')}</button>
+      <button type="submit" class="primary" disabled={busy || blocked || code.length !== 6}>
+        {busy ? t('pairing') : t(localSetup && mutual ? 'confirmMutualPair' : 'confirmPair')}
+      </button>
     </form>
   </Modal>;
 }
 
+function hostFailure(error: unknown, port: number, fallback?: string) {
+  switch (error instanceof ApiError ? error.code : error) {
+    case 'host_port_in_use': return t('hostPortInUse', { port });
+    case 'host_address_unavailable': return t('hostAddressUnavailable');
+    case 'host_port_restricted': return t('hostPortRestricted', { port });
+    case 'host_node_bind_failed': return t('hostBindFailed', { port });
+    case 'host_node_already_running': return t('hostAlreadyRunning');
+    case 'host_node_not_running': return t('hostNotRunning');
+    case 'tailscale_unavailable': return t('noTailscale');
+    default: return pairError(fallback || error);
+  }
+}
+
 function HostNodePanel({ setWorking, close }: { setWorking: (value: boolean) => void; close: () => void }) {
   const [host, setHost] = useState<HostNode>();
+  const [refresh, setRefresh] = useState(0);
   const [busy, setBusy] = useState(true);
   const [error, setError] = useState('');
   const [deadline, setDeadline] = useState(0);
@@ -204,25 +237,32 @@ function HostNodePanel({ setWorking, close }: { setWorking: (value: boolean) => 
 
   useEffect(() => {
     if (paired) return;
-    const abort = new AbortController();
-    let timer: number;
+    let disposed = false, timer: number, pending: AbortController | undefined;
     const read = async () => {
       const version = mutation.current;
+      const valid = () => !disposed && version === mutation.current;
       if (!updating.current) {
+        const controller = pending = new AbortController();
+        const timeout = window.setTimeout(() => controller.abort(), 8000);
         try {
-          const next = await readHostNode(abort.signal);
-          if (!abort.signal.aborted && version === mutation.current) show(next);
-        } catch (err) {
-          if (!abort.signal.aborted && version === mutation.current) setError(pairError(err));
+          const next = await readHostNode(controller.signal);
+          if (controller.signal.aborted || typeof next?.running !== 'boolean' ||
+              typeof next.tailscale_available !== 'boolean' || !Number.isInteger(next.port)) throw new Error();
+          if (valid()) show(next);
+        } catch {
+          // Keep the attempt/deadline for a matching receipt, never display a stale code or running state.
+          if (valid()) { setHost(undefined); setError(t('hostReadFailed')); }
         } finally {
-          if (!abort.signal.aborted && version === mutation.current) setBusy(false);
+          window.clearTimeout(timeout);
+          pending = undefined;
+          if (valid()) setBusy(false);
         }
       }
-      if (!abort.signal.aborted) timer = window.setTimeout(() => void read(), 2000);
+      if (!disposed) timer = window.setTimeout(() => void read(), 2000);
     };
     void read();
-    return () => { abort.abort(); window.clearTimeout(timer); };
-  }, [paired]);
+    return () => { disposed = true; pending?.abort(); window.clearTimeout(timer); };
+  }, [paired, refresh]);
 
   useEffect(() => {
     if (!paired) return;
@@ -256,14 +296,24 @@ function HostNodePanel({ setWorking, close }: { setWorking: (value: boolean) => 
     return () => window.clearInterval(timer);
   }, [deadline, paired]);
 
-  async function update(action: 'enable' | 'code' | 'disable') {
+  // A manual read replaces the old poll. Never renew a challenge or extend its deadline.
+  function refreshStatus() {
     if (busy || updating.current) return;
+    mutation.current++;
+    setBusy(true); setRefresh(n => n + 1);
+  }
+
+  async function update(action: 'enable' | 'code' | 'disable') {
+    if (busy || updating.current || !host) return;
+    if (action === 'enable' && (!host.tailscale_available || host.running)) return;
+    if (action === 'disable' && !window.confirm(t('hostStopConfirm'))) return;
+    if (action === 'code' && (seconds || host.pending_challenge_id) && !window.confirm(t('hostNewCodeConfirm'))) return;
     updating.current = true;
     mutation.current++;
     attempt.current = undefined;
     setBusy(true); setWorking(true); setError('');
     try { show(await changeHostNode(action)); }
-    catch (err) { setError(pairError(err)); }
+    catch (err) { setHost(undefined); setError(hostFailure(err, host.port)); }
     finally { updating.current = false; setBusy(false); setWorking(false); }
   }
 
@@ -272,12 +322,20 @@ function HostNodePanel({ setWorking, close }: { setWorking: (value: boolean) => 
     <p class="muted">{t('refreshPair')}</p>
   </div>;
 
+  const offline = host && !host.running && !host.tailscale_available;
+  const lastFailure = host?.error && host.error_code !== 'tailscale_unavailable'
+    ? hostFailure(host.error_code, host.error_port ?? host.port, host.error) : '';
+  const message = error || (offline ? t('noTailscale') : lastFailure && t('hostLastFailure', { reason: lastFailure }));
   return <div class="stack peer-row">
     <p>{t('pairingHint')}</p>
-    {error && <Notice error>{error}</Notice>}
-    {host?.error && !error && <Notice error>{pairError(host.error)}</Notice>}
-    {!busy && host && !host.tailscale_available && !host.running &&
-      <Notice>{t('noTailscale')}</Notice>}
+    <div class="row spread wrap">
+      <span role="status">{busy && !updating.current ? t('hostReading')
+        : host && t(host.running ? 'hostRunning' : 'hostStopped', { port: host.port })}</span>
+      <RefreshButton disabled={busy} onClick={refreshStatus} title={t('hostReadHint')}>
+        <RefreshCw size={14}/>{t('hostRefresh')}
+      </RefreshButton>
+    </div>
+    {message && <Notice error>{message}</Notice>}
     {host?.running && <>
       <p><strong>{host.name}</strong> · <code>{host.tailscale_ip}:{host.port}</code></p>
       <div class="panel stack host-code" data-expired={!seconds || !host.active_code}>
@@ -293,7 +351,8 @@ function HostNodePanel({ setWorking, close }: { setWorking: (value: boolean) => 
     <div class="row wrap">
       {host?.running ? (seconds > 0 || host.pending_challenge_id) &&
         <button type="button" disabled={busy} onClick={() => void update('code')}>{t('refreshCode')}</button>
-        : <button type="button" class="primary" disabled={busy || !host} onClick={() => void update('enable')}>{t('allowPair')}</button>}
+        : <button type="button" class="primary" disabled={busy || !host?.tailscale_available}
+            onClick={() => void update('enable')}>{t('allowPair')}</button>}
       {host && (host.running || host.enabled) &&
         <button type="button" disabled={busy} onClick={() => void update('disable')}>{t('disablePair')}</button>}
     </div>
@@ -494,10 +553,17 @@ export default function PairModal({ close, onNotice, onOpenColab }: {
       </div>
       {error && <Notice error>{error}</Notice>}
       {!scanning && !error && !nearby?.length && <p class="empty">{t('noPeers')}</p>}
-      {peers?.filter(peer => peer.id !== self).map(peer => <div class="peer-row row spread wrap" key={peer.id}>
-        <div class="row"><NodeIcon/><div><strong>{peer.name}</strong><br/><small>{t('paired')} {peer.tailscale_ip}</small></div></div>
-        <button type="button" onClick={() => { setRevokeError(''); setRevoke(peer); }}>{t('unpair')}</button>
-      </div>)}
+      {peers?.filter(peer => peer.id !== self).map(peer => {
+        const label = networkLabel(peer, discovery);
+        const ip = peer.tailscale_ip;
+        return <div class="peer-row row spread wrap" key={peer.id}>
+          <div class="row" style={{ minWidth: 0, overflowWrap: 'anywhere' }}><NodeIcon/><div>
+            <strong>{peer.name}</strong>{label && <small> · Tailscale: <bdi>{label}</bdi></small>}
+            <br/><small>{t('paired')} {ip?.includes(':') ? '[' + ip + ']' : ip}:{peer.port}</small>
+          </div></div>
+          <button type="button" onClick={() => { setRevokeError(''); setRevoke(peer); }}>{t('unpair')}</button>
+        </div>;
+      })}
       {nearby?.map(peer => <div class="peer-row row spread wrap" key={peer.key}>
         <div class="row"><NodeIcon/><div><strong>{peer.name}</strong><br/><small>{peer.ip} · {peer.online === false ? t('offline') : t('canConnect')}</small></div></div>
         <button type="button" disabled={peer.online === false} onClick={() => setTarget(peer)}>{t('inputCode')}</button>

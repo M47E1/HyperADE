@@ -308,9 +308,17 @@ test('lazy update and inbox fallbacks are app children, never header tools', asy
   }
 });
 
-test('only native unhandled F5 or Ctrl/Meta+R reload, even with a dialog, preserving the hash', async () => {
+test('native shortcuts use the guarded reload once and preserve the hash when confirmed', async ctx => {
+  const previous = { window: globalThis.window, location: globalThis.location };
+  ctx.after(() => Object.assign(globalThis, previous));
+  const calls = [];
+  let allow = true;
+  globalThis.window = { chrome: { webview: { postMessage: () => assert.fail('unexpected bridge call') } },
+    confirm(msg) { assert.equal(msg, i18n.t('reloadWindowConfirm')); calls.push('confirm'); return allow; } };
+  globalThis.location = { hash: '#settings/extensions', reload() { calls.push(this.hash); } };
+  const { reloadWindow } = await import(await moduleUrl('native.tsx', { ...jsx, './icons': hubImports['../icons'] }) + '#keys');
   const { press } = await import(await moduleUrl('App.tsx', {}, src => `
-    export function press(native, event, location) {
+    export function press(native, event, reloadWindow) {
       const document = { querySelector: () => ({}) };
       ${src.slice(src.indexOf('const onKeyDown ='), src.indexOf('if (addMenu) document.addEventListener'))}
       onKeyDown(event);
@@ -321,12 +329,48 @@ test('only native unhandled F5 or Ctrl/Meta+R reload, even with a dialog, preser
       ['F5', { defaultPrevented: true }], ['r', { ctrlKey: true, defaultPrevented: true }],
       ['r', {}], ['r', { ctrlKey: true, shiftKey: true }], ['r', { metaKey: true, altKey: true }],
     ]) {
-      const calls = [];
-      const location = { hash: '#settings/extensions', reload() { calls.push(this.hash); } };
-      press(native, { key, ...flags, preventDefault() { calls.push('prevent'); } }, location);
-      assert.deepEqual(calls, native && match ? ['prevent', '#settings/extensions'] : []);
+      calls.length = 0;
+      press(native, { key, ...flags, preventDefault() { calls.push('prevent'); } }, reloadWindow);
+      assert.deepEqual(calls, native && match ? ['prevent', 'confirm', '#settings/extensions'] : []);
     }
   }
+  calls.length = 0;
+  allow = false;
+  press(true, { key: 'F5', preventDefault() { calls.push('prevent'); } }, reloadWindow);
+  press(true, { key: 'F5', repeat: true, preventDefault() { calls.push('prevent'); } }, reloadWindow);
+  assert.deepEqual(calls, ['prevent', 'confirm', 'prevent']);
+});
+
+test('Refresh window is native only; cancel protects drafts and open dialogs without bridge messages', async ctx => {
+  const calls = [];
+  let dialog = false, allow = false;
+  const previous = { window: globalThis.window, document: globalThis.document, location: globalThis.location };
+  ctx.after(() => Object.assign(globalThis, previous));
+  globalThis.location = { hash: '#topology', reload() { calls.push(this.hash); } };
+  globalThis.document = { querySelector: selector => selector === 'dialog[open]' && dialog };
+  globalThis.window = { confirm(msg) { assert.equal(msg, i18n.t('reloadWindowConfirm')); calls.push('confirm'); return allow; } };
+  const source = await moduleUrl('native.tsx', { ...jsx, './icons': hubImports['../icons'] });
+  assert.equal((await import(source + '#web')).WindowControls(), null);
+  window.chrome = { webview: { postMessage: msg => calls.push('bridge:' + msg) } };
+  const native = await import(source + '#shell');
+  const controls = native.WindowControls().props.children;
+  assert.equal(controls.length, 4);
+  const button = controls[0].props;
+  assert.equal(button['aria-label'], i18n.t('reloadWindow'));
+  assert.match(button.title, /F5 .*Ctrl\+R/);
+  assert.equal(button.onClick, native.reloadWindow);
+  button.onClick();
+  dialog = true;
+  button.onClick();
+  dialog = false;
+  location.hash = '#commander';
+  button.onClick();
+  allow = true;
+  location.hash = '#settings/extensions';
+  button.onClick();
+  assert.deepEqual(calls, ['#topology', 'confirm', 'confirm', 'confirm', '#settings/extensions']);
+  for (const btn of controls.slice(1)) btn.props.onClick();
+  assert.deepEqual(calls.slice(-3), ['bridge:minimize', 'bridge:maximize', 'bridge:close']);
 });
 
 test('Ctrl+K uses exactly the shell pages in both locales, including read-only and denied rooms', async ctx => {
