@@ -5,6 +5,7 @@ import tempfile
 import unittest
 from contextlib import closing, nullcontext
 from email.message import Message
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 from time import monotonic, sleep
@@ -36,6 +37,18 @@ def fixture(root, name, *, backend=None, **values):
 
 
 class HubExtensionsTest(unittest.TestCase):
+    def test_denied_post_drains_small_body_before_reply_except_413(self):
+        body = b"x" * 16384
+        for status, consumed in ((403, len(body)), (413, 0)):
+            handler = Handler.__new__(Handler)
+            handler.command = "POST"
+            handler.headers = Message()
+            handler.headers["Content-Length"] = str(len(body))
+            handler.rfile = BytesIO(body)
+            handler._send = Mock(side_effect=lambda _: self.assertEqual(handler.rfile.tell(), consumed))
+            handler._deny(status, "forbidden" if status == 403 else "payload_too_large")
+            handler._send.assert_called_once()
+
     def test_default_no_scan_no_node_dependency_and_no_public_extensions(self):
         with (tempfile.TemporaryDirectory() as tmp,
               patch("hyperade_hub_gateway.local.import_module", side_effect=ModuleNotFoundError(

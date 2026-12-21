@@ -272,6 +272,9 @@ class Handler(BaseHTTPRequestHandler):
         return False
 
     def _deny(self, status, error):
+        if (status != 413 and not getattr(self, "_body_read", False)
+                and getattr(self, "command", "") in ("POST", "PUT", "PATCH", "DELETE")):
+            self._drain_reject()
         self.close_connection = True
         try:
             if status == 401 and error == "authentication_required" and self._html_navigation():
