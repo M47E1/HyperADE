@@ -60,7 +60,13 @@ function sourceEditor() {
   return editor;
 }
 
+// A single in-memory view, never the editor draft, DOM or pending work.
+let lastView;
+
 export function mount(_slot, container, api) {
+  let snapshot = lastView?.data;
+  let listTop = lastView?.listTop ?? 0;
+  let layout;
   let disposed = false;
   let loadSeq = 0;
   let renderSeq = 0;
@@ -88,6 +94,7 @@ export function mount(_slot, container, api) {
   head.append(titleWrap, actions);
 
   const editor = sourceEditor();
+  editor.open = lastView?.editorOpen ?? false;
   const readError = el("p", "hm-feed-errors", "Could not save read status. Please try again.");
   readError.hidden = true;
 
@@ -95,6 +102,7 @@ export function mount(_slot, container, api) {
   errBox.hidden = true;
   const empty = el("p", "hm-feed-empty", "Click Refresh to fetch configured feeds.");
   const list = el("div", "hm-feed-list");
+  list.addEventListener("scroll", () => { if (!layout) listTop = list.scrollTop; });
 
   root.append(head, editor, readError, errBox, empty, list);
   container.replaceChildren(root);
@@ -188,12 +196,16 @@ export function mount(_slot, container, api) {
   }
 
   function render(data) {
+    const top = layout ? listTop : list.scrollTop || 0;
+    const anchor = !layout && top > 0 && Array.from(list.children).find(row => row.offsetTop + row.offsetHeight > top);
+    const offset = anchor ? top - anchor.offsetTop : 0;
     renderSeq += 1;
     pendingBtns.clear();
     const configured = Boolean(data?.configured);
     const items = Array.isArray(data?.items) ? data.items : [];
     const errors = Array.isArray(data?.errors) ? data.errors : [];
-    if (!configured) editor.open = true;
+    if (!configured && snapshot?.configured !== false) editor.open = true;
+    snapshot = data;
     setUnread(data?.unread ?? 0);
 
     errBox.replaceChildren();
@@ -206,6 +218,7 @@ export function mount(_slot, container, api) {
     empty.hidden = items.length > 0 || !configured;
     for (const item of items) {
       const card = el("article", "hm-feed-item");
+      card.dataset.id = String(item.id);
       card.dataset.read = item.read ? "1" : "0";
 
       const top = el("div", "hm-feed-top");
@@ -236,6 +249,8 @@ export function mount(_slot, container, api) {
       card.append(foot);
       list.append(card);
     }
+    const match = anchor && Array.from(list.children).find(row => row.dataset.id === anchor.dataset.id);
+    list.scrollTop = match ? match.offsetTop + offset : top;
   }
 
   async function load(notify = false) {
@@ -282,8 +297,25 @@ export function mount(_slot, container, api) {
 
   readAllBtn.addEventListener("click", () => markRead({ all: true }));
 
+  if (snapshot) {
+    render(snapshot);
+    list.scrollTop = listTop;
+    // The host attaches the stylesheet at mount; the first layout may not scroll yet.
+    if (listTop && !list.scrollTop && typeof ResizeObserver !== "undefined") {
+      layout = new ResizeObserver(() => {
+        if (!list.clientHeight || getComputedStyle(list).overflowY === "visible") return;
+        layout.disconnect();
+        layout = null;
+        list.scrollTop = listTop;
+      });
+      layout.observe(list);
+    }
+  }
   void load();
   return () => {
+    layout?.disconnect();
+    if (!layout && list.clientHeight !== 0) listTop = list.scrollTop;
+    lastView = { data: snapshot, editorOpen: editor.open, listTop };
     disposed = true;
     mutEpoch += 1;
     latestMutId += 1;

@@ -1,5 +1,10 @@
 .hm-feed {
-  display: grid;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: auto;
+  width: 100%;
+  box-sizing: border-box;
   gap: 12px;
   padding: 16px;
   max-width: 920px;
@@ -125,7 +130,12 @@
 }
 
 .hm-feed-list {
+  position: relative;
+  overflow: auto;
+  max-height: 75dvh;
+  min-height: min(120px, 20dvh);
   display: grid;
+  align-content: start;
   gap: 10px;
 }
 
