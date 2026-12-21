@@ -219,7 +219,6 @@ export default function App() {
         openSettings();
       }
     };
-    // Legacy test-slice anchor: if (addMenu) document.addEventListener
     window.addEventListener('keydown', onKeyDown);
     return () => {
       window.removeEventListener('keydown', onKeyDown);

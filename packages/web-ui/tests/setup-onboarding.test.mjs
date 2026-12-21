@@ -228,8 +228,8 @@ test('new and legacy hash routes open the right settings section; first-run pers
   assert.match(app, /const OnboardingModal = lazy\(\(\) => withScope\('modals', import\('\.\/views\/OnboardingModal'\)\)\)/);
   assert.match(app, /canAdd && <>\s*\{!onboarded && <OnboardingModal/);
   assert.match(app, /\(event.ctrlKey \|\| event.metaKey\)[\s\S]+event.key === ','[\s\S]+openSettings\(\)/);
-  assert.match(app, /onAddPeripheral: openExtensionSetup[\s\S]+\[t\('addPlugin'\), setupActions.onAddPeripheral\]/);
-  assert.match(await source('views/ThemeView.tsx'), /section === 'general' && <>[^]*?canAdd && onReopenOnboarding && <button type="button" onClick=\{onReopenOnboarding\}>\{t\('reopenOnboarding'\)\}/);
+  assert.match(app, /onAddPeripheral: openExtensionSetup[\s\S]+<AddHubModal[\s\S]+onAddPeripheral=\{openExtensionSetup\}/);
+  assert.match(await source('views/ThemeView.tsx'), /section === 'general' && <>\s*\{renderCoreCard\(\)\}[\s\S]+data-setting-id="general"[\s\S]+canAdd && onReopenOnboarding && <button type="button" onClick=\{onReopenOnboarding\}>\{t\('reopenOnboarding'\)\}<\/button>/);
 });
 
 test('setup, host pairing and mobile toggles call the local API with the correct verbs and bodies', async t => {

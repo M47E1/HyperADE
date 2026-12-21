@@ -226,9 +226,9 @@ test('first-run actions return to the same step, pause on settings navigation an
     const OnboardingModal = 'tour', AddComputeModal = 'compute', PairModal = 'pair', ColabModal = 'colab';
     export function render(useState, useEffect, window, localSetup, inbox, document) {
       const tab = tabFromHash(location.hash), ready = true, demo = false, switching = false;
-      const setAddMenu = () => {}, themeBusy = false, chooseTheme = () => {};
+      const themeBusy = false, chooseTheme = () => {};
       ${src.slice(src.indexOf('const [dialog, setDialog]'), src.indexOf('const preset ='))}
-      ${src.slice(src.indexOf('const onKeyDown ='), src.indexOf('if (addMenu) document.addEventListener'))}
+      ${src.slice(src.indexOf('const onKeyDown ='), src.indexOf("window.addEventListener('keydown', onKeyDown)"))}
       return { setupActions, openSettings, onKeyDown, tree: <>
         ${src.slice(src.indexOf('{canAdd && !onboarded'), src.indexOf('{waiting &&'))}
         ${src.slice(src.indexOf('{canAdd && <>'), src.lastIndexOf('</div>;'))}

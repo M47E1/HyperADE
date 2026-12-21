@@ -70,10 +70,10 @@ test('QA-003/006/049/051 desktop shell locks chrome, wraps navigation and gives 
 test('QA-004 Ctrl+, returns to general and resets scroll even on repeated shortcuts', async () => {
   const { press } = await import(await moduleUrl('App.tsx', {}, src => `
     export function press(location, window) {
-      const setAddMenu = pauseOnboarding, document = {querySelector: () => null};
+      const document = {querySelector: () => null};
       function pauseOnboarding() {}
       ${src.slice(src.indexOf('const openSettings ='), src.indexOf('const openExtensionSetup ='))}
-      ${src.slice(src.indexOf('const onKeyDown ='), src.indexOf('if (addMenu) document.addEventListener'))}
+      ${src.slice(src.indexOf('const onKeyDown ='), src.indexOf("window.addEventListener('keydown', onKeyDown)"))}
       onKeyDown({ ctrlKey: true, key: ',', preventDefault() {} });
     }`));
   const { mount } = await import(await moduleUrl('views/ThemeView.tsx', {}, src => `
