@@ -53,8 +53,12 @@ export function parseVerifyArgv(raw: string): string[] | null {
 
 export function formatUsageCapsule(summary: ThreadUsageSummary) {
   const count = (n: number) => n < 1000 ? n : Math.round(n / 100) / 10 + 'k';
-  const tokens = summary.has_tokens
+  const hasIn = summary.has_tokens && summary.has_input_tokens !== false;
+  const hasOut = summary.has_tokens && summary.has_output_tokens !== false;
+  const tokens = hasIn && hasOut
     ? t('cmdUsageTokens', { input: count(summary.total_input_tokens), output: count(summary.total_output_tokens) })
+    : hasIn ? t('cmdUsageTokens', { input: `${count(summary.total_input_tokens)} `, output: ' N/A' })
+    : hasOut ? t('cmdUsageTokens', { input: 'N/A ', output: ` ${count(summary.total_output_tokens)}` })
     : t('cmdUsageUnavailable');
   const ms = summary.total_duration_ms;
   return ms > 0 ? tokens + ' · ' + (ms < 1000 ? ms + 'ms' : Math.round(ms / 100) / 10 + 's') : tokens;

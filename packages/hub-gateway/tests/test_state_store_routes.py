@@ -135,8 +135,10 @@ class StateRoutes(unittest.TestCase):
             self.assertEqual(json.loads(request(self.port, "GET", path)[2]), {
                 **json.loads(older[2]),
                 "usage_summary": {
-                    "turns_with_metrics": 0, "has_tokens": False, "total_input_tokens": 0,
-                    "total_output_tokens": 0, "total_duration_ms": 0.0, "total_files_changed": 0,
+                    "turns_with_metrics": 0, "has_tokens": False,
+                    "has_input_tokens": False, "has_output_tokens": False,
+                    "total_input_tokens": 0, "total_output_tokens": 0,
+                    "total_duration_ms": 0.0, "total_files_changed": 0,
                     "last_model": None, "last_effort": None,
                 },
                 "quota_hint": {"is_quota_error": False, "suggested_adapters": [], "reason": None},

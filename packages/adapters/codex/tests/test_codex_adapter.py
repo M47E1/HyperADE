@@ -1576,3 +1576,25 @@ class CodexTests(AdapterContractMixin, unittest.TestCase):
                 self.assertEqual(call.call_count, 2)
         self.assertIsNone(adapter.conn)
         self.assertFalse(conn.alive)
+
+    def test_token_usage_passthrough_and_zero_fabrication(self):
+        adapter = self.make_adapter()
+        # 1. Plain turn with no token usage emits zero turn.metrics.
+        adapter.start_turn(TurnRequest("plain"))
+        events0 = list(islice(adapter.stream_events(), adapter.events.latest_seq()))
+        self.assertFalse([e for e in events0 if e.type == "turn.metrics"])
+
+        # 2. Invalid token values are ignored; single-sided & complete updates pass through cleanly.
+        self.fake.notifications = [
+            ("thread/tokenUsage/updated", {"tokenUsage": {"last": {"inputTokens": True, "outputTokens": -5}}}),
+            ("thread/tokenUsage/updated", {"tokenUsage": {"last": {"outputTokens": 33}}}),
+            ("thread/tokenUsage/updated", {"tokenUsage": {"last": {"inputTokens": 200, "outputTokens": 44}}}),
+        ]
+        seq = adapter.events.latest_seq()
+        receipt = adapter.start_turn(TurnRequest("counted"))
+        events = list(islice(adapter.stream_events(since_seq=seq), adapter.events.latest_seq() - seq))
+        metrics = [e.payload for e in events if e.type == "turn.metrics"]
+        self.assertEqual(metrics, [
+            {"turn_id": receipt["turn_id"], "output_tokens": 33},
+            {"turn_id": receipt["turn_id"], "input_tokens": 200, "output_tokens": 44},
+        ])

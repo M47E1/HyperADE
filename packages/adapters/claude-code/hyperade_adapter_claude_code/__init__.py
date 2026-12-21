@@ -3,7 +3,7 @@ from dataclasses import dataclass, field
 import io, os, select
 import subprocess as sp
 from pathlib import Path
-from threading import Lock, Thread
+from threading import Event, Lock, Thread
 from time import monotonic, sleep
 from uuid import uuid4
 from hyperade_adapter_base import EXECUTION_POLICIES, AdapterError, EventHub, IdempotencyLedger, TurnRequest, normalize_turn_request
@@ -16,43 +16,41 @@ from hyperade_adapter_base.text_stream import IndexedContent
 from hyperade_adapter_base.process import (ProcessTurn, discard_process, launch_turn, stream_prompt, close_process_tree,
                                             claim_stops, terminate_process, windows_command as _windows_command)
 from hyperade_adapter_base.workspaces import WorkspaceCatalog
-from ._projection import LINE_LIMIT, Projection, Reply, frame, obj, offset, parts, stamp, title, workspace
-if os.name == "nt":
-    import ctypes as c, msvcrt
+from ._projection import LINE_LIMIT, Projection, Reply, frame, is_quota_error, obj, offset, parts, stamp, title, usage_metrics, workspace
+if os.name == "nt": import ctypes as c, msvcrt
 
 class _Drain(io.RawIOBase):
     """Only the CLI owns the stream lifetime, not descendants inheriting its pipes."""
-    def __init__(self, child, pipe, timeout):
-        self.pipe, self.raw = pipe, getattr(pipe, "raw", pipe)
-        self.poll = getattr(child, "poll", lambda: child.returncode)
-        self.timeout, self.deadline = timeout, None
+    def __init__(self, child, pipe, timeout, keep=False):
+        self.pipe, self.raw, self.keep, self.tail, self.eof = pipe, getattr(pipe, "raw", pipe), keep, b"", Event()
+        self.poll, self.timeout, self.deadline = getattr(child, "poll", lambda: child.returncode), timeout, None
         if os.name == "nt": self.handle = c.c_void_p(msvcrt.get_osfhandle(pipe.fileno()))
-        else:
-            self.ready = select.poll()
-            self.ready.register(pipe, select.POLLIN)
+        else: self.ready = select.poll(); self.ready.register(pipe, select.POLLIN)
     def readable(self): return True
-    def close(self):
-        self.pipe.close()
-        super().close()
+    def close(self): self.eof.set(); self.pipe.close(); super().close()
     def readinto(self, buf):
         while self.deadline is None or monotonic() < self.deadline:
-            if self.deadline is None and self.poll() is not None:
-                self.deadline = monotonic() + self.timeout
+            if self.deadline is None and self.poll() is not None: self.deadline = monotonic() + self.timeout
+            n = None
             if os.name == "nt":  # Python 3.10 cannot set Windows pipes nonblocking.
                 count = c.c_ulong()
-                if not c.windll.kernel32.PeekNamedPipe(self.handle, None, 0, None, c.byref(count), None): return 0
-                if count.value: return self.raw.readinto(buf)
-                if self.deadline is None: sleep(.01)
-            elif self.ready.poll(0 if self.deadline is not None else 50):
-                return self.raw.readinto(buf)
+                if not c.windll.kernel32.PeekNamedPipe(self.handle, None, 0, None, c.byref(count), None): break
+                if count.value: n = self.raw.readinto(buf)
+                elif self.deadline is None: sleep(.01)
+            elif self.ready.poll(0 if self.deadline is not None else 50): n = self.raw.readinto(buf)
+            if n is not None:
+                if self.keep and n: self.tail = (self.tail + bytes(memoryview(buf)[:n]))[-8192:]
+                return n
             if self.deadline is not None: break  # Drained all writes preceding exit.
-        return 0
+        self.eof.set(); return 0
 
 @dataclass
 class _Turn(ProcessTurn):
     source: IndexedContent = field(default_factory=IndexedContent)
     execution_policy: str = "default"
     worktree_env: tuple = field(default=(), repr=False)
+    metrics: dict = field(default_factory=dict)
+    stderr: object = None
 
 class ClaudeCodeAdapter:
     id, display_name = "claude-code", "Claude Code"
@@ -94,9 +92,7 @@ class ClaudeCodeAdapter:
         disk = self._disk.read()
         with self._lock: return list(self._workspaces(self._merged(disk)).values())
     @staticmethod
-    def _view(row):
-        return {key: value for key, value in row.items() if key not in ("cwd", "messages")} | {
-            "workspace_id": (workspace(row["cwd"]) or {}).get("id")}
+    def _view(row): return {k: v for k, v in row.items() if k not in ("cwd", "messages")} | {"workspace_id": (workspace(row["cwd"]) or {}).get("id")}
     def list_threads(self, *, cursor=None, limit=40):
         start, disk = offset(cursor, limit), self._disk.read()
         with self._lock:
@@ -115,7 +111,7 @@ class ClaudeCodeAdapter:
             if row is None: raise AdapterError(404, "not_found", "Claude Code session not found")
             view = dict(self._view(row), messages=deepcopy(row["messages"]))
             if (run := self._active.get(row["id"])) and (run.reply or run.blocks):
-                view["messages"].append(run.blocks.message("".join(run.reply), model=run.model, effort=run.effort))
+                view["messages"].append(run.blocks.message("".join(run.reply), model=run.model, effort=run.effort, **run.metrics))
             return view
     def _command(self, key, resume, req):
         exe = require_launch_executable(self._cli if not self._closed else None, self._explicit_cli,
@@ -157,17 +153,18 @@ class ClaudeCodeAdapter:
         try:
             prompt = encode_prompt(room.guard.final_text(prompt) if room else prompt)
             child = launch_turn(self._spawn, self._command(key, resume, req), cwd, room, extra_env=req.worktree_env)
+            drains = {}
             for name in ("stdout", "stderr"):
                 if isinstance(pipe := getattr(child, name, None), (io.BufferedReader, io.FileIO)):
-                    setattr(child, name, io.BufferedReader(_Drain(child, pipe, self._exit_timeout)))
+                    drains[name] = _Drain(child, pipe, self._exit_timeout, name == "stderr")
+                    setattr(child, name, io.BufferedReader(drains[name]))
             with self._lock:
                 if self._closed: raise AdapterError(503, "unavailable", "Claude Code CLI is unavailable")
-                if key in self._active or key in self._aliases:
-                    raise AdapterError(409, "conflict", "A turn is already running on this session")
+                if key in self._active or key in self._aliases: raise AdapterError(409, "conflict", "A turn is already running on this session")
                 blocks = Reply(self._hub, key, continued.blocks.turn_id if continued else uuid4().hex)
                 run = _Turn(child, row, continued.initial if continued else key,
                             continued.request_id if continued else req.request_id, req.model, req.effort, blocks, room,
-                            execution_policy=req.execution_policy, worktree_env=req.worktree_env)
+                            execution_policy=req.execution_policy, worktree_env=req.worktree_env, stderr=drains.get("stderr"))
                 Thread(target=self._read, args=(run, prompt), daemon=True).start()
                 self._active[key], self._recent[key] = run, row
                 reply = {"accepted": True, "status": "running", "thread_id": key,
@@ -178,8 +175,7 @@ class ClaudeCodeAdapter:
         except BaseException as exc:
             try: discard_process(child)
             finally: self._homes.release(room)
-            if isinstance(exc, (OSError, ValueError, RuntimeError)):
-                raise AdapterError(503, "unavailable", "Could not start Claude Code CLI") from None
+            if isinstance(exc, (OSError, ValueError, RuntimeError)): raise AdapterError(503, "unavailable", "Could not start Claude Code CLI") from None
             raise
     def _emit(self, run, kind, **payload):
         self._hub.publish(kind, {"request_id": run.request_id, "initial_thread_id": run.initial,
@@ -198,9 +194,10 @@ class ClaudeCodeAdapter:
             if name == "tool": run.blocks.tool_part(*piece)
             else: run.blocks.text(piece, name)
             if name == "text" and piece:
-                run.reply.append(piece)
-                run.thread["updated_at"] = stamp()
-                self._emit(run, "turn.delta", text=piece)
+                run.reply.append(piece); run.thread["updated_at"] = stamp(); self._emit(run, "turn.delta", text=piece)
+    def _metrics(self, run, row):
+        if (m := usage_metrics(row)) and any(run.metrics.get(k) != v for k, v in m.items()):
+            run.metrics.update(m); self._emit(run, "turn.metrics", **m)
     def _frame(self, run, row):
         kind, source = row.get("type"), run.source
         if kind == "result" or kind == "system" and row.get("subtype") == "init":
@@ -209,8 +206,11 @@ class ClaudeCodeAdapter:
             self._identify(run, meta["session_id"])
             if run.model is None and isinstance(meta["model"], str): run.model = meta["model"]
             if isinstance(meta["session_id"], str) and meta["session_id"]: run.ready.set()
-            if kind == "result" and not row.get("is_error"): self._content(run, source.result(row.get("result")))
+            if kind == "result":
+                self._metrics(run, row)
+                if not row.get("is_error"): self._content(run, source.result(row.get("result")))
             return
+        self._metrics(run, row)
         event, message = obj(row.get("event")), obj(row.get("message"))
         if kind == "stream_event":
             subtype, index = event.get("type"), event.get("index")
@@ -246,24 +246,29 @@ class ClaudeCodeAdapter:
             if kind != "user" and type(index) is int and index >= 0 and isinstance(text := part.get(name), str):
                 self._content(run, source.part(name, index, text, snapshot=kind == "assistant"))
     def _read(self, run, prompt):
-        child, error = run.process, None
+        child, error, error_code = run.process, None, None
         def receive(raw):
-            nonlocal error
+            nonlocal error, error_code
             row = frame(raw)
             with self._lock:
                 if not run.cancelled: self._frame(run, row)
-            if row.get("type") == "result" and row.get("is_error"): error = "Claude Code reported a turn error"
+            if row.get("type") == "result" and row.get("is_error") or row.get("type") == "error":
+                error = "Claude Code reported a turn error"
+                if is_quota_error(row): error_code = "rate_limited"
         try:
             code, failed = stream_prompt(child, prompt, LINE_LIMIT, receive, exit_timeout=self._exit_timeout)
             error = error or (f"Claude Code exited with status {code}" if code else None)
             if failed: error = error or "Could not send prompt to Claude Code"
+            if error and not error_code and run.stderr is not None:
+                run.stderr.eof.wait(0.2)
+                if is_quota_error(stderr=run.stderr.tail.decode("utf-8", "replace")): error_code = "rate_limited"
         except (AdapterError, OSError, ValueError, RuntimeError, sp.TimeoutExpired):
             error = "Claude Code stream interrupted"
             if not run.cancelled: terminate_process(child, 2)
         finally:
             try: close_process_tree(child, 2)
-            finally: self._finish(run, error)
-    def _finish(self, run, error, *, cancelled=False, continuing=False):
+            finally: self._finish(run, error, error_code=error_code)
+    def _finish(self, run, error, *, cancelled=False, continuing=False, error_code=None):
         with self._lock:
             key = run.thread["id"]
             if self._active.get(key) is not run or run.cancelled != cancelled: return
@@ -274,24 +279,20 @@ class ClaudeCodeAdapter:
             text = "".join(run.reply)
             if run.room: text = run.room.guard.final_text(text)
             if text or run.blocks:
-                run.thread["messages"].append(run.blocks.message(text, model=run.model, effort=run.effort))
+                run.thread["messages"].append(run.blocks.message(text, model=run.model, effort=run.effort, **run.metrics))
             run.thread.update(running=False, updated_at=stamp())
             self._recent[key] = self._recent.pop(key)
             for old in list(self._recent)[:-128]:
                 if old not in self._active: self._recent.pop(old)
             self._aliases = {alias: target for alias, target in self._aliases.items() if target in self._recent}
-            if error: self._emit(run, "turn.failed", error=error, cancelled=cancelled)
-            elif not continuing:
-                self._emit(run, "turn.completed", text=text, status="cancelled" if cancelled else "completed")
-            run.done.set()
-            run.ready.set()
-            self._close_if_idle()
+            if error: self._emit(run, "turn.failed", error=error, cancelled=cancelled, **({"code": error_code} if error_code and not cancelled else {}))
+            elif not continuing: self._emit(run, "turn.completed", text=text, status="cancelled" if cancelled else "completed")
+            run.done.set(); run.ready.set(); self._close_if_idle()
     def _cancel(self, run, *, restart=False, grace=2):
         stopped = False
         try: stopped = terminate_process(run.process, grace)
         finally:
-            error = (None if restart and stopped else
-                     "Claude Code turn cancelled" if stopped else "Could not stop Claude Code turn")
+            error = None if restart and stopped else "Claude Code turn cancelled" if stopped else "Could not stop Claude Code turn"
             self._finish(run, error, cancelled=True, continuing=run.room and restart and stopped)
         return stopped
     def steer_or_stop(self, thread_id, action, text=""):
@@ -302,45 +303,34 @@ class ClaudeCodeAdapter:
         with self._submit:
             with self._lock:
                 run = self._active.get(self._aliases.get(thread_id, thread_id))
-                if run is None or run.cancelled:
-                    raise AdapterError(404, "not_found", "No running Claude Code turn")
-            if restart and not run.ready.wait(5):
-                raise AdapterError(409, "session_not_ready", "Claude Code has not initialized this session")
+                if run is None or run.cancelled: raise AdapterError(404, "not_found", "No running Claude Code turn")
+            if restart and not run.ready.wait(5): raise AdapterError(409, "session_not_ready", "Claude Code has not initialized this session")
             with self._lock:
-                if run.cancelled or self._active.get(run.thread["id"]) is not run:
-                    raise AdapterError(404, "not_found", "No running Claude Code turn")
+                if run.cancelled or self._active.get(run.thread["id"]) is not run: raise AdapterError(404, "not_found", "No running Claude Code turn")
                 run.cancelled = True
-            if not self._cancel(run, restart=restart):
-                raise AdapterError(504, "timed_out", "Could not stop Claude Code turn")
+            if not self._cancel(run, restart=restart): raise AdapterError(504, "timed_out", "Could not stop Claude Code turn")
             if not restart: return {"ok": True, "thread_id": run.thread["id"]}
             req = TurnRequest(text, thread_id=run.thread["id"], model=run.model, effort=run.effort,
                               execution_policy=run.execution_policy, worktree_env=run.worktree_env,
                               room_mcp=run.room.launch if run.room else None)
-            try:
-                result = self._start(req, self._disk.read(req.thread_id), text, run if run.room else None)
+            try: result = self._start(req, self._disk.read(req.thread_id), text, run if run.room else None)
             except Exception:
                 with self._lock:
-                    if run.room and not self._closed:
-                        self._emit(run, "turn.failed", error="Claude Code restart failed")
+                    if run.room and not self._closed: self._emit(run, "turn.failed", error="Claude Code restart failed")
                 raise
             mode = {} if run.room else {"mode": "restart"}
             if not run.room and run.execution_policy != "default":
                 mode.update(execution_policy=run.execution_policy, policy_enforcement=self.policy_support[run.execution_policy])
             return {"ok": True, "thread_id": thread_id, "turn_id": result["turn_id"], **mode}
-    def answer_approval(self, *args, **kwargs):
-        raise AdapterError(400, "unsupported", "Claude Code adapter does not support interactive approvals")
+    def answer_approval(self, *args, **kwargs): raise AdapterError(400, "unsupported", "Claude Code adapter does not support interactive approvals")
     def stream_events(self, *, since_seq=0): return self._hub.stream(since_seq=since_seq)
     def _close_if_idle(self):
         # The last stop owner finishes publishing before closing the event hub.
-        if self._closed and not self._active:
-            self._homes.close()
-            self._hub.close()
+        if self._closed and not self._active: self._homes.close(); self._hub.close()
     def close(self): self.close_until(None)
     def close_until(self, deadline):
         with self._lock:
             if self._closed: return
-            self._closed = True
-            stopping = claim_stops(self._active.values())
+            self._closed, stopping = True, claim_stops(self._active.values())
             self._close_if_idle()
-        for run in stopping:
-            self._cancel(run, grace=2 if deadline is None else max(0.0, min(2, deadline - monotonic())))
+        for run in stopping: self._cancel(run, grace=2 if deadline is None else max(0.0, min(2, deadline - monotonic())))

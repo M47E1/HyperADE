@@ -209,6 +209,8 @@ def _rpc_error(error):
     message, code = str(error.get("message", "ACP RPC failed")), error.get("code")
     if code in (-32601, "unsupported"):
         return AdapterError(400, "unsupported", message)
+    if code == -32800:
+        return AdapterError(400, "cancelled", message)
     data = error.get("data", "")
     if classify_quota_failure(code, error.get("message")).is_quota_error or _quota_data(code, data):
         return AdapterError(429, "rate_limited", message)
@@ -219,7 +221,7 @@ def _rpc_error(error):
         return AdapterError(504, "timed_out", message)
     if code == 409 or any(s in lower for s in ("busy", "already in progress")):
         return AdapterError(409, "session_busy", message)
-    if code == -32800 or "cancelled" in lower or "canceled" in lower:
+    if "cancelled" in lower or "canceled" in lower:
         return AdapterError(400, "cancelled", message)
     if code in (404, -32002) or "not found" in lower:
         return AdapterError(404, "not_found", message)

@@ -156,10 +156,18 @@ class BeaconPresets(unittest.TestCase):
         for code, message, status, expected in (
             (404, "404 not found", 404, "not_found"), (401, "sign in", 503, "auth_required"),
             (504, "timeout", 504, "timed_out"), (409, "busy", 409, "session_busy"),
-            (-32800, "cancelled", 400, "cancelled"), (-32601, "method", 400, "unsupported"),
+            (-32800, "cancelled", 400, "cancelled"),
+            (-32800, "cancelled after 429 retry", 400, "cancelled"),
+            (-32800, "rate_limit_exceeded", 400, "cancelled"),
+            (-32601, "method", 400, "unsupported"),
             *((0, msg, 400, "rpc_error") for msg in ("not rate limited", "not a rate limit error", "disk quota",
                 "disk quota exceeded", "exit code 429", "process returned 429", "line 429: syntax error",
                 "HTTP 4290", "no longer rate limited", "context length exceeded")),
         ):
             error = _rpc_error(dict(code=code, message=message))
             self.assertEqual((error.status, error.code, str(error)), (status, expected, message))
+        cancelled_with_quota_data = _rpc_error(dict(code=-32800, message="cancelled during 429", data={"status": 429}))
+        self.assertEqual((cancelled_with_quota_data.status, cancelled_with_quota_data.code, str(cancelled_with_quota_data)),
+                         (400, "cancelled", "cancelled during 429"))
+        exceeded = _rpc_error(dict(code="usage_limit_exceeded", message="Try later"))
+        self.assertEqual((exceeded.status, exceeded.code, str(exceeded)), (429, "rate_limited", "Try later"))

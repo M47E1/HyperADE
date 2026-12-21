@@ -26,6 +26,7 @@ class ThreadUsageTests(unittest.TestCase):
         self.assertIsInstance(summary, ThreadUsageSummary)
         self.assertEqual(summary.to_dict(), {
             "turns_with_metrics": 2, "has_tokens": True,
+            "has_input_tokens": True, "has_output_tokens": True,
             "total_input_tokens": 16, "total_output_tokens": 12,
             "total_duration_ms": 12.5, "total_files_changed": 3,
             "last_model": "next", "last_effort": "high",
@@ -39,6 +40,14 @@ class ThreadUsageTests(unittest.TestCase):
                 summary = summarize_thread_usage([{"meta": {field: 0}}])
                 self.assertEqual(summary.turns_with_metrics, 1)
                 self.assertIs(summary.has_tokens, field.endswith("_tokens"))
+                self.assertIs(summary.has_input_tokens, field == "input_tokens")
+                self.assertIs(summary.has_output_tokens, field == "output_tokens")
+
+    def test_single_sided_tokens_preserve_missing_side(self):
+        only_out = summarize_thread_usage([{"type": "turn.metrics", "turn_id": "t1", "payload": {"output_tokens": 120}}])
+        self.assertEqual(only_out, ThreadUsageSummary(1, True, 0, 120, 0.0, 0, None, None, False, True))
+        only_in = summarize_thread_usage([{"type": "turn.metrics", "turn_id": "t1", "payload": {"input_tokens": 300}}])
+        self.assertEqual(only_in, ThreadUsageSummary(1, True, 300, 0, 0.0, 0, None, None, True, False))
 
     def test_no_estimates(self):
         for messages in ([], [{"text": "x" * 100_000}], [{"meta": {"duration_ms": 9}}]):
@@ -52,7 +61,7 @@ class ThreadUsageTests(unittest.TestCase):
             {"type": "turn.metrics", "meta": {"files_changed": 3}, "payload": {"output_tokens": 7}},
             {"type": "other", "payload": {"input_tokens": 10}},
         ])
-        self.assertEqual(summary, ThreadUsageSummary(2, True, 0, 7, 0.0, 3, "a", None))
+        self.assertEqual(summary, ThreadUsageSummary(2, True, 0, 7, 0.0, 3, "a", None, False, True))
 
     def test_nested_metrics_use_first_dict_even_if_empty(self):
         summary = summarize_thread_usage([
@@ -65,21 +74,21 @@ class ThreadUsageTests(unittest.TestCase):
             {"type": "turn.metrics", "payload": {"meta": {}, "metrics": {"duration_ms": 9}}},
             {"type": "turn.metrics", "meta": {}, "payload": {"meta": {"files_changed": 6}}},
         ])
-        self.assertEqual(summary, ThreadUsageSummary(2, True, 5, 3, 0.0, 0, None, None))
+        self.assertEqual(summary, ThreadUsageSummary(2, True, 5, 3, 0.0, 0, None, None, True, True))
 
     def test_repeated_turn_replaces_cumulative_tokens(self):
         summary = summarize_thread_usage([
             {"type": "turn.metrics", "turn_id": " t1 ", "payload": {"output_tokens": 7}},
             {"type": "turn.metrics", "turn_id": " ", "payload": {"turn_id": "t1", "output_tokens": 9}},
         ])
-        self.assertEqual(summary, ThreadUsageSummary(1, True, 0, 9, 0.0, 0, None, None))
+        self.assertEqual(summary, ThreadUsageSummary(1, True, 0, 9, 0.0, 0, None, None, False, True))
 
     def test_payload_camel_case_turn_id(self):
         summary = summarize_thread_usage([
             {"type": "turn.metrics", "payload": {"turnId": " t1 ", "output_tokens": 7}},
             {"type": "turn.metrics", "payload": {"turnId": "t1", "output_tokens": 9}},
         ])
-        self.assertEqual(summary, ThreadUsageSummary(1, True, 0, 9, 0.0, 0, None, None))
+        self.assertEqual(summary, ThreadUsageSummary(1, True, 0, 9, 0.0, 0, None, None, False, True))
 
     def test_mixed_turn_id_spellings_use_first_nonempty_string(self):
         summary = summarize_thread_usage([
@@ -89,7 +98,7 @@ class ThreadUsageTests(unittest.TestCase):
             {"type": "turn.metrics", "payload": {"turn_id": "a", "turnId": "b", "input_tokens": 15}},
             {"type": "turn.metrics", "payload": {"turn_id": 1, "turnId": "a", "output_tokens": 9}},
         ])
-        self.assertEqual(summary, ThreadUsageSummary(1, True, 15, 9, 0.0, 0, None, None))
+        self.assertEqual(summary, ThreadUsageSummary(1, True, 15, 9, 0.0, 0, None, None, True, True))
 
     def test_duration_overflow_saturates_for_strict_json(self):
         summary = summarize_thread_usage([
@@ -107,7 +116,7 @@ class ThreadUsageTests(unittest.TestCase):
                 "input_tokens": False, "output_tokens": 20, "duration_ms": 50,
             }}},
         ])
-        self.assertEqual(summary, ThreadUsageSummary(1, True, 100, 20, 50.0, 0, None, None))
+        self.assertEqual(summary, ThreadUsageSummary(1, True, 100, 20, 50.0, 0, None, None, True, True))
 
     def test_interleaved_turns_preserve_label_arrival_order(self):
         summary = summarize_thread_usage([
@@ -121,7 +130,7 @@ class ThreadUsageTests(unittest.TestCase):
                 "output_tokens": 0, "duration_ms": 4, "files_changed": 2, "model": "last", "effort": " ",
             }},
         ])
-        self.assertEqual(summary, ThreadUsageSummary(2, True, 0, 8, 7.0, 2, "last", "high"))
+        self.assertEqual(summary, ThreadUsageSummary(2, True, 0, 8, 7.0, 2, "last", "high", False, True))
 
     def test_anonymous_records_remain_independent(self):
         summary = summarize_thread_usage([
@@ -129,7 +138,7 @@ class ThreadUsageTests(unittest.TestCase):
             {"type": "turn.metrics", "turn_id": 1, "payload": {"input_tokens": 3}},
             {"meta": {"input_tokens": 3}}, {"meta": {"input_tokens": 3}},
         ])
-        self.assertEqual(summary, ThreadUsageSummary(4, True, 12, 0, 0.0, 0, None, None))
+        self.assertEqual(summary, ThreadUsageSummary(4, True, 12, 0, 0.0, 0, None, None, True, False))
 
     def test_invalid_records_and_values(self):
         messages = [None, 42, "text", [], {}, {"meta": None}, {"meta": ["x"]},
@@ -146,10 +155,10 @@ class ThreadUsageTests(unittest.TestCase):
 
 class QuotaFailureTests(unittest.TestCase):
     def test_codes_without_message_or_online_inventory(self):
-        for code in (429, "429", "rate_limit", "rate_limited", "rate_limit_exceeded",
+        for code in (429, "429", "rate_limit", "rate_limited", "rate_limit_exceeded", "rate_limit_error",
                      "too_many_requests", "quota_exceeded", "insufficient_quota",
-                     "usage_limit", "usage_limit_reached", "resource_exhausted",
-                     " RATE-LIMITED ", " Too Many Requests "):
+                     "usage_limit", "usage_limit_reached", "usage_limit_exceeded", "resource_exhausted",
+                     " RATE-LIMITED ", " Too Many Requests ", " USAGE-LIMIT-EXCEEDED "):
             with self.subTest(code=code):
                 hint = classify_quota_failure(code, None)
                 self.assertTrue(hint.is_quota_error)
@@ -163,7 +172,8 @@ class QuotaFailureTests(unittest.TestCase):
             "quota exceeded", "insufficient_quota", "usage-limit", "usage limited", "usage limits",
             "resource_exhausted", "exceeded your current API quota", "exceeded the quota",
             "out of quota", "credit balance is too low", "hit your usage limit", "hit the rate limit",
-            "rate_limit_exceeded", "upstream error: usage_limit_reached", "too_many_requests",
+            "rate_limit_exceeded", "upstream error: usage_limit_reached", "usage_limit_exceeded",
+            "too_many_requests", "rate_limit_error",
             "upstream: INSUFFICIENT_QUOTA", "quota_exceeded", "upload rate_limit_exceeded",
             "not rate limited locally; upstream: usage_limit_reached",
             "API returned 429", "process returned 429; HTTP 429",

@@ -18,6 +18,7 @@ class Peer:
         self.args, self.inbox, self.hold, self.ask = [], [], False, False
         self.reject, self.serial, self.image = "reject_once", 0, None
         self.updates = []
+        self.prompt_extra = {}
         self.reply = "Reply"
         self.tool = {"title": "Confirm fixture", "toolCallId": "tool"}
         self.envs = []
@@ -68,7 +69,7 @@ class Peer:
                 if self.hold:
                     sessions[tid] = rid
                     continue
-                data = {"stopReason": "end_turn"}
+                data = {"stopReason": "end_turn", **self.prompt_extra}
             elif kind == "session/cancel":
                 send(id=sessions.pop(tid), result={"stopReason": "cancelled"})
                 continue
@@ -466,3 +467,44 @@ class AcpTests(AdapterContractMixin, unittest.TestCase):
         self.addCleanup(real.close)
         real.start_turn(TurnRequest("Real launch"))
         self._contract_events(real, 0, 1, lambda e: e.type == "turn.completed")
+
+    def test_real_usage_passthrough_and_zero_fabrication(self):
+        adapter = self._wire_adapter()
+        # 1. Standard turn with no usage emits zero turn.metrics and adds no token meta.
+        tid = adapter.start_turn(TurnRequest("plain"))["thread_id"]
+        done, = self._contract_events(adapter, 0, 1, lambda e: e.type == "turn.completed")
+        plain_events = self._contract_events(adapter, 0, done.seq)
+        self.assertFalse([e for e in plain_events if e.type == "turn.metrics"])
+        plain_meta = adapter.get_thread(tid)["messages"][-1].get("meta", {})
+        self.assertNotIn("input_tokens", plain_meta)
+        self.assertNotIn("output_tokens", plain_meta)
+
+        # 2. Adversarial / invalid token fields are ignored (no fabrication).
+        self.peer.updates = [
+            {"sessionUpdate": "usage_update", "usage": {"inputTokens": True, "outputTokens": -3}},
+            {"sessionUpdate": "usage_update", "usage": {"input_tokens": "10", "output_tokens": 1.5}},
+        ]
+        self.peer.prompt_extra = {"usage": {"prompt_tokens": False, "completion_tokens": -1}}
+        adapter.start_turn(TurnRequest("invalid", thread_id=tid))
+        done2, = self._contract_events(adapter, done.seq, 1, lambda e: e.type == "turn.completed")
+        bad_events = self._contract_events(adapter, done.seq, done2.seq - done.seq)
+        self.assertFalse([e for e in bad_events if e.type == "turn.metrics"])
+
+        # 3. Single-sided usage in session/update never fills 0 for missing side; prompt result updates final usage.
+        self.peer.updates = [
+            {"sessionUpdate": "usage_update", "usage": {"outputTokens": 45}},
+        ]
+        self.peer.prompt_extra = {"usage": {"inputTokens": 120, "outputTokens": 50}}
+        receipt = adapter.start_turn(TurnRequest("counted", thread_id=tid))
+        done3, = self._contract_events(adapter, done2.seq, 1, lambda e: e.type == "turn.completed")
+        events3 = self._contract_events(adapter, done2.seq, done3.seq - done2.seq)
+        metrics_events = [e for e in events3 if e.type == "turn.metrics"]
+        self.assertEqual(len(metrics_events), 2)
+        for ev in metrics_events:
+            validate_agent_event(ev.to_dict())
+            self.assertEqual(ev.payload["turn_id"], receipt["turn_id"])
+        self.assertEqual(metrics_events[0].payload, {"turn_id": receipt["turn_id"], "output_tokens": 45})
+        self.assertNotIn("input_tokens", metrics_events[0].payload)
+        self.assertEqual(metrics_events[1].payload, {"turn_id": receipt["turn_id"], "input_tokens": 120, "output_tokens": 50})
+        msg = validate_message(adapter.get_thread(tid)["messages"][-1])
+        self.assertEqual((msg["meta"]["input_tokens"], msg["meta"]["output_tokens"]), (120, 50))

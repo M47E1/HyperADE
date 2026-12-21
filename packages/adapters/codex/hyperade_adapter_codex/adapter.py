@@ -68,6 +68,25 @@ def _summary_fields(payload):
     return {key: payload[key] for key in _SUMMARY_FIELDS if _wire_text(payload.get(key))}
 
 
+def _codex_usage(source):
+    if not isinstance(source, dict):
+        return {}
+    usage = source.get("tokenUsage") or source.get("usage")
+    if isinstance(usage, dict) and isinstance(usage.get("last"), dict):
+        usage = usage["last"]
+    if not isinstance(usage, dict):
+        return {}
+    metrics = {}
+    for field, keys in (("input_tokens", ("input_tokens", "inputTokens", "prompt_tokens")),
+                        ("output_tokens", ("output_tokens", "outputTokens", "completion_tokens"))):
+        for key in keys:
+            val = usage.get(key)
+            if type(val) is int and val >= 0:
+                metrics[field] = val
+                break
+    return metrics
+
+
 def _workspace_rows(items, *, use_row_id=True):
     entries = items.items() if isinstance(items, dict) else (("", item) for item in items)
     for key, row in entries:
@@ -793,6 +812,8 @@ class CodexAdapter:
         for req, entry in list(self.approvals.items()):
             if entry[:2] == (conn, tid) and entry[3].get("turnId") == turn:
                 del self.approvals[req]
+        if metrics := (_codex_usage(native) or _codex_usage(payload)):
+            self.events.publish("turn.metrics", dict(metrics, turn_id=turn), thread_id=tid)
         kind = "turn.completed" if status == "completed" else "turn.failed"
         terminal = _bounded_payload(dict(payload, turn_id=turn, status=status), terminal=True)
         self.events.publish(kind, terminal, thread_id=tid)
@@ -863,6 +884,13 @@ class CodexAdapter:
                 self._ended(conn, tid, p["turnId"], "failed", p)
             else:
                 self.events.publish("turn.failed", _bounded_payload(p), thread_id=tid)
+        elif method == "thread/tokenUsage/updated" and tid:
+            if metrics := _codex_usage(p):
+                active = self.active.get(tid)
+                turn = p.get("turnId") if _wire_text(p.get("turnId")) else (
+                    active[1] if active and active[0] is conn else None)
+                if turn:
+                    self.events.publish("turn.metrics", dict(metrics, turn_id=turn), thread_id=tid)
         elif method.startswith("thread/") and tid:
             self._updated(tid)
 

@@ -22,6 +22,8 @@ class ThreadUsageSummary:
     total_files_changed: int
     last_model: str | None
     last_effort: str | None
+    has_input_tokens: bool = False
+    has_output_tokens: bool = False
 
     def to_dict(self) -> dict[str, object]:
         return asdict(self)
@@ -85,18 +87,22 @@ def summarize_thread_usage(messages: Iterable[object]) -> ThreadUsageSummary:
 
     for metrics in by_turn.values():
         totals.update(metrics)
+    has_input = "input_tokens" in totals
+    has_output = "output_tokens" in totals
     # All durations are nonnegative, so one final clamp covers both accumulation paths.
     duration = min(totals.get("duration_ms", 0.0), float_info.max)
     return ThreadUsageSummary(
-        anonymous + len(by_turn), "input_tokens" in totals or "output_tokens" in totals,
+        anonymous + len(by_turn), has_input or has_output,
         totals["input_tokens"], totals["output_tokens"], duration,
         totals["files_changed"], model, effort,
+        has_input_tokens=has_input, has_output_tokens=has_output,
     )
 
 
 _QUOTA_CODES = {
-    "429", "rate_limit", "rate_limited", "rate_limit_exceeded", "too_many_requests",
-    "quota_exceeded", "insufficient_quota", "usage_limit", "usage_limit_reached", "resource_exhausted",
+    "429", "rate_limit", "rate_limited", "rate_limit_exceeded", "rate_limit_error", "too_many_requests",
+    "quota_exceeded", "insufficient_quota", "usage_limit", "usage_limit_reached", "usage_limit_exceeded",
+    "resource_exhausted",
 }
 _MESSAGE_CODES = "|".join(sorted(_QUOTA_CODES - {"429"}))
 # Consume exclusions with their own match, never the rest of the message.

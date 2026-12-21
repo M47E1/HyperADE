@@ -23,6 +23,35 @@ from .permissions import always_ask, permission_action
 from .transport import UNCERTAIN, AcpClient
 
 UPDATES = {"agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update"}
+_USAGE_FIELDS = (
+    ("input_tokens", ("input_tokens", "inputTokens", "prompt_tokens", "promptTokens")),
+    ("output_tokens", ("output_tokens", "outputTokens", "completion_tokens", "completionTokens")),
+)
+_USAGE_CONTAINERS = ("usage", "tokenUsage", "token_usage", "metrics", "meta", "_meta")
+
+
+def _extract_usage(source):
+    if not isinstance(source, dict):
+        return {}
+    candidates = []
+    for key in _USAGE_CONTAINERS:
+        nested = source.get(key)
+        if isinstance(nested, dict):
+            candidates.append(nested)
+            for inner in _USAGE_CONTAINERS[:4]:
+                if isinstance(nested.get(inner), dict):
+                    candidates.append(nested[inner])
+    candidates.append(source)
+    metrics = {}
+    for mapping in candidates:
+        for field_name, keys in _USAGE_FIELDS:
+            if field_name not in metrics:
+                for key in keys:
+                    value = mapping.get(key)
+                    if type(value) is int and value >= 0:
+                        metrics[field_name] = value
+                        break
+    return metrics
 _READ_ONLY_GATED = frozenset({"gemini-cli", "opencode"})
 _MODES = {
     "claude-acp": {"read_only": "plan", "workspace_auto": "acceptEdits", "full_access": "bypassPermissions"},
@@ -102,10 +131,11 @@ class _ActiveTurn:
     done: Event = field(default_factory=Event)
     stopping: bool = False
     error: AdapterError | None = None
+    metrics: dict[str, int] = field(default_factory=dict)
 
     def message(self, *, final=False):
         text = "".join(self.parts)
-        return self.blocks.message(text.strip() if final else text, model=self.model, effort=self.effort)
+        return self.blocks.message(text.strip() if final else text, model=self.model, effort=self.effort, **self.metrics)
 
     def tool(self, update):
         key = update.get("toolCallId")
@@ -402,7 +432,16 @@ class AcpAdapter:
         Thread(target=self._finish, args=(tid, run, future), daemon=True).start()
         return {"thread_id": tid, "turn_id": turn, "status": "running"}
 
+    def _emit_metrics(self, tid, run, source):
+        metrics = _extract_usage(source)
+        if metrics and any(run.metrics.get(k) != v for k, v in metrics.items()):
+            run.metrics.update(metrics)
+            if not self.closed:
+                self.events.publish("turn.metrics", dict(metrics, turn_id=run.id), thread_id=tid)
+
     def _update(self, conn, tid, update):
+        if not isinstance(update, dict):
+            return
         kind = update.get("sessionUpdate")
         with self.lock:
             session = self.sessions.get(tid)
@@ -411,7 +450,10 @@ class AcpAdapter:
                 self._config(session, dict(session["config"], configOptions=update["configOptions"]))
                 return
             active = self.active.get(tid)
-            if self.closed or not active or active.conn is not conn or kind not in UPDATES:
+            if self.closed or not active or active.conn is not conn:
+                return
+            self._emit_metrics(tid, active, update)
+            if kind not in UPDATES:
                 return
             if kind in ("agent_message_chunk", "agent_thought_chunk"):
                 content = update.get("content")
@@ -437,6 +479,7 @@ class AcpAdapter:
                     session["conn"] = None
 
     def _finish(self, tid, run, future):
+        result = None
         try:
             result = run.conn.wait(future, self.prompt_timeout)
             if not isinstance(result, dict) or not isinstance(result.get("stopReason"), str):
@@ -453,6 +496,8 @@ class AcpAdapter:
                 else:
                     run.error = error
                     kind, payload = "turn.failed", {"status": "failed", "code": error.code, "message": str(error)}
+            elif result is not None:
+                self._emit_metrics(tid, run, result)
             self._cancel_permissions(tid)
             self.active.pop(tid)
             session = self.sessions[tid]

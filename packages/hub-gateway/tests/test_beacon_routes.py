@@ -335,6 +335,7 @@ class BeaconRoutes(unittest.TestCase):
                         {"code": "failed", "error": {"httpStatusCode": 429, "message": "try later"}},
                         {"turn": {"error": {"codexErrorInfo": {"httpConnectionFailed": {"httpStatusCode": 429}}}}},
                         {"error": {"codexErrorInfo": "usageLimitReached"}},
+                        {"error": {"codexErrorInfo": "usageLimitExceeded"}},
                         {"error": {"status": "RESOURCE_EXHAUSTED"}}, {"turn": {"error": "HTTP 429"}},
                         {"error": {"additionalDetails": "quota exceeded"}}):
             log("turn.failed", **payload)

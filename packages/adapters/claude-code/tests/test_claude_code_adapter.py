@@ -1126,6 +1126,87 @@ class TestClaudeCodeAdapter(AdapterContractMixin, unittest.TestCase):
                 self.assertEqual(adapter.health()["cli_path"], str(script))
                 self.assertTrue(adapter.health()["online"])
 
+    def test_stream_usage_passthrough_and_zero_fabrication(self):
+        # 1. Standard frames with no usage never fabricate turn.metrics or token meta.
+        plain_adapter, _, _ = self.make_fixture()
+        plain_tid = plain_adapter.start_turn(TurnRequest("plain"))["thread_id"]
+        plain_events = self.events_through(plain_adapter, "turn.completed")
+        self.assertFalse([e for e in plain_events if e.type == "turn.metrics"])
+        plain_meta = plain_adapter.get_thread(plain_tid)["messages"][-1].get("meta", {})
+        self.assertNotIn("input_tokens", plain_meta)
+        self.assertNotIn("output_tokens", plain_meta)
+
+        # 2. Adversarial invalid usage fields are strictly rejected.
+        bad_adapter, _, _ = self.make_fixture(frames=lambda sid: [
+            stream(sid, "message_start", message={"id": "m", "usage": {"input_tokens": True, "output_tokens": -1}}),
+            dict(result(sid), usage={"input_tokens": "50", "output_tokens": 2.5}, duration_ms="fast"),
+        ])
+        bad_adapter.start_turn(TurnRequest("bad"))
+        bad_events = self.events_through(bad_adapter, "turn.completed")
+        self.assertFalse([e for e in bad_events if e.type == "turn.metrics"])
+
+        # 3. Single-sided stream_event + final result usage pass through cleanly without fabricating 0.
+        def frames(sid):
+            return [
+                {"type": "system", "subtype": "init", "session_id": sid, "model": "claude-sonnet"},
+                stream(sid, "message_start", message={"id": "m1", "content": [], "usage": {"input_tokens": 120}}),
+                stream(sid, "content_block_delta", index=0, delta={"type": "text_delta", "text": "Hi"}),
+                stream(sid, "message_delta", delta={}, usage={"output_tokens": 35}),
+                dict(result(sid), result="Hi", duration_ms=420, usage={"input_tokens": 120, "output_tokens": 40}),
+            ]
+        adapter, _, _ = self.make_fixture(frames=frames)
+        receipt = adapter.start_turn(TurnRequest("go"))
+        events = self.events_through(adapter, "turn.completed")
+        metrics = [e.payload for e in events if e.type == "turn.metrics"]
+        self.assertEqual(len(metrics), 3)
+        self.assertTrue(all(m["turn_id"] == receipt["turn_id"] for m in metrics))
+        self.assertEqual(metrics[0]["input_tokens"], 120)
+        self.assertNotIn("output_tokens", metrics[0])
+        self.assertEqual(metrics[1]["output_tokens"], 35)
+        self.assertNotIn("input_tokens", metrics[1])
+        self.assertEqual((metrics[2]["input_tokens"], metrics[2]["output_tokens"], metrics[2]["duration_ms"]), (120, 40, 420))
+        meta = adapter.get_thread(receipt["thread_id"])["messages"][-1]["meta"]
+        self.assertEqual((meta["input_tokens"], meta["output_tokens"], meta["duration_ms"]), (120, 40, 420))
+
+    def test_native_quota_error_classification_and_normal_error_fidelity(self):
+        quota_cases = (
+            ("result_429", lambda sid: [dict(result(sid, error=True), result="API Error: 429 Too Many Requests")], 0, b""),
+            ("result_subtype", lambda sid: [dict(result(sid, error=True), subtype="usage_limit_exceeded", result="Limit hit")], 0, b""),
+            ("result_error_obj", lambda sid: [dict(result(sid, error=True), error={"type": "rate_limit_error", "message": "Try later"})], 0, b""),
+            ("error_frame", lambda sid: [{"type": "error", "error": {"type": "rate_limit_error", "message": "Rate limited"}}], 1, b""),
+            ("stderr_429", lambda sid: [], 1, b"Error: HTTP 429 Too Many Requests\n"),
+        )
+        for label, frames, code, noise in quota_cases:
+            with self.subTest(case=label):
+                adapter, _, _ = self.make_fixture(frames=frames, code=code, noise=noise)
+                adapter.start_turn(TurnRequest("go"))
+                failed = self.events_through(adapter, "turn.failed")[-1]
+                self.assertEqual(failed.payload.get("code"), "rate_limited")
+                self.assertFalse(failed.payload["cancelled"])
+
+        normal_cases = (
+            ("syntax_line_429", lambda sid: [dict(result(sid, error=True), result="Syntax error on line 429")], 0, b""),
+            ("negated_rate_limit", lambda sid: [dict(result(sid, error=True), result="not rate limited")], 0, b""),
+            ("stderr_return_code", lambda sid: [], 1, b"process returned code 429\n"),
+            ("stderr_disk_quota", lambda sid: [], 1, b"disk quota exceeded\n"),
+        )
+        for label, frames, code, noise in normal_cases:
+            with self.subTest(case=label):
+                adapter, _, _ = self.make_fixture(frames=frames, code=code, noise=noise)
+                adapter.start_turn(TurnRequest("go"))
+                failed = self.events_through(adapter, "turn.failed")[-1]
+                self.assertNotEqual(failed.payload.get("code"), "rate_limited")
+                self.assertFalse(failed.payload["cancelled"])
+
+        # User cancellation must never be classified as rate_limited even if stderr mentions 429.
+        cancel_adapter, _, _ = self.make_fixture(hold=True, noise=b"HTTP 429 retry\n")
+        tid = cancel_adapter.start_turn(TurnRequest("hold"))["thread_id"]
+        self.events_through(cancel_adapter, "turn.delta")
+        cancel_adapter.steer_or_stop(tid, "stop")
+        cancelled = self.events_through(cancel_adapter, "turn.failed")[-1]
+        self.assertTrue(cancelled.payload["cancelled"])
+        self.assertNotIn("code", cancelled.payload)
+
     def test_production_line_budget(self):
         package = Path(__file__).resolve().parents[1] / "hyperade_adapter_claude_code"
         count = sum(len(p.read_bytes().splitlines()) for p in package.rglob("*.py"))

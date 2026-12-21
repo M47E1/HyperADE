@@ -224,6 +224,8 @@ export type ApprovalDecision = 'accept' | 'decline' | 'cancel' | { optionId: str
 export interface ThreadUsageSummary {
   turns_with_metrics: number;
   has_tokens: boolean;
+  has_input_tokens?: boolean;
+  has_output_tokens?: boolean;
   total_input_tokens: number;
   total_output_tokens: number;
   total_duration_ms: number;
