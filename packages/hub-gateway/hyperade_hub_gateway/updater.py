@@ -147,7 +147,9 @@ class UpdateManager:
                 result = subprocess.run(
                     ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "status",
                      "--porcelain=v1", "--untracked-files=normal"],
-                    cwd=self.root, capture_output=True, timeout=3, check=True)
+                    cwd=self.root, stdin=subprocess.DEVNULL, capture_output=True, timeout=3, check=True,
+                    **({"creationflags": subprocess.CREATE_NO_WINDOW}
+                       if hasattr(subprocess, "CREATE_NO_WINDOW") else {}))
                 return "source_dirty" if result.stdout else "source_clean", None
             except (OSError, subprocess.SubprocessError):
                 return "source_dirty", None

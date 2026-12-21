@@ -1,5 +1,6 @@
 import hashlib
 import json
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -203,3 +204,18 @@ class UpdateTests(unittest.TestCase):
             digest = updater._fetch(updater.RELEASES + "/download/v1.2.3/HyperADE-v1.2.3-win-x64-full.zip",
                                     1024, asset=True, output=out)
             self.assertEqual(digest, hashlib.sha256(b"abc").hexdigest())
+
+    def test_deployment_git_status_uses_devnull_and_no_window(self):
+        with tempfile.TemporaryDirectory() as temp:
+            manager = self._manager(Path(temp).resolve())
+            manager.root.mkdir()
+            (manager.root / ".git").mkdir()
+            fake = subprocess.CompletedProcess([], 0, stdout=b"", stderr=b"")
+            with patch.object(updater.subprocess, "run", return_value=fake) as run_mock:
+                self.assertEqual(manager._deployment(), ("source_clean", None))
+            kwargs = run_mock.call_args.kwargs
+            self.assertEqual(kwargs["stdin"], subprocess.DEVNULL)
+            if hasattr(subprocess, "CREATE_NO_WINDOW"):
+                self.assertEqual(kwargs["creationflags"], subprocess.CREATE_NO_WINDOW)
+            else:
+                self.assertNotIn("creationflags", kwargs)
