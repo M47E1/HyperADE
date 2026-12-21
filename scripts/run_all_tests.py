@@ -159,8 +159,11 @@ def affected_suites(files):
 
 
 def timings_path(repo):
+    temp = Path(tempfile.gettempdir()).resolve()
+    if temp.is_relative_to(repo):
+        return None
     key = hashlib.sha256(str(repo).encode("utf-8")).hexdigest()[:12]
-    return Path(tempfile.gettempdir()) / f"hyperade-test-timings-{key}.json"
+    return temp / f"hyperade-test-timings-{key}.json"
 
 
 def read_timings(path):
@@ -194,9 +197,14 @@ def inspect_file(name, path):
     tags = set()
     if name in ("git-ops", "git-diff") or any(s in path.name for s in ("checkpoint", "worktree", "git_")):
         tags.add("git_heavy")
-    if name in ("hub-gateway", "node-agent"):
+    if name in ("hub-gateway", "node-agent") or any(s in source for s in (
+        b"HTTPConnection", b"ThreadingHTTPServer", b"HTTPServer", b"HubServer", b"Gateway(",
+    )):
         tags.add("http_heavy")
-    if any(s in source for s in (b"build_portable", b"package_portable", b"build_modules", b"audit_compliance")):
+    if any(s in source for s in (
+        b"build_portable", b"package_portable", b"build_modules", b"audit_compliance",
+        b"package-win", b"build_node_pyz",
+    )):
         tags.add("repo_scanner")
     count = 0
     for node in ast.walk(ast.parse(source, filename=str(path))):

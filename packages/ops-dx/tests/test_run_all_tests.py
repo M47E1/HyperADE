@@ -92,6 +92,19 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual([s.index for s in shards if s.name == "protocol"], [0, 1])
             self.assertEqual(len([s for s in shards if s.file and s.name == "hub-gateway"]), 2)
 
+    def test_ops_dx_resource_tags(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "test_example.py"
+            for source, tag in (
+                ('"package-win.ps1"', "repo_scanner"),
+                ("build_node_pyz()", "repo_scanner"),
+                ("HTTPConnection()", "http_heavy"),
+                ("Gateway()", "http_heavy"),
+            ):
+                with self.subTest(source=source):
+                    path.write_text(source, encoding="utf-8")
+                    self.assertEqual(runner.inspect_file("ops-dx", path)[1], {tag})
+
     def test_hub_smoke_runs_once_in_direct_and_split_modes(self):
         def discover(*args, **kwargs):
             return unittest.TestSuite([unittest.FunctionTestCase(lambda: None)])
@@ -138,9 +151,13 @@ class RunnerTests(unittest.TestCase):
             done = list(runner.dispatch(ROOT, shards, history, 1, 1, 1))
         self.assertEqual([s.file for s, _ in done], ["failed", "long", "short"])
 
+    def test_timings_path_skips_repo_temp(self):
+        with patch.object(tempfile, "gettempdir", return_value=str(ROOT / "tmp")):
+            self.assertIsNone(runner.timings_path(ROOT))
+
     def test_timings_are_optional_and_atomic(self):
-        self.assertEqual(runner.timings_path(ROOT).parent, Path(tempfile.gettempdir()))
         with tempfile.TemporaryDirectory() as folder:
+            self.assertEqual(runner.timings_path(Path(folder).resolve()).parent, Path(tempfile.gettempdir()).resolve())
             cache = Path(folder) / "cache.json"
             self.assertEqual(runner.read_timings(cache), {})
             for invalid in ("{", "[]", '{"x": null}', '{"x": {"ok": true, "wall": "bad"}}'):
