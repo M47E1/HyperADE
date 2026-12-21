@@ -212,10 +212,12 @@ test('first-run actions return to the same step, pause on settings navigation an
   const { hasCompletedOnboarding, loadOnboardingProgress } = await import(await moduleUrl('onboarding.ts'));
   const { default: Onboarding } = await import(await moduleUrl('views/OnboardingModal.tsx', {
     ...viewImports, '../types': typesUrl,
-    '../native': data('export const isNative = () => false, createDesktopShortcut = () => {};'),
-    '../state': data('export const useStore = select => select({ nodes: [], theme: { preset: "dark" } });'),
-    './TopbarTools': data('export const ThemePresets = "presets", ThemeSwitches = "switches";'),
-    'preact/hooks': data('export const useState = v => [v, () => {}], useEffect = () => {};'),
+    '../hud': data('export const Emblem = "emblem";'),
+    '../icons': data('export const Check = "check";'),
+    '../native': data('export const isNative = () => false, post = () => {};'),
+    '../state': data('export const useStore = select => select({ nodes: [], theme: { preset: "dark", sprite_enabled: true } });'),
+    '../updatePreferences': data('export const autoCheckUpdates = () => true, saveAutoCheckUpdates = () => true;'),
+    'preact/hooks': data('export const useState = v => [typeof v === "function" ? v() : v, () => {}], useEffect = () => {};'),
   }, src => src.replace("import './onboarding.css';", '')));
   const { default: AddCompute } = await import(await moduleUrl('views/AddComputeModal.tsx', viewImports));
   // Run the shell's actual callbacks, banner and dialog gates without mounting unrelated network effects.
@@ -273,22 +275,23 @@ test('first-run actions return to the same step, pause on settings navigation an
     assert.equal(hasCompletedOnboarding(), false);
   };
   atStep(0);
+  draw().click('next');
+  atStep(1);
   draw().click('setupAgentsNow');
   assert.equal(location.hash, '#settings/agents');
-  paused(0);
+  paused(1);
   draw().click('resumeOnboarding');
-  atStep(0);
-  draw().click('next');
-  for (const [key, type] of [['addCompute', 'compute'], ['pairHosts', 'pair']]) {
+  atStep(1);
+  for (const [action, type] of [['onAddCompute', 'compute'], ['onOpenPair', 'pair']]) {
     for (const colab of [false, true]) {
-      draw().click(key);
+      draw().setupActions[action]();
       assert.equal(draw().tour, null);
       if (colab) draw().props(type).onOpenColab();
       draw().props(colab ? 'colab' : type).close();
       atStep(1);
     }
   }
-  draw().click('addCompute');
+  draw().setupActions.onAddCompute();
   draw().click('loadCompute');
   assert.equal(location.hash, '#settings/extensions');
   paused(1);
@@ -347,7 +350,7 @@ test('first-run actions return to the same step, pause on settings navigation an
   paused(0); // First load directly on Settings, with both stores unavailable.
   draw().click('resumeOnboarding');
   draw().click('next');
-  draw().click('addCompute');
+  draw().setupActions.onAddCompute();
   draw().click('loadCompute');
   paused(1);
   draw().click('resumeOnboarding');

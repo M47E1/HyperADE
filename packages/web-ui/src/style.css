@@ -465,7 +465,7 @@
     clip-path: var(--chamfer-top-6);
   }
 
-  .top-right button.chip,.top-right button.sprite-quick-pill {
+  .top-right button.chip {
     clip-path: var(--chamfer-top-4);
   }
 
@@ -477,13 +477,18 @@
 
   .theme-dot {
     position: relative;
-    width: 22px;
-    height: 22px;
+    width: 25px;
+    height: 24px;
     border: 2px solid var(--panel);
+    border-radius: 3px;
+    clip-path: none;
+    transform: skewX(-14deg);
     outline: 1px solid color-mix(in srgb,var(--hair) 65%,transparent);
     color: #211723;
-    border-radius: 50%;
-    clip-path: none;
+  }
+
+  .theme-dot svg {
+    transform: skewX(14deg);
   }
 
   .theme-dot::after {
@@ -681,6 +686,24 @@
     }
   }
 
+  .app-version-badge {
+    position: fixed;
+    right: 16px;
+    bottom: 8px;
+    z-index: 2;
+    pointer-events: none;
+    font: 9px var(--mono);
+    letter-spacing: 1px;
+    color: var(--muted);
+    opacity: .78;
+  }
+
+  .app.is-commander .app-version-badge {
+    right: 14px;
+    bottom: 4px;
+    opacity: .64;
+  }
+
   @media (max-width:890px) {
     .app.is-mobile {
       width: 100%;
@@ -838,8 +861,8 @@
     }
 
     .app.is-mobile .theme-dot {
-      width: 18px;
-      height: 18px;
+      width: 21px;
+      height: 20px;
     }
 
     .mobile-tabs button>span:last-child {

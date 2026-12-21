@@ -24,7 +24,7 @@ export function ThemePresets({ preset, disabled, chooseTheme, onPick }: SwitchPr
   return <div class="theme-switch" role="group" aria-label={t('themePresets')}>
     {(Object.keys(presets) as Preset[]).map(id => <button key={id} type="button" class={'theme-dot ' + id}
       aria-label={t(presets[id].label)} title={t(presets[id].label)} aria-pressed={id === preset}
-      disabled={disabled} onClick={() => { chooseTheme({ preset: id }); onPick?.(id); }}>{preset === id && <Check size={10}/>}</button>)}
+      disabled={disabled} onClick={() => { chooseTheme({ preset: id }); onPick?.(id); }}>{preset === id && <Check size={12}/>}</button>)}
   </div>;
 }
 
@@ -55,12 +55,11 @@ function hasActiveTurns() {
     state.pendingApprovals > 0 || state.inboxCount > 0;
 }
 
-export function useTopbarTools({ preset, mobile, disabled, inSettings, openSettings, chooseTheme, setInbox }: SwitchProps & {
-  preset: Preset; mobile: boolean; inSettings: boolean;
+export function useTopbarTools({ preset, disabled, inSettings, openSettings, chooseTheme, setInbox }: SwitchProps & {
+  preset: Preset; mobile?: boolean; inSettings: boolean;
   openSettings: () => void; setInbox: (open: boolean) => void;
 }) {
   const setInboxCount = store.setInboxPending;
-  const spriteEnabled = store.useStore(state => state.theme.sprite_enabled);
   const canCheck = store.useStore(state => state.mesh?.can_check_update === true && !state.switching);
   const demo = store.useStore(state => state.demo === true || state.mesh?.demo_mode === true);
   const inboxReady = store.useStore(state => Boolean(state.mesh) && !state.switching) && !demo;
@@ -70,37 +69,12 @@ export function useTopbarTools({ preset, mobile, disabled, inSettings, openSetti
   const [info, setInfo] = useState<UpdateCheck>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  const [showSpritePill, setShowSpritePill] = useState(false);
   const inboxCount = store.useStore(state => state.inboxCount);
   const request = useRef<AbortController>();
   const preparedRef = useRef('');
   const directInstallRef = useRef(false);
   const openRef = useRef(false);
   openRef.current = open;
-  const spriteTimer = useRef<ReturnType<typeof setTimeout>>();
-
-  function revealSpritePill() {
-    if (commercial || mobile) return;
-    setShowSpritePill(true);
-    if (spriteTimer.current) clearTimeout(spriteTimer.current);
-    spriteTimer.current = setTimeout(() => {
-      spriteTimer.current = undefined;
-      setShowSpritePill(false);
-    }, 10_000);
-  }
-
-  useEffect(() => {
-    if (!mobile) return;
-    setShowSpritePill(false);
-    if (spriteTimer.current) {
-      clearTimeout(spriteTimer.current);
-      spriteTimer.current = undefined;
-    }
-  }, [mobile]);
-
-  useEffect(() => () => {
-    if (spriteTimer.current) clearTimeout(spriteTimer.current);
-  }, []);
 
   async function check(force = false) {
     if (!canCheck || request.current) return;
@@ -191,18 +165,12 @@ export function useTopbarTools({ preset, mobile, disabled, inSettings, openSetti
   }, [inboxReady]);
 
   const inboxTitle = inboxCount > 0 ? t('inboxPending', { count: inboxCount }) : t('inboxTitle');
-  const spriteTitle = spriteEnabled ? t('switchToMinimal') : t('switchToSprites');
   const readyToRestart = !!preparedVersion && preparedVersion === badge;
   const updatePillLabel = badge
     ? (readyToRestart ? t('restartUpdatePill', { version: badge }) : t('newVersionPill', { version: badge }))
     : '';
   const buttons = <>
-    <ThemePresets preset={preset} disabled={disabled} chooseTheme={chooseTheme} onPick={revealSpritePill}/>
-    {!commercial && !mobile && showSpritePill && <button type="button" class="chip sprite-quick-pill" disabled={disabled}
-      title={spriteTitle} aria-label={spriteTitle}
-      onClick={() => { chooseTheme({ sprite_enabled: !spriteEnabled }); revealSpritePill(); }}>
-      {spriteEnabled ? t('minimal') : t('sprites')}
-    </button>}
+    <ThemePresets preset={preset} disabled={disabled} chooseTheme={chooseTheme}/>
     {!demo && inboxCount > 0 && <button type="button" class="shell-settings shell-inbox" aria-haspopup="dialog"
       disabled={demo || disabled} title={inboxTitle} aria-label={inboxTitle} onClick={() => setInbox(true)}>
       <Inbox/>

@@ -380,7 +380,7 @@ test('Ctrl+K uses exactly the shell pages in both locales, including read-only a
     '../state': data('export const getCommanderBusy = () => {}, getState = () => ({}), useStore = () => {}, selectCommander = () => {};'),
   }, src => src.replace("import './commandPalette.css';", '')));
   const { paletteSlots } = await import(await moduleUrl('App.tsx', {}, src => {
-    const expression = src.match(/<CommandPalette[^]*?setup=\{canAdd \? setupActions : undefined\} slots=\{([^}]+)\}/)[1];
+    const expression = src.match(/<AddHubModal[^]*?setup=\{canAdd \? setupActions : undefined\} slots=\{([^}]+)\}/)[1];
     return 'export const paletteSlots = items => ' + expression;
   }));
   const main = ['topology', 'commander', 'rooms', 'automations', 'drop'];
@@ -522,15 +522,26 @@ test('1280px toolbar, 390px safe areas, passive mission text and no left accent 
   });
 });
 
-test('AddHubModal renders 3 plain-language wizard cards and dispatches every route action', async () => {
+test('AddHubModal renders 3 Start Hub layers and dispatches every route action', async ctx => {
+  locationFor(ctx);
   const { default: AddHubModal } = await import(await moduleUrl('views/AddHubModal.tsx', {
-    ...jsx, '../ui': data('export function Modal({ title, children }) { return { type: "modal", props: { title, children } }; }'),
+    ...jsx,
+    'preact/hooks': data('export const useState = v => [typeof v === "function" ? v() : v, () => {}], useEffect = () => {}, useMemo = fn => fn(), useRef = v => ({ current: v });'),
+    '../icons': hubImports['../icons'],
+    '../kit': data('export const lazy = load => load;'),
+    '../onboarding': await moduleUrl('onboarding.ts'),
+    '../routeApi': data('export const readThreads = async () => ({ threads: [] });'),
+    '../state': data('export const getCommanderBusy = () => "", selectCommander = () => {}, useStore = f => f({ nodes: [], selection: { node: "", adapter: "", workspace: "", thread: "" }, theme: { preset: "dark", sprite_enabled: true }, epoch: 0, extensions: [] });'),
+    '../types': typesUrl,
+    '../ui': data('export function Modal({ title, children }) { return { type: "modal", props: { title, children } }; }'),
   }, src => src.replace("import './addHubModal.css';", '')));
   await i18n.withScope('modals', Promise.resolve());
   await i18n.setLocale('zh-CN');
   const fired = [];
   const tree = AddHubModal({
     close: () => fired.push('close'),
+    canAdd: true,
+    chooseTheme: patch => fired.push(patch),
     onOpenPair: () => fired.push('pair'),
     onOpenQr: () => fired.push('qr'),
     onOpenSsh: () => fired.push('ssh'),
@@ -542,8 +553,11 @@ test('AddHubModal renders 3 plain-language wizard cards and dispatches every rou
     : node.props?.children ? [node, ...walk(node.props.children)] : [node];
   const nodes = walk(tree);
   assert.equal(nodes.filter(n => n.type === 'section' && n.props.class === 'add-hub-card').length, 3);
-  const buttons = nodes.filter(n => n.type === 'button');
-  assert.equal(buttons.length, 6);
-  for (const btn of buttons) btn.props.onClick();
-  assert.deepEqual(fired, ['pair', 'qr', 'ssh', 'colab', 'compute', 'ext']);
+  const byLabel = label => nodes.find(n => n.type === 'button' && walk(n).some(c => c === label || c.props?.children === label));
+  for (const label of [i18n.t('addHubMobileQr'), i18n.t('pairHosts'), i18n.t('addHubSshBtn'), i18n.t('addHubColabBtn'), i18n.t('addHubLocalCompute'), i18n.t('startExtCenter')]) {
+    const btn = byLabel(label);
+    assert.ok(btn, label);
+    btn.props.onClick();
+  }
+  assert.deepEqual(fired, ['qr', 'pair', 'ssh', 'colab', 'compute', 'ext']);
 });

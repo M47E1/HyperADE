@@ -32,13 +32,8 @@
     color: var(--ink);
   }
 
-  .sprite-quick-pill {
-    min-height: 26px;
-    padding: 0 9px;
-    font: 600 11px/1 var(--ui);
-    color: var(--ink);
-    border: 1px solid var(--btn-border);
-    clip-path: var(--chamfer-top-4);
+  .start-hub-btn {
+    gap: 6px;
   }
 
   .app.is-mobile .add-menu-wrap>button {

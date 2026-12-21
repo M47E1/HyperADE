@@ -516,20 +516,23 @@ for (const trigger of ['inbox.updated', '409 needs_reconcile']) {
   });
 }
 
-test('mobile triage is lazy and first; onboarding offers direct access before optional public access', async ctx => {
+test('mobile triage is lazy and first; onboarding offers 2-card agent and edit habit choices on step 2', async ctx => {
   const home = await read('MobileHome.tsx');
   assert.ok(home.indexOf('<MobileTriageCard ') > 0 && home.indexOf('<MobileTriageCard ') < home.indexOf('<MobileMesh '));
   assert.match(home, /!data.demo && pending > 0/);
   assert.match(home, /lazyView\(.*import\('\.\/views\/MobileTriageCard'\)/);
   const { default: Onboarding } = await import(await view('OnboardingModal', {
-    '../state': data('export const useStore=f=>f({theme:{},nodes:[{transport:"loopback",tailscale_ip:"100.64.0.1",adapters:[]}]});'),
-    '../native': data('export const createDesktopShortcut=()=>{},isNative=()=>false;'),
-    './TopbarTools': data('export const ThemePresets="presets",ThemeSwitches="switches";'),
-    '../types': data('export const agentDisplay=()=>"",probeLabel={};'),
+    '../state': data('export const useStore=f=>f({theme:{preset:"dark",sprite_enabled:true},nodes:[{transport:"loopback",adapters:[{id:"codex",probe_status:"ready",online:true}]}]});'),
+    '../native': data('export const post=()=>{},isNative=()=>false;'),
+    '../hud': data('export const Emblem="emblem";'),
+    '../icons': data('export const Check="check";'),
+    '../updatePreferences': data('export const autoCheckUpdates=()=>true,saveAutoCheckUpdates=()=>true;'),
+    '../types': data('export const agentDisplay=id=>id,commercial=false,presets={dark:{label:"dark"},light:{label:"light"},geek:{label:"geek"}},probeLabel={ready:"connected"},spriteUrl=()=>"/s.webp";'),
   }));
-  const tree = mount(ctx, () => Onboarding({ open: true, step: 1 }))();
-  assert.match(text(tree), /Tailscale Direct.*100\.64\.0\.1.*firewall.*Cloudflare Access/);
-  assert.ok(!find(tree, 'details')[0].open);
+  const tree = mount(ctx, () => Onboarding({ open: true, step: 1, onStepChange: () => {}, onPause: () => {}, onComplete: () => {}, disabled: false, chooseTheme: () => {} }))();
+  const cards = find(tree, 'section').filter(n => String(n.class ?? '').includes('onboarding-card'));
+  assert.equal(cards.length, 2);
+  assert.match(text(tree), /codex/i);
   const qr = await read('views/QrModal.tsx');
   assert.match(qr, /<TailscalePanel[\s\S]*<details class="qr-advanced" onToggle=[\s\S]*advanced && <CloudflarePanel/);
 });

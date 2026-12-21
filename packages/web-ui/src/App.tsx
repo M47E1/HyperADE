@@ -31,7 +31,7 @@ function page(label: Key, short: Key, icon: ComponentType<{ active?: boolean }>,
 const routes = {
   topology: page('topology', 'map', TopoIcon, () => import('./views/TopologyView')),
   commander: page('commander', 'commander', CmdIcon, () => withScope('commander', import('./views/CommanderView'))),
-  rooms: page('rooms', 'rooms', ChatIcon, () => withScope('room', import('./views/RoomView'))),
+  rooms: page('rooms', 'roomsShort', ChatIcon, () => withScope('room', import('./views/RoomView'))),
   automations: page('automations', 'autoShort', Activity, () => withScope('room', import('./views/AutomationsView'))),
   drop: page('drop', 'files', Send, () => withScope('drop', import('./views/DropView'))),
   theme: page('settings', 'settings', Emblem, () => withScope('settings', import('./views/ThemeView'))),
@@ -44,7 +44,6 @@ const QrModal = lazy(() => withScope('modals', import('./views/QrModal')));
 const hubTools = () => import('./views/HubConnection');
 const HubConnection = lazy(hubTools);
 const ExtensionTab = lazyView(() => hubTools().then(m => m.ExtensionTab));
-const CommandPalette = lazy(() => withScope('commander', import('./views/CommandPalette')));
 
 const UpdateModal = lazy(() => withScope('modals', import('./views/UpdateModal')));
 
@@ -55,6 +54,31 @@ export function pushTarget(hash: unknown) {
   const sensitive = /ticket|token|authorization|cookie|password|passwd|passphrase|secret|key|bearer|session[_-]?id|\b(?:sk-|gh[pousr]_|eyJ)[\w-]+|[0-9a-f]{32}/i;
   if (!match || match.slice(1).some(id => sensitive.test(id))) return;
   return { node: match[1], adapter: match[2], thread: match[3], workspace: '' };
+}
+
+const safeTargetId = (value: unknown, max: number) =>
+  typeof value === 'string' && value.length <= max && /^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$/.test(value);
+
+export function automationTargetHash(detail: Record<string, unknown> | undefined): string {
+  if (!detail || typeof detail !== 'object') return '#automations';
+  const kind = detail.target_type ?? detail.targetType ?? detail.kind;
+  const node = detail.node_id ?? detail.node;
+  const adapter = detail.adapter_id ?? detail.adapter;
+  const thread = detail.thread_id ?? detail.thread;
+  if (kind === 'thread' && safeTargetId(node, 32) && safeTargetId(adapter, 32) && safeTargetId(thread, 48)) {
+    const candidate = `#commander?node=${node}&adapter=${adapter}&thread=${thread}`;
+    if (pushTarget(candidate)) return candidate;
+  }
+  if (kind === 'room') return '#rooms';
+  return '#automations';
+}
+
+export function isAllowedNavigateHash(hash: unknown): hash is string {
+  if (typeof hash !== 'string' || !hash.startsWith('#')) return false;
+  if (['#topology', '#commander', '#rooms', '#automations', '#drop', '#inbox', '#theme', '#settings'].includes(hash)) return true;
+  if (/^#settings\/(?:general|agents|compute|extensions|appearance)$/.test(hash)) return true;
+  if (/^#ext\/[a-z0-9][a-z0-9_-]{0,31}\/\d+$/.test(hash)) return true;
+  return Boolean(pushTarget(hash));
 }
 
 export interface SetupActions {
@@ -145,10 +169,11 @@ export default function App() {
   const [themeError, setThemeError] = useState('');
   useEffect(() => setThemeError(''), [tab, offline]);
   const [opening, setOpening] = useState(!location.hash || location.hash === '#');
-  const [palette, setPalette] = useState(false);
   const [inbox, setInbox] = useState(false);
   const [dialog, setDialog] = useState<'add' | 'compute' | 'colab' | 'pair' | 'ssh' | 'qr'>();
+  const [focusSearch, setFocusSearch] = useState(false);
   const [notice, setNotice] = useState('');
+  const [autoNotice, setAutoNotice] = useState<{ text: string; hash: string; error?: boolean }>();
   const [onboarded, setOnboarded] = useState(hasCompletedOnboarding);
   const [progress, setProgress] = useState(() => loadOnboardingProgress(tab === 'theme'));
   const { step: onboardingStep, paused: onboardingPaused } = progress;
@@ -192,7 +217,8 @@ export default function App() {
     onOpenPair: () => setDialog('pair'),
     onReopenOnboarding: reopenOnboarding,
   };
-  const closeDialog = () => setDialog(undefined);
+  const openStartHub = (search: boolean) => { setFocusSearch(search); setDialog('add'); };
+  const closeDialog = () => { setDialog(undefined); setFocusSearch(false); };
   const preset = Object.hasOwn(presets, theme.preset) ? theme.preset : 'dark';
   const wallpaper = themeAsset(wallpaperFor(theme, preset));
   const Active = Object.hasOwn(routes, tab) ? routes[tab as keyof typeof routes].view : undefined;
@@ -213,7 +239,7 @@ export default function App() {
       if (modal && !(settingsShortcut && modal.querySelector('.onboarding'))) return;
       if (key === 'k') {
         event.preventDefault();
-        setPalette(true);
+        openStartHub(true);
       } else if (settingsShortcut) {
         event.preventDefault();
         openSettings();
@@ -226,8 +252,52 @@ export default function App() {
   }, [onboarded]);
 
   useEffect(() => {
-    if (!canAdd) setDialog(undefined);
-  }, [canAdd, epoch]);
+    if (!canAdd) setDialog(current => current === 'add' ? current : undefined);
+  }, [canAdd]);
+  useEffect(() => {
+    setDialog(undefined);
+    setFocusSearch(false);
+  }, [epoch]);
+
+  useEffect(() => {
+    const onNavigateHash = (event: Event) => {
+      const hash = (event as CustomEvent).detail?.hash;
+      if (isAllowedNavigateHash(hash)) location.hash = hash;
+    };
+    const onAutomationFinished = (event: Event) => {
+      const detail = (event as CustomEvent).detail as Record<string, unknown> | undefined;
+      if (!detail || detail.notify_desktop === false) return;
+      try { if (localStorage.getItem('hyperade-desktop-notify') === '0') return; } catch { /* default enabled */ }
+      const name = typeof detail.auto_name === 'string' && detail.auto_name.trim()
+        ? detail.auto_name.trim()
+        : typeof detail.name === 'string' && detail.name.trim() ? detail.name.trim() : t('automations');
+      const ok = detail.status === 'ok';
+      const title = t(ok ? 'autoNotifyDoneTitle' : 'autoNotifyFailTitle', { name });
+      const body = typeof detail.summary === 'string' && detail.summary.trim()
+        ? detail.summary.trim().slice(0, 140)
+        : typeof detail.error === 'string' && detail.error.trim()
+          ? detail.error.trim().slice(0, 140)
+          : t(ok ? 'autoNotifyDoneBody' : 'autoNotifyFailBody');
+      const hash = automationTargetHash(detail);
+      if (native) {
+        post('desktop_notify:' + JSON.stringify({ title, body, error: !ok, hash }));
+      } else {
+        if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+          try {
+            const note = new Notification(title, { body });
+            note.onclick = () => { window.focus?.(); location.hash = hash; note.close(); };
+          } catch { /* Browser may disallow Notification constructor. */ }
+        }
+        setAutoNotice({ text: title, hash, error: !ok });
+      }
+    };
+    window.addEventListener('hyperade:navigate-hash', onNavigateHash);
+    window.addEventListener('automation.run_finished', onAutomationFinished);
+    return () => {
+      window.removeEventListener('hyperade:navigate-hash', onNavigateHash);
+      window.removeEventListener('automation.run_finished', onAutomationFinished);
+    };
+  }, []);
 
   async function chooseTheme(patch: Partial<ThemeConfig>) {
     if (themeBusy || switching || !ready) return;
@@ -299,7 +369,7 @@ export default function App() {
   }, [opening]);
   useEffect(() => {
     if (demo && location.hash.startsWith('#ext/')) syncRoute();
-    if (demo) setNotice('');
+    if (demo) { setNotice(''); setAutoNotice(undefined); }
   }, [demo]);
   useEffect(() => {
     if (connection !== 'live') return;
@@ -373,17 +443,15 @@ export default function App() {
     + (mobile ? ' is-mobile' : '') + (native ? ' desktop-shell' : '')} data-wallpaper={Boolean(wallpaper)}>
     <a href="#main" class="skip-link" onClick={event => { event.preventDefault(); document.getElementById('main')?.focus(); }}>{t('skip')}</a>
     <header class={native ? 'top native-top' : 'top'} onMouseDown={e => titleMouse(e, 'drag')} onDblClick={e => titleMouse(e, 'maximize')}>
-      <a class="brand" href="#topology"><img src="/pick.svg" alt=""/><b>Hyper <span>ADE</span></b><small>v1.2.0</small></a>
+      <a class="brand" href="#topology"><img src="/pick.svg" alt=""/><b>Hyper <span>ADE</span></b><small>v1.3.0</small></a>
       {!mobile && nav}
       <div class="top-right">
-        {!mobile && <button type="button" class="shell-settings shell-search-btn" aria-haspopup="dialog" aria-keyshortcuts="Control+k Meta+k"
-          title={t('commandPalette')} aria-label={t('commandPalette')} onClick={() => setPalette(true)}>
-          <SearchIcon size={16}/>
-        </button>}
-        {canAdd && <div class="add-menu-wrap">
-          <button type="button" class="primary" aria-haspopup="dialog"
-            onClick={() => setDialog('add')}>{t('add')}</button>
-        </div>}
+        <div class="add-menu-wrap">
+          <button type="button" class="primary start-hub-btn" aria-haspopup="dialog" aria-keyshortcuts="Control+k Meta+k"
+            title={t('startHubTooltip')} onClick={() => openStartHub(false)}>
+            <SearchIcon size={15}/><span>{t('startHub')}</span>
+          </button>
+        </div>
         {buttons}
       </div>
       <WindowControls/>
@@ -400,6 +468,7 @@ export default function App() {
         {waiting && !switching && <button class="approval-jump" type="button" onClick={() => jumpToApproval(waiting)}>{t('waiting')}</button>}
         {!offline && (modeError || themeError) && <Notice error>{modeError || themeError}</Notice>}
         {notice && !demo && <Notice>{notice} <button type="button" class="chip" onClick={() => setNotice('')}>{t('close')}</button></Notice>}
+        {autoNotice && !demo && <Notice error={autoNotice.error}>{autoNotice.text} <a href={autoNotice.hash} onClick={() => setAutoNotice(undefined)}>{t('autoNotifyOpen')}</a> <button type="button" class="chip" onClick={() => setAutoNotice(undefined)}>{t('close')}</button></Notice>}
         {failure && <div class="row wrap"><Notice error>{failure}</Notice><button type="button" onClick={() => void refreshMesh()}>{t('reconnect')}</button></div>}
         {switching ? <Notice>{t('switching')}</Notice> : opening ? null : <ViewBoundary key={`${tab}:${epoch}`}>
           {Active ? <Active {...setupActions}/>
@@ -408,20 +477,20 @@ export default function App() {
         </ViewBoundary>}
     </main>
     {mobile && nav}
+    {!mobile && tab !== 'topology' && <span class="app-version-badge" aria-label={t('footer')}>{t('footer')}</span>}
     {update && <UpdateModal {...update}/>}
     {inbox && inboxReady &&
       <DecisionInbox revision={pending} localSetup={localSetup} onCount={setInboxCount} close={() => setInbox(false)}/>}
-    {palette && !switching &&
-      <CommandPalette close={() => setPalette(false)} chooseTheme={chooseTheme} disabled={!ready || themeBusy}
-        setup={canAdd ? setupActions : undefined} slots={items.filter(item => item !== null)}/>}
+    {dialog === 'add' && !switching && <AddHubModal close={closeDialog} canAdd={canAdd} focusSearch={focusSearch}
+      disabled={!ready || offline || switching || themeBusy} chooseTheme={chooseTheme}
+      setup={canAdd ? setupActions : undefined} slots={items.filter(item => item !== null)}
+      onOpenPair={setupActions.onOpenPair} onOpenQr={() => setDialog('qr')} onOpenSsh={() => setDialog('ssh')}
+      onOpenColab={setupActions.onOpenColab} onAddCompute={setupActions.onAddCompute}
+      onAddPeripheral={openExtensionSetup}/>}
     {canAdd && <>
       {!onboarded && <OnboardingModal open={!onboardingPaused && !dialog && !inbox} onComplete={finishOnboarding} onPause={pauseOnboarding}
         step={onboardingStep} onStepChange={step => setProgress({ step, paused: false })} disabled={themeBusy} chooseTheme={chooseTheme}
         onAddCompute={setupActions.onAddCompute} onOpenPair={setupActions.onOpenPair}/>}
-      {dialog === 'add' && <AddHubModal close={closeDialog} onOpenPair={setupActions.onOpenPair}
-        onOpenQr={() => setDialog('qr')} onOpenSsh={() => setDialog('ssh')}
-        onOpenColab={setupActions.onOpenColab} onAddCompute={setupActions.onAddCompute}
-        onAddPeripheral={openExtensionSetup}/>}
       {dialog === 'compute' && <AddComputeModal close={closeDialog} onOpenColab={setupActions.onOpenColab}
         onLoadPlugin={openExtensionSetup}/>}
       {dialog === 'pair' && <PairModal close={closeDialog} onNotice={setNotice} onOpenColab={setupActions.onOpenColab}/>}

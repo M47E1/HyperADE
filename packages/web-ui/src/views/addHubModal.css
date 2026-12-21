@@ -1,4 +1,8 @@
 @layer views {
+  .start-hub {
+    gap: 12px;
+  }
+
   .add-hub-grid {
     display: grid;
     gap: 12px;
@@ -28,5 +32,131 @@
 
   .add-hub-actions {
     margin-top: 4px;
+  }
+
+  .start-theme-btn {
+    gap: 8px;
+  }
+
+  .start-theme-btn[aria-pressed=true] {
+    border-color: var(--accent-ink);
+    background: color-mix(in srgb,var(--accent) 16%,var(--card));
+  }
+
+  .start-theme-btn .theme-dot {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 18px;
+    height: 17px;
+    flex: none;
+    pointer-events: none;
+  }
+
+  .start-hub-results {
+    min-height: 180px;
+  }
+
+  .start-hub-list {
+    display: grid;
+    gap: 4px;
+    max-height: 46dvh;
+    overflow: auto;
+  }
+
+  .start-hub-option {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    width: 100%;
+    min-height: 40px;
+    padding: 8px 12px;
+    text-align: start;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    background: transparent;
+    border-color: transparent;
+    clip-path: var(--chamfer-6);
+  }
+
+  .start-hub-option:is(:hover,[aria-selected=true]) {
+    background: var(--card);
+    color: var(--accent-ink);
+    border-color: color-mix(in srgb,var(--accent) 42%,var(--hair));
+  }
+
+  .start-hub-opt-main {
+    display: grid;
+    gap: 2px;
+    min-width: 0;
+  }
+
+  .start-hub-opt-main strong {
+    font-size: 13px;
+    font-weight: 600;
+  }
+
+  .start-hub-opt-desc {
+    font: 400 11px/1.35 var(--ui);
+    color: var(--muted);
+  }
+
+  .start-hub-opt-tag {
+    flex: none;
+    padding: 2px 7px;
+    font: 600 10px/1.2 var(--mono);
+    background: var(--panel);
+    color: var(--muted);
+    clip-path: var(--chamfer-4);
+  }
+
+  .start-hub-search {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 4px 10px;
+    background: var(--well-bg);
+    border: 1px solid color-mix(in srgb,var(--hair) 80%,transparent);
+    border-radius: var(--ctrl-radius,6px);
+  }
+
+  .start-hub-search:focus-within {
+    border-color: var(--accent-ink);
+  }
+
+  .start-hub-search>svg {
+    color: var(--muted);
+    flex: none;
+  }
+
+  .start-hub-search>input {
+    flex: 1;
+    min-width: 0;
+    background: transparent;
+    padding: 6px 2px;
+    outline: none;
+  }
+
+  .start-hub-clear {
+    min-height: 26px;
+    width: 26px;
+    padding: 0;
+    flex: none;
+    background: transparent;
+    border-color: transparent;
+    color: var(--muted);
+    font-size: 16px;
+    line-height: 1;
+  }
+
+  .start-hub-clear:hover {
+    color: var(--ink);
+  }
+
+  :root[data-theme=light] .start-hub-option[aria-selected=true] {
+    background: color-mix(in srgb,var(--accent) 10%,var(--card));
+    outline: 1px solid var(--accent-ink);
+    outline-offset: -1px;
   }
 }

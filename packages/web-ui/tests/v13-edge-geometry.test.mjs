@@ -113,9 +113,15 @@ test('v1.3 three-zone geometry separates chamfered main/modal UI, rounded settin
   assert.equal(geekSettings['--ctrl-radius'], '4px');
   assert.equal(ruleProps(forms, 'dialog')['--bevel-on'], 'block');
 
+  // v8.0 skewed parallelogram theme swatches
+  const themeDot = ruleProps(style, '.theme-dot');
+  assert.equal(themeDot['border-radius'], '3px', '.theme-dot');
+  assert.equal(themeDot.transform, 'skewX(-14deg)', '.theme-dot');
+  assert.equal(themeDot['clip-path'], 'none', '.theme-dot');
+  assert.equal(ruleProps(style, '.theme-dot svg').transform, 'skewX(14deg)', '.theme-dot svg');
+
   // Zone 3: Circular optical / rotational primitives retain 50% radius and no chamfer clip
   for (const [css, sel] of [
-    [style, '.theme-dot'],
     [style, '.relay .orb'],
     [forms, '.dot'],
     [update, '.update-dot'],

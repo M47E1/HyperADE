@@ -76,8 +76,9 @@ test('native shortcut sends only the fixed bridge message; browser exposes no ac
   for (const action of ['get_shell_prefs', 'set_shortcut:on', 'set_shortcut:off', 'set_autostart:on', 'set_autostart:off',
     'set_close_action:tray', 'set_close_action:exit']) assert.ok(prefs.includes("'" + action + "'"));
   const onboarding = await readFile(new URL('../src/views/OnboardingModal.tsx', import.meta.url), 'utf8');
-  assert.match(onboarding, /hyperade:shortcut[\s\S]+createDesktopShortcut\(\)/);
-  assert.match(onboarding, /<Notice error=\{!shortcut.ok\}>\{shortcut.message\}/);
+  assert.match(onboarding, /hyperade:shell-prefs[\s\S]+hyperade:shortcut[\s\S]+post\('get_shell_prefs'\)/);
+  assert.match(onboarding, /set_shortcut:on[\s\S]+set_shortcut:off/);
+  assert.match(onboarding, /<Notice error=\{!shortcutNotice\.ok\}>\{shortcutNotice\.message\}/);
 });
 
 test('inline description saves only the node override and Escape cancels a subsequent blur', async t => {

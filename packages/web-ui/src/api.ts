@@ -126,11 +126,11 @@ export const controlTurn = (target: AgentTarget, id: string, action: 'steer' | '
   post<void>(`${threadPath(target, id)}/${action}`, { text, expected_turn_seq });
 
 export const frameEvents: readonly AgentEventType[] = ['turn.delta', 'turn.block', 'turn.metrics', 'turn.checkpoint'];
-const eventTypes = [
-  'drop.clip_added', 'drop.outbox_updated', 'approval.external', 'inbox.updated', 'mesh.updated', 'mesh.peer_paired', 'system.update_available', 'system.update_progress',
+const eventTypes: readonly string[] = [
+  'drop.clip_added', 'drop.outbox_updated', 'approval.external', 'inbox.updated', 'automation.run_finished', 'mesh.updated', 'mesh.peer_paired', 'system.update_available', 'system.update_progress',
   'room.updated', 'room.paused', 'thread.updated', 'turn.started', ...frameEvents,
   'turn.approval_required', 'turn.artifact', 'turn.completed', 'turn.failed', 'turn.stopped',
-] as const satisfies readonly AgentEventType[];
+] satisfies readonly (AgentEventType | 'automation.run_finished')[];
 const cursorOf = (n?: number | void) => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0 ? n : undefined;
 
 /** Read the SSE stream directly: native EventSource does not expose the Hub's comment heartbeats. */

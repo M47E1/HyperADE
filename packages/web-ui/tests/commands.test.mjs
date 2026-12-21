@@ -317,10 +317,12 @@ test('narrow chat reopens on reselect and focuses a new thread only after the pa
   assert.deepEqual(events, [true, 'focus']);
 });
 
-test('palette stays lazy with a clearly selected light-mode option', async () => {
+test('palette and Start hub stay lazy with a clearly selected light-mode option', async () => {
   const source = file => readFile(new URL('../src/' + file, import.meta.url), 'utf8');
-  assert.match(await source('App.tsx'), /const CommandPalette = lazy\(.*import\('\.\/views\/CommandPalette'\)/);
+  assert.match(await source('App.tsx'), /const AddHubModal = lazy\(.*import\('\.\/views\/AddHubModal'\)/);
+  assert.match(await source('views/AddHubModal.tsx'), /import\('\.\/CommandPalette'\)/);
   assert.match(await source('views/commandPalette.css'), /data-theme=light.*aria-selected=true[^{]*\{[^}]*outline:\s*1px solid/);
+  assert.match(await source('views/addHubModal.css'), /data-theme=light.*aria-selected=true[^{]*\{[^}]*outline:\s*1px solid/);
 });
 
 test('palette wraps arrow selection, handles empty search and runs Enter or Escape', async () => {

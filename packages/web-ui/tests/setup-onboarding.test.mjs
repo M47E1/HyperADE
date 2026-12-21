@@ -224,7 +224,8 @@ test('new and legacy hash routes open the right settings section; first-run pers
   assert.doesNotThrow(clearOnboardingCompleted);
   const app = await source('App.tsx');
   assert.match(app, /state\.mesh\?\.local_setup === true[\s\S]+const canAdd = ready && localSetup && !demo && !switching/);
-  assert.match(app, /\{canAdd && <div class="add-menu-wrap"/);
+  assert.match(app, /<div class="add-menu-wrap">[\s\S]+start-hub-btn[\s\S]+t\('startHub'\)/);
+  assert.match(app, /<AddHubModal[^>]*canAdd=\{canAdd\}/);
   assert.match(app, /const OnboardingModal = lazy\(\(\) => withScope\('modals', import\('\.\/views\/OnboardingModal'\)\)\)/);
   assert.match(app, /canAdd && <>\s*\{!onboarded && <OnboardingModal/);
   assert.match(app, /\(event.ctrlKey \|\| event.metaKey\)[\s\S]+event.key === ','[\s\S]+openSettings\(\)/);
