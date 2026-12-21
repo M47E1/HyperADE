@@ -15,7 +15,7 @@ function highlight(text: string, term: string) {
   return <>{text.slice(0, start)}<mark>{text.slice(start, end)}</mark>{text.slice(end)}</>;
 }
 
-export default function GlobalSearchModal({ close }: { close: () => void }) {
+export default function GlobalSearchModal({ close, trigger }: { close: () => void; trigger?: Element | null }) {
   const nodes = useStore(state => state.nodes);
   const busy = !!useStore(getCommanderBusy);
   const [query, setQuery] = useState('');
@@ -62,7 +62,7 @@ export default function GlobalSearchModal({ close }: { close: () => void }) {
     close();
   }
 
-  return <Modal title={t('globalSearch')} close={close}>
+  return <Modal title={t('globalSearch')} dirty={false} trigger={trigger} close={close}>
     <div class="stack command-palette global-search">
       <input autoFocus role="combobox" maxLength={256} aria-label={t('globalSearch')} placeholder={t('globalSearchHint')}
         aria-expanded="true" aria-controls="search-results" aria-activedescendant={active < 0 ? undefined : 'hit-' + active}

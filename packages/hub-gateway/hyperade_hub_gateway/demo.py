@@ -21,7 +21,11 @@ from hyperade_protocol.extensions import extension_query
 from .local import chunk_args, object_body
 from .remote import MEDIA_LIMIT, PREFIX, reply
 
-_HTML = b"<!doctype html><title>Demo report</title><h1>Release checklist</h1><p>Three simulated checks passed.</p>"
+_APPROVAL_REASON = "Approve simulated action?"
+_HTML = (b"<!doctype html><title>Demo report</title><h1>Release checklist</h1><p>Three simulated checks passed.</p>"
+         b"<script>addEventListener('keydown', e => {"
+         b"if (e.key === 'Escape' && !e.isComposing) parent.postMessage('preview:close', location.origin);"
+         b"});</script>")
 _SVG = (b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 90">'
         b'<rect width="240" height="90" fill="seagreen"/><text x="30" y="50" fill="white">Demo preview</text></svg>')
 _GIT_CHANGES = (("app.py", "M", " ", "-status = 'draft'\n+status = 'ready'\n"),
@@ -89,7 +93,7 @@ class DemoAdapter:
             active = self.active.get(thread)
             detail["running"] = active is not None
             req_id = active["approval"] if active else None
-            detail["pending_approvals"] = [{"request_id": req_id, "reason": "Approve simulated action?"}] if req_id else []
+            detail["pending_approvals"] = [{"request_id": req_id, "reason": _APPROVAL_REASON}] if req_id else []
             return detail
 
     def _emit(self, thread, event_type, **payload):
@@ -147,7 +151,8 @@ class DemoAdapter:
                 self._emit(thread, "turn.artifact", kind=kind, url=url)
             if "approval" in prompt.lower() or "approve" in prompt.lower():
                 active["approval"] = request_id = secrets.token_hex(10)
-                self._emit(thread, "turn.approval_required", request_id=request_id, text="Approve simulated action?")
+                self._emit(thread, "turn.approval_required", request_id=request_id,
+                           reason=_APPROVAL_REASON, text=_APPROVAL_REASON)
             else:
                 self._complete(thread, "Demo preview is ready.")
 

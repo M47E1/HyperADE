@@ -96,6 +96,7 @@
   }
 
   .cmd-switches {
+    container-type: inline-size;
     width: 100%;
     display: grid;
     grid-template-columns: minmax(0,1fr);
@@ -550,6 +551,34 @@
   @media (min-width:891px) and (max-width:1050px) {
     .cmd-engine-switch button {
       padding-inline: 5px;
+    }
+  }
+
+  @container (max-width:280px) {
+    .cmd-switch-group:has(.cmd-engine-switch, .cmd-pill-strip.is-engine) {
+      flex-wrap: wrap;
+    }
+
+    .cmd-engine-switch {
+      flex: 1 0 calc(var(--segments) * 32px + 6px);
+    }
+
+    .cmd-pill-strip.is-engine {
+      flex: 1 1 168px;
+      flex-wrap: wrap;
+    }
+
+    :is(.cmd-engine-switch, .cmd-pill-strip.is-engine) button[data-token] {
+      padding-inline: 2px;
+      gap: 3px;
+    }
+
+    :is(.cmd-engine-switch, .cmd-pill-strip.is-engine) button[data-token] span {
+      display: none;
+    }
+
+    :is(.cmd-engine-switch, .cmd-pill-strip.is-engine) button[data-token]::after {
+      content: attr(data-token);
     }
   }
 
@@ -1342,7 +1371,8 @@
   }
 
   .cmd-input-wrap>textarea::placeholder {
-    white-space: nowrap;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
   }
 
   .cmd-dock > form .compose-actions button:where(:not(.cmd-attach)) {
@@ -3778,6 +3808,11 @@
     overflow-wrap: anywhere;
   }
 
+  .cmd-turns:has(> .approval) {
+    padding-bottom: 20px;
+    scroll-padding-bottom: 20px;
+  }
+
   .cmd-chat .approval {
     flex: none;
     align-items: stretch;
@@ -4219,6 +4254,10 @@
     flex-wrap: wrap;
     gap: 6px;
     padding: 8px 10px;
+  }
+
+  .cmd-focus-badge[aria-hidden=true] {
+    visibility: hidden;
   }
 
   .cmd-split-head {

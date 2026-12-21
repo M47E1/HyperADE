@@ -228,6 +228,7 @@ export default {
   "downloadFile": "Download ·",
   "artifacts": "Generated artifacts",
   "download": "Download",
+  "previewExitHint": "Esc closes the preview. Inside the page, click × or the backdrop.",
   "closePreview": "Close preview",
   "external": "External link",
   "copying": "Copying…",

@@ -140,7 +140,8 @@ export function SetupPanel({ ready, demo, section }: { ready: boolean; demo: boo
   const [running] = useState({ current: false });
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState('');
+  const [failure, setError] = useState<unknown>();
+  const error = failure ? setupError(failure) : '';
   const [copy, setCopy] = useState('');
   const [commandHint, setCommandHint] = useState('');
   const [id, setId] = useState('');
@@ -153,7 +154,7 @@ export function SetupPanel({ ready, demo, section }: { ready: boolean; demo: boo
     const abort = new AbortController();
     setError(''); setLoading(true);
     void readSetup(abort.signal).then(next => { if (!abort.signal.aborted) setState(next); })
-      .catch(err => { if (!abort.signal.aborted) setError(setupError(err)); })
+      .catch(err => { if (!abort.signal.aborted) setError(err); })
       .finally(() => { if (!abort.signal.aborted) setLoading(false); });
     return () => abort.abort();
   }, [ready, demo, owner, local, epoch]);
@@ -163,7 +164,7 @@ export function SetupPanel({ ready, demo, section }: { ready: boolean; demo: boo
     running.current = true;
     setBusy(true); setError('');
     try { await action(); }
-    catch (err) { setError(setupError(err)); }
+    catch (err) { setError(err); }
     finally { running.current = false; setBusy(false); }
   }
 
