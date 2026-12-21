@@ -1,4 +1,4 @@
-# HyperADE 1.1.0 (2026-12-21)
+# HyperADE 1.2.0 (2026-12-21)
 
 > Local-first command deck for coding CLIs on trusted, single-operator machines. Python 3.10+ standard-library core (`dependencies = []`), zero product telemetry, no Docker or Electron. Windows has a native WebView2 shell; macOS and Linux use the CLI + PWA. Maintained languages: `en` and `zh-CN`.
 

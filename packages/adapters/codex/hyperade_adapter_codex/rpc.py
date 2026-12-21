@@ -93,7 +93,7 @@ class RpcConnection:
                        spawn, on_message, on_lost, timeout, room, extra_env=extra_env)
             try:
                 conn.call("initialize", {
-                    "clientInfo": {"name": "hyperade", "version": "1.1.0"},
+                    "clientInfo": {"name": "hyperade", "version": "1.2.0"},
                     "capabilities": {"experimentalApi": True},
                 }, deadline=deadline)
                 conn._submit({"method": "initialized", "params": {}}, deadline=deadline)

@@ -272,7 +272,7 @@ class AcpTests(AdapterContractMixin, unittest.TestCase):
         self.assertEqual(self.fake.argv[0][1:], ["acp", "--app-data-dir", str(self.root)])
         self.assertEqual(self.fake.received[0]["params"], {
             "protocolVersion": 1, "clientCapabilities": {},
-            "clientInfo": {"name": "hyperade", "version": "1.1.0"},
+            "clientInfo": {"name": "hyperade", "version": "1.2.0"},
         })
         with self.assertRaises(AdapterError) as error:
             adapter.start_turn(TurnRequest("Second prompt", thread_id=tid))

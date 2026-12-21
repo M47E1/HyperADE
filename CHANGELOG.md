@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [1.2.0] — 2026-12-21
 
 #### Project Beacon
 
@@ -8,6 +8,18 @@
 - **Usage and handoff.** See reported token counts and duration in Commander. A quota failure offers a preselected handoff target, including after reload.
 - **Live preview.** Preview a local worktree on one of its ten slot ports and share the URL with the thread.
 - **ACP.** Gemini CLI and OpenCode guard writes in `read_only` and classify 429 and rate-limit RPC errors for handoff.
+
+#### Desktop, pairing and reliability
+
+- **Reload.** F5, Ctrl+R and the native reload control preserve the current route and ask before discarding unsaved input or interrupting an active turn.
+- **Pairing.** Diagnostics distinguish busy ports, restricted addresses, unavailable interfaces and offline devices. Read-only status checks leave active challenges intact. Paired and candidate lists show exact discovered device labels and distinguish mutual links from one-way links with their direction.
+- **Sessions and uploads.** Expired browser sessions now show an HTML `401` recovery page instead of raw JSON. Folder drops require confirmation before upload. Commander keeps drafts and staged handoff attachments per target across project, engine and tab switches.
+- **Adapters.** Codex thread listing handles slow starts with bounded retries and timeout fallbacks. Imported Agy sessions omit wrapper and model metadata from titles and block sending until a workspace is bound.
+
+#### Web UI and layout
+
+- **Layout.** Minimal topology cards no longer use left accent bars, and labels no longer overlap in dense topology clouds. Settings and Rooms scroll independently beneath a pinned top bar. Offline and reconnecting banners no longer compete for space.
+- **Interaction.** Modal headers stay pinned, and backdrop clicks no longer discard unsaved edits. Closing palettes and overlays restores focus and text selection. Narrow columns show compact engine labels. The command palette now includes Rooms and Automations. The `info-feed` keeps its scroll anchor and filters across refreshes.
 
 ## [1.1.0] — 2026-12-21
 

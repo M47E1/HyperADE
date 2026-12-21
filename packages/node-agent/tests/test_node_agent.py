@@ -418,7 +418,7 @@ class NodeAgentTest(unittest.TestCase):
         self.assertIn("codex", health["adapters"])
         with patch.object(app.extensions, "snapshot", side_effect=AssertionError("public read of telemetry")):
             self.assertEqual(self.json("GET", BASE + "/health"), (200, {
-                "ok": True, "node_id": "desk", "name": "Desk", "version": "1.1.0", "protocol_version": 1}))
+                "ok": True, "node_id": "desk", "name": "Desk", "version": "1.2.0", "protocol_version": 1}))
         self.assertTrue((app.data_dir / "ext" / "hello-warroom").is_dir())
 
     def test_status_requires_fresh_session_mac_not_legacy_diagnostic_signature(self):
@@ -429,7 +429,7 @@ class NodeAgentTest(unittest.TestCase):
         self.assertEqual(self.json("GET", path, headers=sign_request("client", self.seed, "GET", path))[0], 401)
         signed = sign_session_request(self.handshake(app), "GET", path)
         status, snapshot = self.json("GET", path, headers=signed)
-        self.assertEqual((status, snapshot["version"], snapshot["protocol_version"]), (200, "1.1.0", 1))
+        self.assertEqual((status, snapshot["version"], snapshot["protocol_version"]), (200, "1.2.0", 1))
         self.assertEqual(snapshot["public_key"], app.public_key)
         self.assertIs(snapshot["drop_enabled"], False)
         self.assertEqual(snapshot["extensions"], {})
