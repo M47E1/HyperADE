@@ -160,7 +160,7 @@ test('version is independent of GitHub; parent timeout and local cancel/retry ar
   const click = key => act(() => view.button(key).onClick());
   await act(setImmediate);
   assert.equal(view.nodes('strong')[0].children, '1.2.3');
-  act(() => t.mock.timers.tick(9999));
+  act(() => t.mock.timers.tick(21_999));
   assert.ok(view.button('checkAgain').disabled);
   act(() => t.mock.timers.tick(1));
   assert.equal(view.nodes('notice')[0].children, i18n.t('updateTimeout'));
@@ -174,7 +174,7 @@ test('version is independent of GitHub; parent timeout and local cancel/retry ar
   assert.ok(checks[0].aborted);
   assert.equal(view.nodes('notice')[0].children, i18n.t('updateCancelled'));
   click('checkAgain');
-  act(() => t.mock.timers.tick(10_000));
+  act(() => t.mock.timers.tick(22_000));
   assert.ok(checks[1].aborted);
   click('checkAgain');
   await act(setImmediate);
