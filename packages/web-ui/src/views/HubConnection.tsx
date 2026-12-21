@@ -112,7 +112,7 @@ export default function HubConnection() {
       const { status, managed, external_only, detail } = data;
       if (typeof status !== 'string' || (status !== 'connected' && !Object.hasOwn(text, status))) return;
       const reconnecting = !!pending || getState().hubStatus !== 'connected';
-      setInfo({ managed, external_only, detail: typeof detail === 'string' ? detail.trim() : '' });
+      setInfo({ managed, external_only, detail: typeof detail === 'string' && !/failed to fetch/i.test(detail) ? detail.trim() : '' });
       setHubStatus(status);
       if (status === 'connected' || status === 'exited' || status === 'error') finish(status === 'connected');
       if (status === 'connected' && reconnecting) {

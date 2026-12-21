@@ -9,11 +9,6 @@ import { meshGraph, type GraphEdge, type GraphNode } from './meshGraph';
 import { openCommander, type TopologyProps } from './topologyData';
 import { ProbeButton } from './UnitCards';
 
-const ambientDots: [number, number][] = [
-  [68, 148], [186, 44], [332, 146], [436, 52], [546, 54], [644, 158], [776, 52], [896, 178],
-  [84, 358], [236, 392], [348, 374], [614, 376], [888, 358], [482, 42],
-];
-
 const edgePath = (e: GraphEdge, p1: GraphNode, p2: GraphNode) => {
   if (!e.arc) return `M ${p1.x} ${p1.y} L ${p2.x} ${p2.y}`;
   const mx = (p1.x + p2.x) / 2;
@@ -21,12 +16,33 @@ const edgePath = (e: GraphEdge, p1: GraphNode, p2: GraphNode) => {
   return `M ${p1.x} ${p1.y} Q ${mx.toFixed(1)} ${my.toFixed(1)} ${p2.x} ${p2.y}`;
 };
 
+// Use viewBox units for both text lines and reserve the node dots before placing labels.
+export function cloudLabels(nodes: GraphNode[]) {
+  const boxes = nodes.map(({ x, y }) => ({ x, y, w: 9, h: 9 }));
+  const width = (s: string) => s.replace(/[^\x00-\x7f]/g, 'xx').length * 3.6 + 4;
+  return nodes.map(n => {
+    const w = Math.max(width(n.label), n.host ? 56 : 0, n.info ? width(n.info) : 0);
+    const h = n.host ? 16 : 10;
+    for (let d = h + 10; d < 432; d += 10) {
+      for (const dx of [0, -d, d]) {
+        const x = Math.max(w, Math.min(960 - w, n.x + dx));
+        for (const y of [n.y + d, n.y - d]) {
+          if (y < 34 + h || y > 401 - h) continue;
+          if (boxes.some(b => Math.abs(x - b.x) < w + b.w && Math.abs(y - b.y) < h + b.h)) continue;
+          boxes.push({ x, y, w, h });
+          return { x, y: y + (n.host ? -3 : 4) };
+        }
+      }
+    }
+  });
+}
+
 export const DesktopCloud = memo(function DesktopCloud({ data, onPair, onSelectHost }: TopologyProps & { onSelectHost?: (id: string) => void }) {
   const [hover, setHover] = useState<string | null>(null);
   const [selected, setSelected] = useState<string | null>(null);
   const { nodes, edges, by, polar } = meshGraph(data, false);
+  const labels = cloudLabels(nodes);
   const reduced = useReducedMotion(), tsLink = data.tsLink;
-  const isLive = (id: string) => by[id]?.live;
   const activeFocus = hover ?? selected;
   const linked = new Set(activeFocus ? [activeFocus] : []);
   if (activeFocus) for (const e of edges) if (e.a === activeFocus || e.b === activeFocus) { linked.add(e.a); linked.add(e.b); }
@@ -48,19 +64,11 @@ export const DesktopCloud = memo(function DesktopCloud({ data, onPair, onSelectH
             <text className="cloud-sector-lbl" x="936" y="416" textAnchor="end">{t('sectorB')} {data.remotes[0]?.name ?? t('remoteTag')}</text>
           </>}
         </g>
-        <g className="mesh-ambient">
-          {ambientDots.map(([x, y], i) => {
-            const t = nodes[i % nodes.length];
-            return <g key={i}><line x1={x} y1={y} x2={t.x} y2={t.y}/><circle cx={x} cy={y} r="1.8"/></g>;
-          })}
-        </g>
         <g className="mesh-idle">
           {edges.filter(e => !e.live).map((e, i) => {
             const p1 = by[e.a], p2 = by[e.b], lit = !activeFocus || (e.a === activeFocus || e.b === activeFocus);
             if (!p1 || !p2) return null;
-            return e.arc
-              ? <path key={i} d={edgePath(e, p1, p2)} fill="none" stroke={e.color} strokeDasharray="5 4" opacity={activeFocus ? (lit ? .85 : .16) : .5}/>
-              : <line key={i} x1={p1.x} y1={p1.y} x2={p2.x} y2={p2.y} opacity={activeFocus ? (lit ? .85 : .16) : .56}/>;
+            return <path key={i} d={edgePath(e, p1, p2)} fill="none" opacity={lit ? .8 : 'var(--cloud-dim-edge,.2)'}/>;
           })}
         </g>
         <g className="mesh-live" strokeLinecap="round">
@@ -69,7 +77,7 @@ export const DesktopCloud = memo(function DesktopCloud({ data, onPair, onSelectH
             if (!p1 || !p2) return null;
             const d = edgePath(e, p1, p2);
             const dash = e.dashed ? '6 4' : undefined;
-            return <g key={e.a + ':' + e.b + ':' + i} opacity={lit ? 1 : .20}>
+            return <g key={e.a + ':' + e.b + ':' + i} opacity={lit ? 1 : 'var(--cloud-dim-edge,.2)'}>
               <path d={d} fill="none" stroke={e.color} strokeWidth="5.4" opacity=".11"/>
               <path d={d} fill="none" stroke={e.color} strokeWidth="1.9" strokeDasharray={dash} opacity=".82"/>
               {!reduced && i % 2 === 0 && <circle r="2.8" fill={e.color} opacity=".92"><animateMotion {...{ path: d }} dur={(2.3 + (i % 5) * .32).toFixed(2) + 's'} repeatCount="indefinite"/></circle>}
@@ -77,27 +85,28 @@ export const DesktopCloud = memo(function DesktopCloud({ data, onPair, onSelectH
           })}
         </g>
         <g className="mesh-nodes">
-          {nodes.map(n => {
-            const live = isLive(n.id), sel = activeFocus === n.id, dim = activeFocus && !linked.has(n.id);
+          {nodes.map((n, i) => {
+            const live = n.live, sel = activeFocus === n.id, dim = activeFocus && !linked.has(n.id);
             const r = n.host ? 6.6 : n.agent ? 5.4 : live ? 4.8 : 4.0;
-            const above = n.y < 88;
-            const ly = above ? n.y - 13 : n.y + 19;
+            const label = labels[i];
             return <g key={n.id} data-cloud-node={n.id} className={'mesh-node cloud-node' + (live ? ' is-live' : '') + (sel ? ' is-sel' : '') + (n.host ? ' is-host' : '') + (n.agent ? ' is-agent' : '') + (n.ephemeral ? ' is-ephemeral' : '')}
               role="button" tabIndex={0} aria-label={n.label + ' · ' + n.sub}
-              opacity={dim ? .26 : 1} onPointerEnter={() => setHover(n.id)} onPointerLeave={() => setHover(null)} onClick={() => clickNode(n)}
+              opacity={dim ? 'var(--cloud-dim-node,.4)' : 1} onPointerEnter={() => setHover(n.id)} onPointerLeave={() => setHover(null)} onClick={() => clickNode(n)}
               onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); clickNode(n); } }}>
               {(live || sel || n.host || n.agent) && <circle className="mesh-halo" cx={n.x} cy={n.y} r={n.host ? 13 : n.agent ? 11 : 9.5} stroke={n.color} strokeDasharray={n.ephemeral ? '3 3' : undefined}/>}
               <circle className="mesh-dot" cx={n.x} cy={n.y} r={r} fill={live ? n.color : 'var(--bg)'} stroke={live || n.agent || n.host ? n.color : 'var(--mesh-node-stroke)'}/>
               <circle className="mesh-hit" cx={n.x} cy={n.y} r="22"/>
-              {n.host && <polygon className="hub-plate" points={`${n.x - 54},${ly - 11} ${n.x + 48},${ly - 11} ${n.x + 54},${ly - 5} ${n.x + 54},${ly + 18} ${n.x - 48},${ly + 18} ${n.x - 54},${ly + 12}`}/>}
-              <text x={n.x} y={ly} textAnchor="middle">{n.label}</text>
-              {n.info && <text className="mesh-info" x={n.x} y={above ? ly - 14 : ly + 13} textAnchor="middle">{n.info}</text>}
+              {label && <g transform={`translate(${label.x} ${label.y})`} textAnchor="middle">
+                {n.host && <polygon className="hub-plate" points="-54,-11 48,-11 54,-5 54,18 -48,18 -54,12"/>}
+                <text>{n.label}</text>
+                {n.info && <text className="mesh-info" y="13">{n.info}</text>}
+              </g>}
             </g>;
           })}
         </g>
       </svg>
       <div className="net-cue">
-        <span className="net-label"><i/><strong>{polar ? t('fleetMesh') : by.ts.label}</strong> {tsLink}</span>
+        <span className="net-label">{data.meshOnline && <i/>}<strong>{polar ? t('fleetMesh') : by.ts.label}</strong> {tsLink}</span>
         <span>{polar ? t('cloudHint') : t('selectAgent')}</span>
       </div>
       {selectedNode && <div className="cloud-popover" role="region" aria-label={t('nodeInfo')}>

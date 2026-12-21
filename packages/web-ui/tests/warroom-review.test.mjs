@@ -646,7 +646,7 @@ test('ported PCB paths land on card and orb edges with 45-degree miters', async 
   assert.equal(topology.match(/import\(['"]\.\.\/DesktopCloud['"]\)/g)?.length, 1, 'no independent hover import');
 });
 
-test('ported CSS keeps sprite breakouts, bounded editor, center navigation and no accent borders', async () => {
+test('ported CSS keeps portraits inside cards, bounded editor, center navigation and no accent borders', async () => {
   const load = name => readFile(new URL('../src/' + name, import.meta.url), 'utf8');
   const [style, ops, reader, topology] = await Promise.all(['style.css', 'ops.css', 'replyReader.css', 'views/TopologyView.tsx'].map(load));
   const css = postcss.parse(style + '\n' + ops + '\n' + reader);
@@ -662,7 +662,7 @@ test('ported CSS keeps sprite breakouts, bounded editor, center navigation and n
   assert.equal(styles('.strip .character')['object-position'], 'center bottom');
   assert.equal(styles('.stage .character').width, '32%');
   assert.equal(styles('.stage .character').bottom, '0');
-  assert.equal(styles('.stage .character').top, '-18px');
+  assert.equal(styles('.stage .character').top, '0');
   assert.equal(styles('.beams')['pointer-events'], 'none');
   assert.equal(styles('.cmd-dock .cmd-input-wrap textarea')['max-height'], 'clamp(72px,22vh,180px)');
   assert.equal(styles('.cmd-dock .compose-actions').flex, 'none');

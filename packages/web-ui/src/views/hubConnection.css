@@ -1,6 +1,8 @@
 @layer views {
   .hub-connection {
     flex: none;
+    max-height: 20dvh;
+    overflow-y: auto;
     margin: 5px 12px;
     padding: 6px 10px;
     border: 1px solid var(--hair);

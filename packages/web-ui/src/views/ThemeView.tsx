@@ -1,6 +1,6 @@
 import { t, type Key, type Locale, withScope } from '../i18n';
 import { lazy, Suspense } from 'preact/compat';
-import { useEffect, useRef, useState } from 'preact/hooks';
+import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { errorText, writeTheme } from '../api';
 import { uploadTheme } from '../routeApi';
 import { CheckIcon, Files, UploadIcon } from '../openIcons';
@@ -56,7 +56,8 @@ export default function ThemeView({ onAddCompute, onOpenColab, onAddPeripheral, 
   const theme = useStore(state => state.theme);
   const nodes = useStore(state => state.nodes);
   const demo = useStore(state => state.demo);
-  const ready = useStore(state => Boolean(state.mesh));
+  const offline = useStore(state => state.hubOffline);
+  const ready = useStore(state => Boolean(state.mesh)) && !offline;
   const localSetup = useStore(state => state.mesh?.local_setup === true);
   const switching = useStore(state => state.switching);
   const canCheckUpdate = useStore(state => state.mesh?.can_check_update === true);
@@ -68,7 +69,9 @@ export default function ThemeView({ onAddCompute, onOpenColab, onAddPeripheral, 
   const [qrOpen, setQrOpen] = useState(false);
   const [sshOpen, setSshOpen] = useState(false);
   const [computeNode, setComputeNode] = useState('');
-  const [section, setSection] = useState(() => settingsSectionFromHash(location.hash));
+  const [hash, setHash] = useState(location.hash);
+  const section = settingsSectionFromHash(hash);
+  const content = useRef<HTMLDivElement>(null);
   const [feedback, setFeedback] = useState<{ section: SettingsSection; key?: Key; message?: string; error?: boolean }>();
   const [autoUpdate, setAutoUpdate] = useState(autoCheckUpdates);
   const [updateSaved, setUpdateSaved] = useState<boolean>();
@@ -84,10 +87,27 @@ export default function ThemeView({ onAddCompute, onOpenColab, onAddPeripheral, 
   const computeNodes = nodes.filter(node => node.compute || (node.kind === 'ephemeral' && node.capabilities?.compute));
   const wallpaper = themeAsset(wall === 'global' ? theme.wallpaper_url : theme.wallpapers?.[wall]);
 
+  function resetSection() {
+    const panel = content.current;
+    if (!panel) return;
+    const heading = panel.querySelector<HTMLElement>('h2,h3') ?? panel;
+    heading.tabIndex = -1;
+    heading.focus({ preventScroll: true });
+    panel.scrollTop = 0;
+    const main = panel.closest('main');
+    if (main) main.scrollTop = 0;
+  }
+
+  useLayoutEffect(resetSection, [hash]);
   useEffect(() => {
-    const sync = () => setSection(settingsSectionFromHash(location.hash));
+    const sync = () => setHash(location.hash);
     window.addEventListener('hashchange', sync);
-    return () => { mcpCopySeq.current += 1; window.removeEventListener('hashchange', sync); };
+    window.addEventListener('settings-reset', resetSection);
+    return () => {
+      mcpCopySeq.current += 1;
+      window.removeEventListener('hashchange', sync);
+      window.removeEventListener('settings-reset', resetSection);
+    };
   }, []);
 
   useEffect(() => {
@@ -137,9 +157,9 @@ export default function ThemeView({ onAddCompute, onOpenColab, onAddPeripheral, 
       <nav class="settings-sidebar" aria-label={t('sections')}>
         {settingsNav.map(([id, label]) => <a key={id} href={`#settings/${id}`} aria-current={section === id ? 'page' : undefined}>{label}</a>)}
       </nav>
-      <div class="settings-content stack">
-    {(section === 'general' || section === 'appearance') && readError && <Notice error>{readError}</Notice>}
-    {feedback?.section === section && <Notice error={!!feedback.error}>{feedback.key ? t(feedback.key) : feedback.message}</Notice>}
+      <div ref={content} class="settings-content stack">
+    {!offline && (section === 'general' || section === 'appearance') && readError && <Notice error>{readError}</Notice>}
+    {!offline && feedback?.section === section && <Notice error={!!feedback.error}>{feedback.key ? t(feedback.key) : feedback.message}</Notice>}
     {section === 'general' && <>
       <section class="panel stack">
         <h2>{t('general')}</h2>

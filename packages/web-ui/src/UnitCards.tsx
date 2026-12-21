@@ -10,6 +10,7 @@ import type { CSSProperties } from './kit';
 import type { AgentTarget, MeshAdapter } from './types';
 import { agentDescription } from './agentDescription';
 import { useStore } from './state';
+import type { probeAgent } from './views/setupApi';
 
 const InlineDescription = lazy(() => withScope('shared', import('./views/InlineDescription')),
   ({ fallback }) => <p>{fallback}</p>);
@@ -22,7 +23,8 @@ export function ProbeButton({ target }: { target: AgentTarget }) {
 function AgentProbe({ target }: { target: AgentTarget }) {
   const active = useRef<AbortController>();
   const [busy, setBusy] = useState(false);
-  const [result, setResult] = useState('');
+  type Health = Awaited<ReturnType<typeof probeAgent>>;
+  const [result, setResult] = useState<Health | { error: unknown }>();
   useLayoutEffect(() => () => {
     const task = active.current;
     active.current = undefined;
@@ -31,15 +33,13 @@ function AgentProbe({ target }: { target: AgentTarget }) {
   async function probe() {
     if (active.current) return;
     const task = active.current = new AbortController();
-    setBusy(true); setResult('');
+    setBusy(true); setResult(undefined);
     try {
       const health = await (await import('./views/setupApi')).probeAgent(target, task.signal);
-      if (active.current === task && !task.signal.aborted)
-        setResult(health.probe_status === 'ready' ? t('latency', { ms: health.latency_ms }) :
-          health.probe_status === 'error' ? health.message : t(probeLabel[health.probe_status]));
+      if (active.current === task && !task.signal.aborted) setResult(health);
     } catch (error) {
       if (active.current === task && !task.signal.aborted && !(error instanceof DOMException && error.name === 'AbortError'))
-        setResult(errorText(error));
+        setResult({ error });
     } finally {
       if (active.current === task) {
         active.current = undefined;
@@ -48,7 +48,9 @@ function AgentProbe({ target }: { target: AgentTarget }) {
     }
   }
   return <><button type="button" class="chip" onClick={() => void probe()} disabled={busy}><ScanLine size={12}/>{busy ? t('probing') : t('probe')}</button>
-    {result && <small role="status">{result}</small>}</>;
+    {result && <small role="status">{'error' in result ? errorText(result.error)
+      : result.probe_status === 'ready' ? t('latency', { ms: result.latency_ms })
+      : result.probe_status === 'error' ? result.message : t(probeLabel[result.probe_status])}</small>}</>;
 }
 export function AgentCard({ node, agent, active, simulated, demo, code, canProbe = true }: {
   node: TopologyNode; agent: MeshAdapter; active: boolean; simulated: boolean; demo: boolean; code: string; canProbe?: boolean;

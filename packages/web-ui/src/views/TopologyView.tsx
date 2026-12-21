@@ -26,17 +26,17 @@ function LiveClock() {
 function Statusline({ online, running, single }: { online: number; running: number; single: boolean }) {
   const state = useStore(s => s);
   const pending = state.pendingApprovals;
-  const linkTag = state.demo ? 'SIM' : state.connection === 'live' ? 'SSE' : state.connection === 'offline' ? t('offlineTag') : t('syncTag');
+  const linkTag = state.demo ? 'SIM' : state.connection === 'live' ? 'SSE' : t('syncTag');
   const missionText = (running ? t('activeAgents', { running }) : t('allIdle', { online }))
     + (pending ? t('pendingCount', { pending }) : '');
   return <div class="statusline">
     <div><span class="sig-bars" aria-hidden="true"><i/><i/><i/><i/></span><b>{state.demo ? t('sandboxTag') : t('telemetryTag')}</b><i/>
-      {state.demo ? t('sandbox') : state.connection === 'live' ? t('loopback') : state.connection === 'offline' ? t('retrying') : t('connectingNow')}
+      {state.demo ? t('sandbox') : state.connection === 'live' ? t('loopback') : t('connectingNow')}
       <span class="dim">/</span> {state.demo ? t('simMesh') : single ? t('soloMode') : t('mesh')}</div>
     <div class="status-center"><span class="mission-pill" data-idle={!running}><i/><b>{running ? t('activeTag') : t('idleTag')}</b>
       <span>{missionText}</span></span></div>
     <div><span class="dim">{t('clock')}</span><LiveClock/><span title={t('rtt')}><Activity size={13}/> {linkTag} {t('getRtt')}</span>
-      {state.demo ? 'SIM' : nodeRtt(state.connection === 'offline' ? undefined : state.hubRtt)}</div>
+      {state.demo ? 'SIM' : nodeRtt(state.hubRtt)}</div>
   </div>;
 }
 
@@ -69,7 +69,7 @@ export default function TopologyView({ onNotice }: { onNotice: (message: string)
           <p><span>{data.singleNode ? t('soloHint') : data.fleetMode ? t('fleetHint', { count: data.nodes.length }) : t('meshHint')}</span></p></div>
         <div class="edition"><small>{t('openCore')}</small><b>0<span>4</span></b><small>{t('edition')}</small></div>
       </div>
-      <Statusline online={data.online} running={activeCount} single={data.singleNode}/>
+      {!data.hubOffline && <Statusline online={data.online} running={activeCount} single={data.singleNode}/>}
     </>}
     {mobile ? <MobileHome {...props}/> : <div class="view-deck" data-view={view}>
       {view === 'cloud'
@@ -82,7 +82,7 @@ export default function TopologyView({ onNotice }: { onNotice: (message: string)
       </div><i class="rail-cap"/></div>
     </div>}
     {!mobile && <footer class="page-foot">
-      <span><ShieldCheck size={13}/> {data.demo ? t('demoTag') : t('loopTag')}</span>
+      <span><ShieldCheck size={13}/> {data.hubOffline ? t('offlineTag') : data.demo ? t('demoTag') : t('loopTag')}</span>
       <span>{t('meshTag')} {data.online}/{data.nodes.length} {t('onlineTag')}</span>
       <span>{t('footer')}</span>
     </footer>}

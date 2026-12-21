@@ -60,6 +60,7 @@ type RunningObservation = { running: boolean; readAt: number };
 export type HubStatus = 'connected' | 'reconnecting' | 'restarting' | 'exited' | 'error';
 interface State {
   hubStatus: HubStatus;
+  hubOffline: boolean;
   tab: Tab;
   mesh?: MeshState;
   nodes: KnownNode[];
@@ -106,7 +107,7 @@ function modeState(epoch: number) {
 let current: State = {
   ...modeState(0), tab: locationTab(), nodes: [], connection: 'connecting', demo: false, switching: false,
   writes: 0, meshError: '', meshLoading: false, modeError: '', selection: blankSelection, dropNode: '', fleetSeats: loadFleetSeats(),
-  pendingApprovals: 0, recovery: 0, hubStatus: 'connected',
+  pendingApprovals: 0, recovery: 0, hubStatus: 'connected', hubOffline: false,
 };
 const listeners = new Set<() => void>();
 export const subscribeState = (listener: () => void) => { listeners.add(listener); return () => { listeners.delete(listener); }; };
@@ -117,7 +118,7 @@ export const nodeAvailability = (node: Pick<MeshNode, 'online'>) =>
   node.online === true ? t('online') : node.online === false ? t('offline') : t('unknown');
 
 const localSession = (s: State) => s.mesh?.local_setup === true && !s.demo && !s.mesh.demo_mode && !s.switching;
-export const mobileSnapshot = (s: State) => localSession(s) && s.connection === 'live' && !s.meshError ? s.mesh : undefined;
+export const mobileSnapshot = (s: State) => localSession(s) && !s.hubOffline && s.connection === 'live' && !s.meshError ? s.mesh : undefined;
 
 // A paired peer (including a reverse compute tunnel) is not a phone listener.
 export async function mobileIngress(signal: AbortSignal): Promise<'unknown' | 'ready' | 'standbyLink' | 'offline'> {
@@ -143,7 +144,7 @@ export function telemetry(state: State) {
   for (const key of state.threads.keys()) if (observedRunning(state, key)) agents.add(agentKey(selectionFromKey(key)));
   for (const key of state.runningLists.keys()) if (observedRunning(state, key)) agents.add(agentKey(selectionFromKey(key)));
   return {
-    online: state.nodes.filter(nodeIsOnline).length,
+    online: state.hubOffline ? 0 : state.nodes.filter(nodeIsOnline).length,
     running: agents.size,
     pending: state.pendingApprovals,
   };
@@ -158,6 +159,8 @@ function update(patch: Partial<State>) {
     for (const row of patch.threads.values()) if (!row.redirect) patch.pendingApprovals += row.approvals.length;
   }
   current = { ...current, ...patch };
+  // Derive once per snapshot; keep mesh and selection intact across reconnects.
+  current.hubOffline = !current.demo && (current.connection === 'offline' || current.hubStatus !== 'connected');
   listeners.forEach(listener => listener());
 }
 
@@ -248,7 +251,7 @@ function meshNodes(mesh: MeshState): KnownNode[] {
 
 let initialWebBuildId: string | undefined;
 let legacyPage = false;
-const connected = () => current.hubStatus === 'connected';
+const connected = () => current.hubStatus === 'connected' && !current.hubOffline;
 lazyRecovery.useConnected = () => useStore(connected);
 lazyRecovery.check = maybeReloadForBuildUpdate;
 
@@ -351,7 +354,9 @@ async function loadMesh(controller: AbortController, request: number) {
     if (request === meshRead) {
       const message = errorText(error);
       const network = /^(?:TypeError: )?(?:Failed to fetch|Fetch failed|Load failed|Network request failed|Network ?Error(?: when attempting to fetch resource)?)\.?$/i;
-      update({ meshError: network.test(message) ? t('meshFailed') : message });
+      const failed = network.test(message);
+      update({ meshError: failed ? t('meshFailed') : message,
+        ...(!current.mesh && failed ? { connection: 'offline' } : {}) });
     }
   } finally {
     if (request === meshRead) {

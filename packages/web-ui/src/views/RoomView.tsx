@@ -347,8 +347,8 @@ function seatError(err: unknown, body: string, seats: RoomSeat[]) {
   return t('roomCheckSeat');
 }
 
-function MessageFeed({ detail, feed, older, paging, hidden, disabled, write }: Actions & {
-  detail: RoomDetail; feed: Feed; older: () => void; paging: boolean; hidden: boolean;
+function MessageFeed({ detail, feed, older, paging, offline, hidden, disabled, write }: Actions & {
+  detail: RoomDetail; feed: Feed; older: () => void; paging: boolean; offline: boolean; hidden: boolean;
 }) {
   const { seats, room } = detail;
   const [body, saveBody] = useSaved('message:' + room.id, '');
@@ -380,7 +380,7 @@ function MessageFeed({ detail, feed, older, paging, hidden, disabled, write }: A
   return <section class="panel stack room-feed" hidden={hidden} aria-label={t('roomMessages')}>
     <div class="row spread wrap">
       <h3>{t('roomMessages')}</h3>
-      {feed.more && <button type="button" disabled={paging} onClick={older}>{t(paging ? 'readingData' : 'roomEarlier')}</button>}
+      {feed.more && <button type="button" disabled={paging || offline} onClick={older}>{t(paging ? 'readingData' : 'roomEarlier')}</button>}
     </div>
     <div class="room-log stack" role="log" tabIndex={0} ref={log} onScroll={({ currentTarget: el }) => {
       pinned.current = el.scrollHeight - el.clientHeight - el.scrollTop < 24;
@@ -423,8 +423,8 @@ function MessageFeed({ detail, feed, older, paging, hidden, disabled, write }: A
   </section>;
 }
 
-function RoomPanel({ id, revision, disabled, write, onRoom, gone, leave, epoch, recovery, onForbidden }: Actions & RoomAccess & {
-  id: string; revision: number; onRoom: (room: Room) => void; gone: () => void; leave: () => void;
+function RoomPanel({ id, revision, disabled, offline, write, onRoom, gone, leave, epoch, recovery, onForbidden }: Actions & RoomAccess & {
+  id: string; revision: number; offline: boolean; onRoom: (room: Room) => void; gone: () => void; leave: () => void;
 }) {
   const [detail, setDetail] = useState<RoomDetail>();
   const [feed, setFeed] = useState<Feed>({ messages: [], more: false });
@@ -440,6 +440,7 @@ function RoomPanel({ id, revision, disabled, write, onRoom, gone, leave, epoch, 
   const reload = () => { void observer.current?.refresh(); };
 
   useEffect(() => {
+    if (offline) { setError(''); return; }
     setPaging(false);
     const current = observer.current = observeRoom(id, (next, rows) => {
       if (next.room.status === 'deleted') { receive.current(next.room); return; }
@@ -452,7 +453,7 @@ function RoomPanel({ id, revision, disabled, write, onRoom, gone, leave, epoch, 
       if (err instanceof ApiError && (err.status === 404 || err.status === 410)) gone();
     }, { epoch, recovery, onForbidden });
     return current.stop;
-  }, [id, epoch, recovery, onForbidden]);
+  }, [id, epoch, recovery, onForbidden, offline]);
   useEffect(reload, [id, revision, epoch, recovery]);
 
   async function loadChronicle(before?: string | number) {
@@ -495,23 +496,25 @@ function RoomPanel({ id, revision, disabled, write, onRoom, gone, leave, epoch, 
   }
 
   const locked = disabled || detail?.room.status === 'archived';
-  return <div class="stack">
-    {error && <Notice error>{error} <button onClick={reload}>{t('retry')}</button></Notice>}
-    {!detail ? !error && <Notice>{t('readingData')}</Notice> : <>
-      <RoomHeader room={detail.room} disabled={disabled} write={write} leave={leave} onRoom={room => {
-        setDetail({ ...detail, room });
-        onRoom(room);
-      }}/>
-      <div class="room-cards">
-        <Seats detail={detail} disabled={locked} write={write}/>
-        <Tasks detail={detail} disabled={locked} write={write}/>
+  return <div class="stack room-panel">
+    {!offline && error && <Notice error>{error} <button onClick={reload}>{t('retry')}</button></Notice>}
+    {!detail ? !offline && !error && <Notice>{t('readingData')}</Notice> : <>
+      <div class="room-overview stack">
+        <RoomHeader room={detail.room} disabled={disabled} write={write} leave={leave} onRoom={room => {
+          setDetail({ ...detail, room });
+          onRoom(room);
+        }}/>
+        <div class="room-cards">
+          <Seats detail={detail} disabled={locked} write={write}/>
+          <Tasks detail={detail} disabled={locked} write={write}/>
+        </div>
       </div>
       <div class="row wrap" role="group" aria-label={t('roomViews')}>
         {panes.map(name => <button key={name} type="button" aria-pressed={pane === name}
           onClick={() => setPane(name)}>{t(`roomPane_${name}`)}</button>)}
       </div>
       {/* Keep the draft and scroll position for the lifetime of this room. */}
-      <MessageFeed detail={detail} disabled={locked} write={write} feed={feed}
+      <MessageFeed detail={detail} offline={offline} disabled={locked} write={write} feed={feed}
         older={older} paging={paging} hidden={pane !== 'feed'}/>
       {pane !== 'feed' && <Suspense fallback={<Notice>{t('readingData')}</Notice>}>
         {pane === 'map' ? <RoomMap detail={detail} messages={feed.messages}/> :
@@ -531,6 +534,7 @@ function canWriteRooms({ mesh, demo, switching }: ReturnType<typeof getState>) {
 }
 
 export default function RoomView() {
+  const offline = useStore(s => s.hubOffline);
   const demo = useStore(s => s.demo);
   const ready = useStore(s => !!s.mesh && !s.switching);
   const recovery = useStore(s => s.recovery);
@@ -556,12 +560,13 @@ export default function RoomView() {
   const [error, setError] = useState('');
   const [refresh, setRefresh] = useState(0);
   const [revision, setRevision] = useState(0);
-  const disabled = !canRead || !writable || busy;
+  const disabled = offline || !canRead || !writable || busy;
   const id = selected;
   const reload = () => setRefresh(n => n + 1);
 
   useEffect(() => {
     if (!canRead) { setRooms(undefined); return; }
+    if (offline) { setListError(''); setError(''); return; }
     const controller = new AbortController();
     const { signal } = controller;
     setListError('');
@@ -578,7 +583,7 @@ export default function RoomView() {
       if (!signal.aborted) setListError(errorText(err));
     });
     return () => controller.abort();
-  }, [status, canRead, writable, refresh, epoch, recovery]);
+  }, [status, canRead, writable, refresh, epoch, recovery, offline]);
 
   function gone() {
     select('');
@@ -604,7 +609,7 @@ export default function RoomView() {
   }
 
   const write: Actions['write'] = async (operation, handled) => {
-    if (disabled || !canWriteRooms(getState())) return false;
+    if (disabled || getState().hubOffline || !canWriteRooms(getState())) return false;
     let end;
     setBusy(true); setError('');
     try {
@@ -623,19 +628,19 @@ export default function RoomView() {
     <aside class="panel stack">
       <div class="row wrap spread">
         <h1>{t('rooms')}</h1>
-        <button disabled={busy || !canRead} onClick={reload}>{t('roomRefresh')}</button>
+        <button disabled={offline || busy || !canRead} onClick={reload}>{t('roomRefresh')}</button>
       </div>
       <div class="row wrap" role="group" aria-label={t('status')}>
-        {roomFilters.map(filter => <button key={filter} disabled={busy || !canRead} aria-pressed={filter === status}
+        {roomFilters.map(filter => <button key={filter} disabled={offline || busy || !canRead} aria-pressed={filter === status}
           onClick={() => {
             if (filter === status) return;
             select(''); setRooms(undefined); setError(''); setStatus(filter);
           }}>{t(`roomFilter_${filter}`)}</button>)}
       </div>
       <button class="primary" disabled={disabled} onClick={() => { setError(''); setCreating(true); }}>{t('roomCreate')}</button>
-      {listError && <Notice error>{listError}</Notice>}
+      {!offline && listError && <Notice error>{listError}</Notice>}
       {canRead && rooms && <div class="room-list stack">
-        {rooms.map(row => <button key={row.id} class="room-choice" disabled={busy} aria-current={id === row.id ? 'true' : undefined}
+        {rooms.map(row => <button key={row.id} class="room-choice" disabled={busy || offline} aria-current={id === row.id ? 'true' : undefined}
           onClick={() => { select(row.id); setError(''); }}>
           <strong>{row.title}</strong>
           <span class="room-badge" data-state={row.status}>{t(`roomStatus_${row.status}`)}</span>
@@ -644,19 +649,19 @@ export default function RoomView() {
     </aside>
     {!canRead ? <Notice>{t(demo ? 'roomDemo' : mobile ? 'roomDesktopOnly' : unavailable ? 'roomUnavailable' : 'readingData')}</Notice> : <div class="stack">
       {!writable && <Notice>{t('roomReadOnly')}</Notice>}
-      {error && !creating && <Notice error>{error}</Notice>}
+      {!offline && error && !creating && <Notice error>{error}</Notice>}
       {missing && <Notice>{t('roomSelectionChanged')} <button onClick={() => setMissing(false)}>{t('dismiss')}</button></Notice>}
-      {moved && <Notice>{t('roomMovedOutOfFilter')} <button disabled={busy} onClick={() => {
+      {moved && <Notice>{t('roomMovedOutOfFilter')} <button disabled={busy || offline} onClick={() => {
         setStatus(moved); setMoved(undefined); setRooms(undefined);
       }}>{t(`roomFilter_${moved}`)}</button></Notice>}
-      {id ? <RoomPanel key={id} id={id} disabled={disabled} write={write} revision={revision + refresh}
+      {id ? <RoomPanel key={id} id={id} offline={offline} disabled={disabled} write={write} revision={revision + refresh}
         epoch={epoch} recovery={recovery} onForbidden={markRoomsUnavailable}
         onRoom={onRoom} gone={gone}
         leave={() => { setRooms(rows => rows?.filter(row => row.id !== id)); select(''); reload(); }}/>
-        : !listError && <Notice>{t(rooms ? 'roomNoRooms' : 'readingData')}</Notice>}
+        : !offline && !listError && <Notice>{t(rooms ? 'roomNoRooms' : 'readingData')}</Notice>}
     </div>}
     {creating && canRead && writable && <Suspense fallback={<Notice>{t('readingData')}</Notice>}>
-      <RoomCreateModal disabled={disabled} error={error} close={() => { setCreating(false); setError(''); }}
+      <RoomCreateModal disabled={disabled} error={offline ? '' : error} close={() => { setCreating(false); setError(''); }}
         submit={input => void write(async () => {
           const { room } = await createRoom(input);
           setCreating(false); setStatus('active'); select(room.id);

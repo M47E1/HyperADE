@@ -13,7 +13,7 @@ export type GraphEdge = { a: string; b: string; live: boolean; color: string; da
 const compactNames = new Map([['agy-acp', 'Agy'], ['claude-code', 'Claude'], ['codex', 'Codex']]);
 const pts = {
   ml: [[306, 38], [246, 70], [46, 88]], mp: [[56, 134], [224, 154], [302, 136], [96, 170]],
-  dl: [[108, 280], [246, 308], [336, 266]], dp: [[682, 84], [826, 108], [670, 304], [836, 290]],
+  dl: [[94, 94], [290, 94], [94, 282], [290, 282]], dp: [[682, 84], [826, 108], [670, 304], [836, 290]],
 } as const;
 
 export function hubLabel(data: TopologyProps['data']) {

@@ -15,7 +15,8 @@ export function openCommander(target: AgentTarget) {
 const canRun = (node: TopologyNode, agent: MeshAdapter) => node.online !== false && agent.online !== false;
 export function useTopology(compact = false) {
   const state = useStore(s => s);
-  const { nodes, demo } = state;
+  const { demo, hubOffline } = state;
+  const nodes = hubOffline ? state.nodes.map(n => ({ ...n, online: false, rtt_ms: undefined })) : state.nodes;
   const local = (demo ? undefined : nodes.find(n => n.id === state.mesh?.self?.id)) ?? nodes[0];
   const remotes = nodes.filter(n => n !== local);
   const online = nodes.filter(nodeIsOnline).length;
@@ -68,12 +69,13 @@ export function useTopology(compact = false) {
   const seatRight = fleetMode ? (nodes.find(n => n.id === state.fleetSeats?.seats[1] && n.id !== seatLeft?.id) ?? remotes[0]) : remotes[0];
   const pairHasEphemeral = isEphemeralNode(seatLeft) || isEphemeralNode(seatRight);
   const ephemeralPeer = isEphemeralNode(seatRight) ? seatRight : isEphemeralNode(seatLeft) ? seatLeft : undefined;
-  const tsLink = demo ? 'P2P · SIM'
+  const tsLink = hubOffline ? t('offline') : demo ? 'P2P · SIM'
     : singleNode ? t('direct')
     : pairHasEphemeral ? (t('reverse') + (ephemeralPeer?.ephemeral?.expires_at ? ' · ' + formatTtl(ephemeralPeer.ephemeral.expires_at) : ''))
     : pairedOnline.length ? ((transportBadge(seatRight ?? pairedOnline[0], false) === 'LAN' ? 'LAN · ' : 'P2P · ') + nodeRtt((seatRight && nodeIsOnline(seatRight) ? seatRight : pairedOnline.find(n => nodeRtt(n.rtt_ms) !== '—'))?.rtt_ms))
     : remotes.length ? t('noOnline') : t('waitPair');
-  return { nodes, local, remotes, online, demo, ready: Boolean(state.mesh), localSetup: state.mesh?.local_setup === true, extensions: state.extensions,
+  return { nodes, local, remotes, online, demo, hubOffline, ready: !hubOffline && Boolean(state.mesh),
+    localSetup: !hubOffline && state.mesh?.local_setup === true, extensions: state.extensions,
     icons: state.theme.node_icons, observedCount: working.size, tsLink, running, simulated,
     singleNode, fleetMode, fleetSeats: state.fleetSeats, seatLeft, seatRight, pairHasEphemeral,
     meshOnline: demo ? online > 1 : singleNode ? Boolean(local && nodeIsOnline(local)) : pairedOnline.length > 0 && Boolean(local && nodeIsOnline(local)) };

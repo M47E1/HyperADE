@@ -139,10 +139,10 @@
     --hair: #d9c2d1;
     --agy-inner: #1ea8e8;
     --codex-inner: #28c9a8;
-    --mesh-dot: rgba(95,70,110,.16);
-    --mesh-dash: rgba(95,70,110,.38);
-    --mesh-ink: #634e6e;
-    --mesh-node-stroke: rgba(95,70,110,.52);
+    --mesh-dot: #5f466e38;
+    --mesh-dash: #624969;
+    --mesh-ink: #45304b;
+    --mesh-node-stroke: #573a61;
     --accent-ink: #a3266e;
     --second-ink: #6845a9;
     --mint-ink: #0a6955;
@@ -371,6 +371,12 @@
     white-space: nowrap;
     color: var(--muted);
     font: 600 13px var(--ui);
+    min-width: 0;
+  }
+
+  .top nav button>span:last-of-type {
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   .top nav svg {
@@ -564,7 +570,7 @@
     }
   }
 
-  @media (max-width:1150px) {
+  @media (max-width:1440px) {
     .top {
       height: auto;
       min-height: 48px;
@@ -575,9 +581,16 @@
 
     .top nav {
       width: 100%;
-      height: 33px;
+      min-height: 33px;
+      height: auto;
+      flex-wrap: wrap;
       order: 1;
       justify-content: space-evenly;
+    }
+
+    .top nav button {
+      max-width: 100%;
+      min-height: 33px;
     }
   }
 
@@ -588,28 +601,33 @@
   }
 
   @media (min-width:891px) {
-    .app:is(.is-topology,.is-commander),.app:has(.extension-slot[data-slot=nav_tab]) {
+    .app {
       height: 100dvh;
       overflow: hidden;
       display: flex;
       flex-direction: column;
     }
 
-    :is(.is-topology,.is-commander) main,.app:has(.extension-slot[data-slot=nav_tab]) main {
+    main {
       flex: 1;
       min-height: 0;
+      overflow-y: auto;
+      overscroll-behavior: contain;
+    }
+
+    :is(.is-topology,.is-commander,.is-rooms) main,.app:has(.extension-slot[data-slot=nav_tab]) main {
       overflow: hidden;
       display: flex;
       flex-direction: column;
       padding-block: clamp(5px,1vh,12px);
     }
 
-    .is-commander main>:not(.commander-page),.is-topology main>:not(.topology-page) {
-      flex: none;
+    .is-rooms main {
+      background: var(--bg);
     }
 
-    .top nav {
-      overflow-x: auto;
+    .is-commander main>:not(.commander-page),.is-topology main>:not(.topology-page),.is-rooms main>:not(.room-layout) {
+      flex: none;
     }
   }
 
@@ -820,10 +838,8 @@
   }
 
   .app[data-wallpaper=false] .mast-photo {
-    background-image: radial-gradient(ellipse 68% 95% at 72% 48%,color-mix(in srgb,var(--accent) 52%,transparent),transparent 68%),
-      radial-gradient(ellipse 46% 74% at 88% 22%,color-mix(in srgb,var(--second) 58%,transparent),transparent 66%),
-      repeating-linear-gradient(90deg,transparent 0 38px,color-mix(in srgb,var(--ink) 5%,transparent) 38px 39px),
-      linear-gradient(118deg,var(--bg) 0%,var(--panel) 48%,color-mix(in srgb,var(--accent) 30%,var(--bg)) 100%);
+    background-image: radial-gradient(ellipse at 78% 35%,var(--second),transparent 60%),
+      linear-gradient(120deg,var(--bg),var(--accent));
   }
 
   .mast::after {
@@ -967,8 +983,14 @@
     width: 100%;
     height: 100%;
     pointer-events: none;
-    z-index: -1;
+    z-index: 0;
     overflow: visible;
+  }
+
+  .device-col,.relay {
+    position: relative;
+    z-index: 1;
+    background: var(--bg);
   }
 
   .device-col {
@@ -1061,8 +1083,8 @@
     letter-spacing: .5px;
   }
 
-  /* Clip the surface, not the portrait or hit target. */
   .unit {
+    overflow: clip;
     isolation: isolate;
     position: relative;
     min-width: 0;
@@ -1074,19 +1096,20 @@
     overflow: hidden;
     pointer-events: none;
     z-index: -1;
-    background: radial-gradient(ellipse at 6% 45%,color-mix(in srgb,var(--unit) 22%,transparent),transparent 58%),var(--card);
     transition: background .18s;
     clip-path: var(--chamfer-8);
     box-shadow: inset 0 1px 0 color-mix(in srgb,var(--ink) 7%,transparent);
   }
 
-  .unit:hover>.unit-surface {
-    background: radial-gradient(ellipse at 8% 45%,color-mix(in srgb,var(--unit) 32%,transparent),transparent 62%),color-mix(in srgb,var(--card) 92%,var(--unit));
+  .app.is-mobile .unit.strip>.unit-surface,.unit-surface {
+    background: color-mix(in srgb,var(--card) 95%,var(--unit));
+  }
+
+  .unit:hover>.unit-surface,.topology[data-focus] [data-linked].unit>.unit-surface {
+    background: color-mix(in srgb,var(--card) 86%,var(--unit));
   }
 
   .unit.stage>.unit-surface {
-    background: radial-gradient(ellipse at 76% 68%,color-mix(in srgb,var(--unit) 34%,transparent),transparent 56%),
-      linear-gradient(120deg,var(--panel),color-mix(in srgb,var(--card) 86%,var(--unit)));
     clip-path: var(--chamfer-12);
   }
 
@@ -1100,38 +1123,29 @@
     position: absolute;
     pointer-events: none;
     object-fit: contain;
-    filter: drop-shadow(0 5px 10px rgba(18,8,34,.34));
-    transition: transform .22s cubic-bezier(.22,1,.36,1);
-    transform-origin: center bottom;
+    height: 100%;
     z-index: 2;
   }
 
   .strip .character {
     left: 4px;
-    top: -7px;
+    top: 0;
     width: 22%;
-    height: calc(100% + 7px);
     object-position: center bottom;
   }
 
-  .unit.strip.is-hovered .character {
-    transform: translateY(-3px) scale(1.05);
+  .app .unit.stage .character,.stage .character {
+    top: 0;
+    height: 100%;
   }
 
   .stage .character {
     right: 1.5%;
-    top: -18px;
     bottom: 0;
-    height: calc(100% + 18px);
     width: 32%;
     max-width: 146px;
-    object-fit: cover;
-    object-position: 50% 0%;
+    object-position: center bottom;
     transform: translateX(var(--dx,0px));
-  }
-
-  .stage.is-hovered .character {
-    transform: translateX(var(--dx,0px)) scale(1.04);
   }
 
   .unit-copy {
@@ -1301,28 +1315,20 @@
     .unit.strip {
       min-height: 54px;
     }
-
-    .strip .character {
-      top: -5px;
-      height: calc(100% + 5px);
-    }
   }
 
   .unit .emblem {
     color: var(--unit);
-    filter: drop-shadow(0 0 8px color-mix(in srgb,var(--unit) 37%,transparent));
   }
 
   .stage .emblem {
     right: 1%;
     width: 39%;
-    transform: translate(var(--dx,0px),var(--dy,0px));
-    height: 96%;
   }
 
   .strip .emblem {
-    mask-image: linear-gradient(90deg,#000 70%,transparent);
-    background: linear-gradient(100deg,color-mix(in srgb,var(--unit) 20%,transparent),transparent);
+    background: none;
+    mask-image: none;
   }
 
   .stage .core-dial,.stage-halo .halo-spin {
@@ -1524,12 +1530,6 @@
 
   .topology [data-node],.beams g {
     transition: opacity 180ms ease;
-  }
-
-  /* Motion sets an inline opacity on layout-projected cards. Solo wins only
-     while focused; do not override their normal layout or hit testing. */
-  .topology[data-focus] [data-linked].unit>.unit-surface {
-    background: radial-gradient(ellipse at 15% 46%,color-mix(in srgb,var(--unit) 36%,transparent),transparent 72%),color-mix(in srgb,var(--card) 86%,var(--unit));
   }
 
   .activity-field {
@@ -1757,71 +1757,12 @@
     background: var(--subtle);
   }
 
-  /* Card Craft: Dual-Track Diagonal Slash, Corner Reticles, Stage Halo, Codex Optical Calibration */
   .topology[data-focus] [data-node]:not([data-linked]) {
     opacity: .84 !important;
   }
 
-  .is-revised .beams {
-    z-index: 4;
-  }
-
   .is-revised .beams g:has(.relay-mark) .beam-halo {
     opacity: .04;
-  }
-
-  .unit-surface:before {
-    content: "";
-    position: absolute;
-    inset: 0;
-    z-index: 0;
-  }
-
-  .unit.stage .unit-surface:before {
-    background: linear-gradient(
-      115deg,
-      transparent 0 52.6%,
-      color-mix(in srgb,var(--unit) 56%,transparent) 52.65% 53.05%,
-      color-mix(in srgb,var(--bg) 56%,transparent) 53.1% 54.6%,
-      transparent 54.65% 56.0%,
-      color-mix(in srgb,var(--bg) 60%,transparent) 56.05% 57.15%,
-      color-mix(in srgb,var(--unit) 22%,transparent) 57.2% 87.4%,
-      color-mix(in srgb,var(--unit) 54%,transparent) 87.45% 87.8%,
-      color-mix(in srgb,var(--bg) 58%,transparent) 87.85% 89.2%,
-      transparent 89.25%
-    );
-  }
-
-  .unit.strip .unit-surface:before {
-    background: linear-gradient(
-      115deg,
-      transparent 0 7.6%,
-      color-mix(in srgb,var(--unit) 24%,transparent) 7.65% 7.9%,
-      color-mix(in srgb,var(--unit) 9%,transparent) 7.95% 23.4%,
-      transparent 23.45% 24.8%,
-      color-mix(in srgb,var(--unit) 11%,transparent) 24.85% 25.85%,
-      transparent 25.9%
-    );
-  }
-
-  :root[data-theme=light] .unit.stage .unit-surface:before {
-    background: linear-gradient(
-      115deg,
-      transparent 0 52.8%,
-      color-mix(in srgb,var(--unit) 42%,transparent) 52.85% 53.15%,
-      rgba(65,42,88,.07) 53.2% 54.6%,
-      transparent 54.65% 56.0%,
-      rgba(65,42,88,.085) 56.05% 57.15%,
-      color-mix(in srgb,var(--unit) 15%,transparent) 57.2% 87.5%,
-      color-mix(in srgb,var(--unit) 38%,transparent) 87.55% 87.8%,
-      rgba(65,42,88,.08) 87.85% 89.2%,
-      transparent 89.25%
-    );
-    opacity: 1;
-  }
-
-  :root[data-theme=light] .unit-surface {
-    box-shadow: inset 0 1px 0 rgba(255,255,255,.8),0 1px 3px rgba(58,34,64,.05);
   }
 
   .unit-reticle {
@@ -1896,17 +1837,6 @@
     }
   }
 
-  .unit.strip[data-family=gpt] .character {
-    top: -4px;
-    height: calc(100% + 5px);
-    object-position: center 66%;
-    transform: scale(1.03);
-  }
-
-  .unit.strip.is-hovered[data-family=gpt] .character {
-    transform: translateY(-2px) scale(1.07);
-  }
-
   .unit.stage[data-family=gpt] .character {
     right: 3%;
     max-width: 138px;
@@ -1914,10 +1844,6 @@
 
   .app .topology .unit.stage[data-family=gpt] .unit-status {
     right: calc(min(32%,138px) + 3% + 6px);
-  }
-
-  .unit.stage .character {
-    filter: drop-shadow(0 6px 14px color-mix(in srgb,var(--unit) 22%,rgba(14,8,28,.45)));
   }
 
   .app .topology .unit.stage .unit-status {
@@ -2201,16 +2127,6 @@
     mask-image: radial-gradient(circle closest-side,transparent 85%,#000 87%);
   }
 
-  .relay .orb:before {
-    content: "";
-    position: absolute;
-    inset: -9%;
-    border-radius: 50%;
-    background: repeating-conic-gradient(from -.8deg,currentColor 0 1.6deg,transparent 1.6deg 10deg);
-    opacity: .62;
-    mask-image: radial-gradient(circle closest-side,transparent 92%,#000 94%);
-  }
-
   .relay .orb-sweep {
     position: absolute;
     inset: -4%;
@@ -2225,54 +2141,6 @@
   .relay .orbit-zone[data-busy=false] .orb-sweep {
     animation: none;
     opacity: .22;
-  }
-
-  .relay .orb-axes {
-    position: absolute;
-    inset: -18%;
-    pointer-events: none;
-  }
-
-  .relay .orb-axes i {
-    position: absolute;
-    background: var(--pulse);
-    opacity: .48;
-  }
-
-  .relay .orb-axes i:nth-child(1) {
-    top: 0;
-    left: 50%;
-    width: 1px;
-    height: 7px;
-    transform: translateX(-50%);
-  }
-
-  .relay .orb-axes i:nth-child(2) {
-    bottom: 0;
-    left: 50%;
-    width: 1px;
-    height: 7px;
-    transform: translateX(-50%);
-  }
-
-  .relay .orb-axes i:nth-child(3) {
-    left: 0;
-    top: 50%;
-    height: 1px;
-    width: 7px;
-    transform: translateY(-50%);
-  }
-
-  .relay .orb-axes i:nth-child(4) {
-    right: 0;
-    top: 50%;
-    height: 1px;
-    width: 7px;
-    transform: translateY(-50%);
-  }
-
-  .relay .orbit-zone[data-busy=false] .orb-axes i {
-    opacity: .2;
   }
 
   .relay .arcface {

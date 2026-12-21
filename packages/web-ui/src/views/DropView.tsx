@@ -198,7 +198,7 @@ function QuickClips({ epoch, disabled, revision }: DropPanelProps) {
           placeholder={t('clipPaste')} onInput={e => setText(e.currentTarget.value)}/>
         <button class="airlock-btn" type="submit" disabled={disabled || busy || !text.trim() || tooLarge}>{t('send')}</button>
       </form>
-      {(error || tooLarge) && <Notice error>{tooLarge ? t('clipLimit') : error}</Notice>}
+      {(!disabled && error || tooLarge) && <Notice error>{tooLarge ? t('clipLimit') : error}</Notice>}
       <ul class="stack">{clips.map(item => <li class="row" key={item.id}>
         <pre>{item.text}</pre>
         <button type="button" class="airlock-btn" aria-live="polite" onClick={() => {
@@ -252,7 +252,7 @@ function SharedOutbox({ node, query, revision, epoch, disabled, canPush, paired 
   const rows = items?.filter(item => item.expires_at * 1000 > now && item.name.toLocaleLowerCase().includes(filter));
   return <>
     {!!rows?.length && <p class="drop-hint drop-push-hint">{t(canPush ? 'dropPushHint' : 'dropPushLocalOnly')}</p>}
-    {error && <Notice error>{error}</Notice>}
+    {!disabled && error && <Notice error>{error}</Notice>}
     {notice && <Notice>{t(notice)}</Notice>}
     <ul class="log-scroll drop-shares">
       {rows?.length ? rows.map(item => <li key={item.share_id} class="log-row">
@@ -298,9 +298,10 @@ export default function DropView() {
   const switching = useStore(state => state.switching);
   const jobs = useSyncExternalStore(subscribe, getQueue);
   const source = (demo ? nodes[0] : nodes.find(row => row.id === mesh?.self?.id)) ?? nodes[0];
-  const dropNodes = nodes.filter(row => row.drop_enabled);
+  const offline = useStore(state => state.hubOffline);
+  const dropNodes = nodes.filter(row => row.drop_enabled).map(row => offline ? { ...row, online: false } : row);
   const node = dropNodes.find(row => row.id === selected);
-  const disabled = demo || switching;
+  const disabled = demo || switching || offline;
   const canSend = !disabled && Boolean(node && node.online !== false);
   const remote = !!node && isRemoteDrop(node, mesh);
   const localDesktop = !mobile && mesh?.can_check_update === true;
@@ -404,17 +405,17 @@ export default function DropView() {
   useEffect(() => { setShareUploads(false); }, [selected, canShare]);
 
   useEffect(() => {
-    setRecent(undefined);
     setRecentError('');
+    if (offline) { setError(''); setDrag(false); return; }
     if (!selected) return;
     const abort = new AbortController();
     void readRecent(selected, abort.signal).then(rows => { if (!abort.signal.aborted) setRecent({ node: selected, data: rows }); })
       .catch(error => { if (!abort.signal.aborted) setRecentError(errorText(error)); });
     return () => abort.abort();
-  }, [selected, lastDone, refresh, epoch]);
+  }, [selected, lastDone, refresh, epoch, offline]);
 
   function add(files: File[]) {
-    if (!node || !canSend) throw new Error(t('pickReceiver'));
+    if (!node || !canSend || getState().hubOffline) throw new Error(t('pickReceiver'));
     const available = getState().nodes.some(row => row.id === node.id && row.online !== false && row.drop_enabled);
     if (!available) throw new Error(t('unavailableReceiver'));
     enqueue(node.id, node.name, files, epoch, { remote, share: canShare && shareUploads });
@@ -434,7 +435,7 @@ export default function DropView() {
 
   function confirmFolder() {
     const state = getState();
-    if (!pendingFolder || pendingFolder.nodeId !== selected || state.dropNode !== selected
+    if (state.hubOffline || !pendingFolder || pendingFolder.nodeId !== selected || state.dropNode !== selected
         || state.epoch !== epoch || !state.nodes.some(row => row.id === selected && row.online !== false && row.drop_enabled)) {
       setError(t('unavailableReceiver'));
       return;
@@ -447,7 +448,7 @@ export default function DropView() {
 
   const targetCloud = isEphemeralNode(node);
   const targetBadge = node ? transportBadge(node, source?.id === node.id) : 'TS';
-  const route = demo ? 'P2P · SIM'
+  const route = offline ? t('offline') : demo ? 'P2P · SIM'
     : source?.id === node?.id && node ? t('localDirect')
     : targetCloud ? (t('reverse') + (node?.ephemeral?.expires_at ? ' · ' + formatTtl(node.ephemeral.expires_at) : ''))
     : node ? nodeAvailability(node) + ' · RTT ' + nodeRtt(node.rtt_ms) : t('waitTarget');
@@ -461,8 +462,10 @@ export default function DropView() {
     <button type="button" aria-pressed={recordMode === 'directory'} onClick={() => setRecordMode('directory')}>{t('directoryTab')}</button>
     <button type="button" aria-pressed={recordMode === 'outbox'} onClick={() => setRecordMode('outbox')}>{t('sharedOutbox')}</button>
   </div>;
-  const outboxUnavailable = demo ? 'dropDemo' : switching ? 'readOnly' : !node ? 'waitTarget' : targetCloud ? 'dropNoOutbox' : '';
-  const refreshRecords = <RefreshButton aria-label={t('dropRefresh')} disabled={!selected || (!!outboxUnavailable && recordMode === 'outbox')}
+  const emptyList = recordMode !== 'directory' ? t('noRecords') : offline ? t('offline')
+    : recentError || (selected && !recent ? t('loadingInbox') : t('noRecords'));
+  const outboxUnavailable = offline ? 'offline' : demo ? 'dropDemo' : switching ? 'readOnly' : !node ? 'waitTarget' : targetCloud ? 'dropNoOutbox' : '';
+  const refreshRecords = <RefreshButton aria-label={t('dropRefresh')} disabled={offline || !selected || (!!outboxUnavailable && recordMode === 'outbox')}
     onClick={() => recordMode === 'outbox' ? setOutboxRevision(v => v + 1) : setRefresh(v => v + 1)}><RefreshCw size={13}/></RefreshButton>;
   const clips = <QuickClips key={epoch} epoch={epoch} disabled={disabled} revision={recovery}/>;
   const outbox = recordMode === 'outbox' && (outboxUnavailable ? <p class="drop-empty">{t(outboxUnavailable)}</p> :
@@ -500,13 +503,13 @@ export default function DropView() {
             </button>;
           })}
         </div>)}
-        <span class="drop-cap-tag"><ShieldCheck size={12}/> {t('directStream')}</span>
+        <span class="drop-cap-tag"><ShieldCheck size={12}/> {t(offline ? 'offline' : 'directStream')}</span>
       </div>
       <input ref={fileInput} type="file" hidden multiple disabled={!canSend} onChange={e => { pickFiles(e.currentTarget.files); e.currentTarget.value = ''; }}/>
       <button type="button" class={'drop-zone' + (activeJob ? ' is-busy' : '')} disabled={!canSend || Boolean(activeJob)}
         onClick={() => fileInput.current?.click()}>
         <UploadCloud size={30}/>
-        <strong>{activeJob ? t('delivering', { pct }) : t('tapSelect', { name: node?.name ?? t('targetNode') })}</strong>
+        <strong>{offline ? t('offline') : activeJob ? t('delivering', { pct }) : t('tapSelect', { name: node?.name ?? t('targetNode') })}</strong>
         <small>{activeJob ? `${activeJob.name} · ${activeJob.speed.toFixed(1)} MiB/s` : t('chunks')}</small>
         {activeJob && <span class="drop-bar"><i style={{ width: pct + '%' }}/></span>}
       </button>
@@ -520,7 +523,7 @@ export default function DropView() {
               <FileMark name={row.receipt?.name || row.name}/>
               <div class="mobile-drop-job-copy">
                 <strong>{row.receipt?.name || row.name}</strong>
-                <small>{rowPct}% · {formatSize(row.sent)} / {formatSize(row.size)} · {jobMessage(row)}</small>
+                <small>{rowPct}% · {formatSize(row.sent)} / {formatSize(row.size)} · {offline ? t('offline') : jobMessage(row)}</small>
               </div>
             </div>
             <div class="mobile-drop-job-ops">
@@ -533,7 +536,7 @@ export default function DropView() {
         })}
         {clearable && <button type="button" class="war-mini-btn" onClick={clearFinished}>{t('clearEnded')}</button>}
       </div>}
-      {error && <p class="drop-err" role="alert">{error}</p>}
+      {!offline && error && <p class="drop-err" role="alert">{error}</p>}
       {clips}
       <div class="drop-receipts">
         <div class="war-side-head">
@@ -549,7 +552,7 @@ export default function DropView() {
           <div><strong>{r.name}</strong><small>{formatSize(r.size)} · {r.node || node?.name || '—'} · {new Date(r.time * 1000).toLocaleTimeString(language)}</small></div>
           {recordMode === 'directory' && chosenTarget && r.size <= MAX_MEDIA_SIZE && <button type="button" class="war-mini-btn" disabled={handoffDisabled || !chosenAdapter}
             onClick={() => void sendToCommander(r)}>{handoffBusy === r.id ? t('handingOff') : t('toCmd')}</button>}
-        </li>)}</ul> : <div class="drop-empty"><Files size={26}/><span>{recordMode === 'directory' && recentError ? recentError : recordMode === 'directory' && selected && !recent ? t('loadingInbox') : t('noRecords')}</span></div>)}
+        </li>)}</ul> : <div class="drop-empty"><Files size={26}/><span>{emptyList}</span></div>)}
         {recordMode === 'directory' && recent?.truncated && <Notice>{t('truncatedInbox')}</Notice>}
       </div>
     </section>;
@@ -569,7 +572,7 @@ export default function DropView() {
         </div>
         <div class={'read-device sink' + (targetCloud ? ' is-cloud' : '')}>
           <DeviceGlyph src={node && (icons?.[node.id] ?? node.icon)} remote cloud={targetCloud}/>
-          <div><b>{node?.name ?? '—'}</b><small title={targetCloud ? '/content/hyperade-drop/' : undefined}>{targetCloud ? t('colabDir') : canSend ? t('peerOnline') : t('targetNode')}</small></div>
+          <div><b>{node?.name ?? '—'}</b><small title={targetCloud ? '/content/hyperade-drop/' : undefined}>{offline ? t('offline') : targetCloud ? t('colabDir') : canSend ? t('peerOnline') : t('targetNode')}</small></div>
         </div>
       </div>
       <div class="read-meters">
@@ -611,7 +614,7 @@ export default function DropView() {
           </div>}
           <i/>
           <div class="airlock-ops">
-            <span class="drop-engine"><i style={{ background: canSend ? 'var(--mint-ink)' : 'var(--subtle)' }}/>{canSend ? t('streamReady') : t('waitConnect')}</span>
+            <span class="drop-engine"><i style={{ background: canSend ? 'var(--mint-ink)' : 'var(--subtle)' }}/>{offline ? t('offline') : canSend ? t('streamReady') : t('waitConnect')}</span>
             <button type="button" class="airlock-btn" disabled={!canSend} onClick={pickFolder}><FolderOpen size={11}/>{t('pickFolder')}</button>
           </div>
         </div>
@@ -635,7 +638,7 @@ export default function DropView() {
           {t('shareUploads')}
           {!canShare && !demo && <span>{t('dropLocalOnly')}</span>}
         </label>
-        {error && <Notice error>{error}</Notice>}
+        {!disabled && error && <Notice error>{error}</Notice>}
         {pendingFolder && <section class="panel stack" aria-live="polite">
           <strong>{pendingFolder.folderLabel} → {pendingFolder.nodeName}</strong>
           <span>{t('folderSummary', { count: pendingFolder.files.length, size: formatSize(pendingFolder.totalBytes) })}</span>
@@ -702,7 +705,7 @@ export default function DropView() {
                   <div class="job-status">
                     <b>{pct}%</b>
                     <span>{formatSize(row.sent)} / {formatSize(row.size)}</span>
-                    <small>{row.stage === 'sending' ? `${row.speed.toFixed(1)} MB/s` : jobMessage(row)}</small>
+                    <small>{offline ? t('offline') : row.stage === 'sending' ? `${row.speed.toFixed(1)} MB/s` : jobMessage(row)}</small>
                   </div>
                 </article>;
               })}
@@ -756,7 +759,7 @@ export default function DropView() {
                     onClick={() => void sendToCommander(row)}>{handoffBusy === row.id ? t('handingOff') : t('toCmd')}</button>}
                 </div>}
               </li>;
-            }) : <li class="log-empty"><Files size={18}/><span>{recordMode === 'directory' && recentError ? recentError : recordMode === 'directory' && selected && !recent ? t('loadingInbox') : t('noRecords')}</span></li>}
+            }) : <li class="log-empty"><Files size={18}/><span>{emptyList}</span></li>}
           </ul>
           {recordMode === 'directory' && recent?.truncated && <Notice>{t('truncatedInbox')}</Notice>}
           </>}

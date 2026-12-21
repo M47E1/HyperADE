@@ -19,7 +19,7 @@ const nodeLabel = (node: TopologyNode, local: boolean) => !local && node.name.tr
 function HardwareTag({ node }: { node: TopologyNode }) {
   const ttl = formatTtl(node.ephemeral?.expires_at);
   return <div class="device-telemetry">
-    <span class="hw-tag"><i class={'hw-dot' + (nodeIsOnline(node) ? '' : ' idle')}/>{ttl || availability(node)}</span>
+    <span class="hw-tag"><i class={'hw-dot' + (nodeIsOnline(node) ? '' : ' idle')}/>{node.online === false ? t('offline') : ttl || availability(node)}</span>
   </div>;
 }
 
@@ -44,6 +44,7 @@ function ComputeStage({ node, nodes, onColab, onCompute }: {
   node: TopologyNode; nodes: readonly TopologyNode[]; onColab: () => void; onCompute?: (id: string) => void;
 }) {
   const c = node.compute;
+  const proxyReady = node.online !== false && c?.openai_proxy_ready;
   const used = c?.vram_used_mb ?? 0;
   const total = c?.vram_total_mb ?? 0;
   const pct = total > 0 ? Math.min(100, Math.round((used / total) * 100)) : 0;
@@ -62,14 +63,14 @@ function ComputeStage({ node, nodes, onColab, onCompute }: {
       <div class="compute-meta">
         {total > 0 && <span>VRAM {(used / 1024).toFixed(1)} / {(total / 1024).toFixed(0)} GiB ({pct}%)</span>}
         {c?.tok_s != null && <span>{c.tok_s.toFixed(1)} tok/s</span>}
-        <span>{c?.openai_proxy_ready ? t('proxyReady') : t('telemetryOnly')}</span>
+        <span>{node.online === false ? t('offline') : proxyReady ? t('proxyReady') : t('telemetryOnly')}</span>
       </div>
     </article>
     <div class="compute-sub">
       <div>
         <small>{t('consumers')}</small>
         <strong>{consumers.length ? t('serving', { names: consumers.join(' · ') }) : t('noConsumers')}</strong>
-        <p>{c?.openai_proxy_ready ? t('proxyHint') : t('proxyWait')}</p>
+        <p>{proxyReady ? t('proxyHint') : t('proxyWait')}</p>
       </div>
       {node.kind === 'ephemeral' && node.capabilities?.compute && <button type="button" class="compute-pill"
         onClick={() => onCompute?.(node.id)}>{t('bind')}</button>}
@@ -101,7 +102,7 @@ export function DesktopBoard({ data, onPair, onQr, onColab, onCompute, onManage,
     });
     return () => abort.abort();
   }, [snapshot, qrOpen]);
-  const ingress = snapshot && !qrOpen ? phone : 'unknown';
+  const ingress = data.hubOffline ? 'offline' : snapshot && !qrOpen ? phone : 'unknown';
   const pairDisabled = !data.ready || data.demo;
   const patchExtSlots = !data.demo ? extensionSlots(data.extensions, { kind: 'patch_bay_item' }) : [];
 
@@ -133,7 +134,7 @@ export function DesktopBoard({ data, onPair, onQr, onColab, onCompute, onManage,
     })) : []),
     ...(!data.demo ? extLinks : []),
   ];
-  const busy = links.some(l => l.live);
+  const busy = !data.hubOffline && links.some(l => l.live);
 
   useEffect(() => {
     const relay = relayRef.current;
@@ -313,7 +314,7 @@ export function DesktopBoard({ data, onPair, onQr, onColab, onCompute, onManage,
         <div className="module-heading" data-open={pairOpen || undefined}>
           <div className="patch-caption"><Route size={16}/><span>{single ? t('hubTag') : t('patchBay')}</span></div>
           <button type="button" className="signature" aria-haspopup="dialog" aria-expanded={pairOpen} disabled={pairDisabled} onClick={onPair}>
-            <ShieldCheck size={14}/><span>{data.demo ? t('simReady') : single ? t('solo') : data.remotes.length ? t('verified') : t('pairNode')}</span>
+            <ShieldCheck size={14}/><span>{data.hubOffline ? t('offline') : data.demo ? t('simReady') : single ? t('solo') : data.remotes.length ? t('verified') : t('pairNode')}</span>
             {pairOpen && <span className="port-rail">{data.online}/{data.nodes.length} {t('onlineTag')}</span>}<ChevronDown size={13}/>
           </button>
         </div>
@@ -332,7 +333,6 @@ export function DesktopBoard({ data, onPair, onQr, onColab, onCompute, onManage,
         <div className="ts-node orbit-zone" data-busy={busy} data-ephemeral={data.pairHasEphemeral || undefined} data-node="ts" title={data.tsLink}>
           {busy && <OrbitRipple tone={tone}/>}
           <div className="orb" aria-hidden="true">
-            <div className="orb-axes"><i/><i/><i/><i/></div>
             <div className="tickring"/>
             <div className="orb-sweep"/>
             <div className="arcface">
@@ -352,7 +352,7 @@ export function DesktopBoard({ data, onPair, onQr, onColab, onCompute, onManage,
               <Cable size={14}/>
               <div>
                 <small>{single ? t('coreTag') : data.fleetMode ? t('seatLink') : t('relay')}</small>
-                <b>{busy ? t('liveRoute') : single ? t('directReady') : data.meshOnline ? t('idleRoute') : t('waitLink')}</b>
+                <b>{data.hubOffline ? t('offline') : busy ? t('liveRoute') : data.meshOnline ? t(single ? 'directReady' : 'idleRoute') : t('waitLink')}</b>
                 <em>{route || t('nodesOnline', { online: data.online, total: data.nodes.length })}</em>
               </div>
               <span className="chan-leds" aria-hidden="true"><i className={data.ready ? '' : 'off'}/><i className={data.meshOnline ? '' : 'off'}/><i className={busy ? '' : 'off'}/></span>

@@ -30,9 +30,13 @@
     display: block;
   }
 
-  .cloud-node {
-    cursor: pointer;
-    transition: opacity .18s;
+  :root[data-theme=light] .cloud-stage {
+    --cloud-dim-edge: .6;
+    --cloud-dim-node: .82;
+  }
+
+  :root[data-theme=light] .mesh-live path {
+    stroke: var(--mesh-dash);
   }
 
   .cloud-node .mesh-dot {
@@ -178,7 +182,7 @@
     font: 700 8.5px var(--mono);
     fill: var(--muted);
     letter-spacing: 1.6px;
-    opacity: .56;
+    opacity: .9;
     pointer-events: none;
   }
 
@@ -221,10 +225,6 @@
 
   .cloud-stage .mesh-live>g>line[stroke-width="1.9"],.cloud-stage .mesh-live>g>path[stroke-width="1.9"] {
     stroke-width: 1.65;
-  }
-
-  .cloud-stage .mesh-idle line,.cloud-stage .mesh-idle path {
-    stroke-width: .88;
   }
 
   .cloud-node.is-ephemeral text {

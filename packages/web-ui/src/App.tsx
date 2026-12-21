@@ -81,6 +81,7 @@ export function viewTab(tab: Tab, hash: string): Tab | RoomTab {
 export function shellMode(tab: Tab | RoomTab) {
   if (tab === 'topology') return ' is-topology';
   if (tab === 'commander') return ' is-commander is-ops';
+  if (tab === 'rooms') return ' is-rooms';
   return tab === 'drop' ? ' is-ops' : '';
 }
 
@@ -132,13 +133,16 @@ export default function App() {
   const connection = useStore(state => state.connection);
   const switching = useStore(state => state.switching);
   const epoch = useStore(state => state.epoch);
+  const offline = useStore(state => state.hubOffline);
   const meshError = useStore(state => (!native || state.hubStatus === 'connected') && state.meshError);
+  const failure = meshError !== false && (offline ? t('hubLost') : meshError);
   const modeError = useStore(state => state.modeError);
   const pending = useStore(state => state.pendingApprovals);
   const extensions = useStore(state => state.extensions);
   const waiting = useStore(waitingElsewhere);
   const [themeBusy, setThemeBusy] = useState(false);
   const [themeError, setThemeError] = useState('');
+  useEffect(() => setThemeError(''), [tab, offline]);
   const [opening, setOpening] = useState(!location.hash || location.hash === '#');
   const [palette, setPalette] = useState(false);
   const [inbox, setInbox] = useState(false);
@@ -172,7 +176,11 @@ export default function App() {
   }, [onboarded]);
 
   const canAdd = ready && localSetup && !demo && !switching;
-  const openSettings = () => { setAddMenu(false); pauseOnboarding(); location.hash = '#settings'; };
+  const openSettings = () => {
+    setAddMenu(false); pauseOnboarding();
+    if (location.hash === '#settings') window.dispatchEvent(new Event('settings-reset'));
+    else location.hash = '#settings';
+  };
   const openExtensionSetup = () => {
     pauseOnboarding();
     setDialog(undefined);
@@ -305,9 +313,10 @@ export default function App() {
     if (demo) setNotice('');
   }, [demo]);
   useEffect(() => {
-    if (connection !== 'live' || !getState().extensionsError) return;
+    if (connection !== 'live') return;
     const abort = new AbortController();
-    void refreshExtensions(abort.signal);
+    if (getState().themeError) void refreshTheme(abort.signal);
+    if (getState().extensionsError) void refreshExtensions(abort.signal);
     return () => abort.abort();
   }, [connection]);
   useEffect(() => {
@@ -342,7 +351,7 @@ export default function App() {
   }, [mobile]);
 
   const { buttons, update, inboxReady, setInboxCount } = useTopbarTools({
-    preset, mobile, disabled: !ready || switching || themeBusy, inSettings: tab === 'theme', openSettings, chooseTheme, setInbox,
+    preset, mobile, disabled: !ready || offline || switching || themeBusy, inSettings: tab === 'theme', openSettings, chooseTheme, setInbox,
   });
   const compact = mobile;
   const tabs = roomNavTabs(compact, { mobileClient: isMobileClient(), ready, demo, canCheck, roomsUnavailable });
@@ -402,7 +411,7 @@ export default function App() {
       <WindowControls/>
     </header>
     {native && <HubConnection/>}
-    <main id="main" tabIndex={-1}>
+    <main key={tab} id="main" tabIndex={-1}>
         {canAdd && !onboarded && onboardingPaused && !dialog && !inbox && <div class="onboarding-banner row spread wrap">
           <strong role="status">{t('onboardingPaused', { step: onboardingStep + 1 })}</strong>
           <div class="row wrap">
@@ -411,9 +420,9 @@ export default function App() {
           </div>
         </div>}
         {waiting && !switching && <button class="approval-jump" type="button" onClick={() => jumpToApproval(waiting)}>{t('waiting')}</button>}
-        {(modeError || themeError) && <Notice error>{modeError || themeError}</Notice>}
+        {!offline && (modeError || themeError) && <Notice error>{modeError || themeError}</Notice>}
         {notice && !demo && <Notice>{notice} <button type="button" class="chip" onClick={() => setNotice('')}>{t('close')}</button></Notice>}
-        {meshError && <div class="row wrap"><Notice error>{meshError}</Notice><button type="button" onClick={() => void refreshMesh()}>{t('reconnect')}</button></div>}
+        {failure && <div class="row wrap"><Notice error>{failure}</Notice><button type="button" onClick={() => void refreshMesh()}>{t('reconnect')}</button></div>}
         {switching ? <Notice>{t('switching')}</Notice> : opening ? null : <ViewBoundary key={`${tab}:${epoch}`}>
           {Active ? <Active {...setupActions}/>
             : navSlots.some(slot => slot.key === tab) ? <ExtensionHost kind="nav_tab" tab={tab} extensions={extensions}/>

@@ -209,6 +209,15 @@
     align-items: start;
   }
 
+  @media (min-width:891px) {
+    .settings-sidebar {
+      position: sticky;
+      top: 0;
+      max-height: 100%;
+      overflow-y: auto;
+    }
+  }
+
   .settings-sidebar {
     display: flex;
     flex-direction: column;
