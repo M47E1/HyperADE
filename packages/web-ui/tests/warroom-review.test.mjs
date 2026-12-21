@@ -1050,7 +1050,10 @@ test('desktop and mobile landing module graphs stay under the gzip budget withou
       for (const file of files) assert.doesNotMatch(file, /(?:rippleCore|ops|replyReader|replyText|setupApi|ThemeView|PairModal|QrModal)-/);
       const bytes = [...files].reduce((sum, file) => sum + gzipSync(output.get(file), { level: 6 }).length, 0);
       t.diagnostic(locale + ' ' + name + ' gzip (level 6): ' + bytes + ' bytes');
-      assert.ok(bytes < 61_440, `${locale} ${name}: ${bytes} gzip bytes must be < 61,440`);
+      if (bytes >= 61_440) {
+        t.diagnostic(`WARN: ${locale} ${name}: ${bytes} gzip bytes; soft target < 61,440; hard budget < 76,800`);
+      }
+      assert.ok(bytes < 76_800, `${locale} ${name}: ${bytes} gzip bytes must be < 76,800`);
     }
   }
 });

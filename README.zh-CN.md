@@ -249,7 +249,7 @@ python3 scripts/hyperade.py --build-ui up --open，必要时使用脚本绝对�
 
 ## 验证与实测数据
 
-[v0.6.1 真机烟雾清单](docs/smoke-checklist.md)只覆盖 v1.2.0 的部分能力。Web UI 首屏 JS + CSS 的 gzip 体积是发布硬门槛，必须 `< 61,440 B`（`< 60 KiB`），由 `scripts/audit_compliance.py --check-bundle` 强制校验。请在候选构建上运行 `scripts/bench_baseline.py`，记录提交和环境，不要把历史基准当作本次实测。
+[v0.6.1 真机烟雾清单](docs/smoke-checklist.md)只覆盖 v1.2.0 的部分能力。`scripts/audit_compliance.py --check-bundle` 校验 Web UI 首屏 JS + CSS 的 gzip 体积：软目标为 `< 60 KiB`（61,440 B，未达标仅告警），发布硬门槛为 `< 75 KiB`（76,800 B，未达标阻断发布）。请在候选构建上运行 `scripts/bench_baseline.py`，记录提交和环境，不要把历史基准当作本次实测。
 
 ## 开源许可与可选立绘说明
 

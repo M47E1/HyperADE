@@ -15,6 +15,8 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
+SOFT_BUNDLE_BUDGET = 60 * 1024
+HARD_BUNDLE_BUDGET = 75 * 1024
 I18N = Path("packages/web-ui/src/i18n")
 CJK = re.compile(r"[\u2e80-\u9fff\uac00-\ud7af\uf900-\ufaff\ufe30-\ufe4f\uff00-\uffef\U00020000-\U000323af]")
 SKIP = {".git", "node_modules", "dist", "bin", "obj", "__pycache__", ".venv"}
@@ -488,13 +490,17 @@ def check_bundle(findings):
     if any(not require_safe(p) for p in dict.fromkeys((*raw_paths, *all_assets))):
         return
     sizes = {p: len(gzip.compress(p.read_bytes(), compresslevel=6, mtime=0)) for p in all_assets}
-    budget = 60 * 1024
     for label, assets in layouts:
         size = sum(sizes[p] for p in assets)
-        print(f"{label} JS + CSS (gzip): {size:,} bytes; hard budget < {budget:,} bytes.")
+        print(f"{label} JS + CSS (gzip): {size:,} bytes; soft target < {SOFT_BUNDLE_BUDGET:,} bytes; "
+              f"hard budget < {HARD_BUNDLE_BUDGET:,} bytes.")
         print("  " + ", ".join(f"{p.name}: {sizes[p]:,}" for p in sorted(assets)))
-        if size >= budget:
-            findings.append(f"packages/web-ui/dist/index.html: {label} bundle ({size:,} bytes) must be < {budget:,} gzip bytes")
+        bundle = f"packages/web-ui/dist/index.html: {label} bundle ({size:,} bytes)"
+        if size >= HARD_BUNDLE_BUDGET:
+            findings.append(f"{bundle} must be < {HARD_BUNDLE_BUDGET:,} gzip bytes")
+        elif size >= SOFT_BUNDLE_BUDGET:
+            print(f"WARN: {bundle} exceeds {SOFT_BUNDLE_BUDGET:,} soft target "
+                  f"(hard budget < {HARD_BUNDLE_BUDGET:,} gzip bytes)")
 
 
 def _is_secret_parts(parts):

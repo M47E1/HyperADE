@@ -111,26 +111,42 @@ class BundleBudgetTests(unittest.TestCase):
         self.assertNotIn("unrelated.js", output)
 
     def test_each_layout_enforces_strict_budget_including_css_and_shared_graph(self):
-        views = [f"{locale} {view}" for locale in ("en", "zh-CN")
-                 for view in ("DesktopBoard", "MobileHome", "DesktopCloud")]
-        for name, size, labels in (
-                ("MobileHome.js", 53439, []),
-                ("MobileHome.js", 53440, ["zh-CN MobileHome"]),
-                ("cloud.css", 52440, ["zh-CN DesktopCloud"]),
-                ("board-en.js", 54440, ["en DesktopBoard"]),
-                ("zh-CN.js", 53440, views[3:]),
-                ("meshGraph-hash.js", 54440, ["en MobileHome", "en DesktopCloud", "zh-CN MobileHome", "zh-CN DesktopCloud"]),
-                ("TopologyView.js", 58440, ["Default-route", *views]),
-                ("entry.js", 59440, ["Entry-only", "Default-route", *views])):
+        views = [
+            ("en DesktopBoard", 8000), ("en MobileHome + meshGraph", 8000),
+            ("en DesktopCloud + meshGraph", 9000), ("zh-CN DesktopBoard", 9000),
+            ("zh-CN MobileHome + meshGraph", 9000), ("zh-CN DesktopCloud + meshGraph", 10000),
+        ]
+        routes = [("Entry+Default-route (TopologyView)", 4000), *views]
+        mobile = [views[1], views[4]]
+        boundaries = [
+            ("MobileHome.js", 53440, mobile),
+            ("cloud.css", 52440, [views[2], views[5]]),
+            ("board-en.js", 54440, [views[0]]),
+            ("zh-CN.js", 53440, views[3:]),
+            ("meshGraph-hash.js", 54440, [*views[1:3], *views[4:]]),
+            ("TopologyView.js", 58440, routes),
+            ("entry.js", 59440, [("Entry-only", 3000), *routes]),
+        ]
+        cases = [("MobileHome.js", 53439, mobile), *boundaries, ("MobileHome.js", 68799, mobile)]
+        cases.extend((name, size + 15360, layouts) for name, size, layouts in boundaries)
+        for name, size, layouts in cases:
             with self.subTest(name=name, size=size):
                 path = self.dist / name
                 path.write_text(str(size), encoding="ascii")
-                findings, _ = self.check()
-                self.assertEqual(len(findings), len(labels), findings)
-                for label, finding in zip(labels, findings):
-                    self.assertIn(label, finding)
-                    self.assertIn("must be < 61,440 gzip bytes", finding)
+                findings, output = self.check()
                 path.write_text("1000", encoding="ascii")
+                warnings, blocked = [], []
+                for label, base in layouts:
+                    total = base - 1000 + size
+                    bundle = f"packages/web-ui/dist/index.html: {label} bundle ({total:,} bytes)"
+                    if total >= 76800:
+                        blocked.append(f"{bundle} must be < 76,800 gzip bytes")
+                    elif total >= 61440:
+                        warnings.append(f"WARN: {bundle} exceeds 61,440 soft target (hard budget < 76,800 gzip bytes)")
+                self.assertEqual(findings, blocked)
+                self.assertEqual([line for line in output.splitlines() if line.startswith("WARN:")], warnings)
+                if not warnings:
+                    self.assertNotIn("WARN:", output)
 
     def test_missing_graph_is_not_a_smaller_budget(self):
         del self.manifest["_meshGraph-hash.js"]

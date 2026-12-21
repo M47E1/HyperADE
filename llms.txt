@@ -62,4 +62,4 @@ Run `hyperade ext check <dir>` to review source. After `hyperade ext install <id
 
 - [Wire schemas](packages/protocol/schemas/): nodes, events, Mesh, Drop and Handoff. [Extension protocol](packages/protocol/hyperade_protocol/extensions.py): manifest schema 1, six slot types, configuration and context providers. Scaffold with `hyperade ext init <id> --template api`.
 - [Module packager](scripts/build_modules.py): generates deterministic archives and the registry. Never edit the registry by hand. Validate with `python -B -S -X utf8 scripts/build_modules.py --check`.
-- [Test runner](scripts/run_all_tests.py) · [Compliance audit](scripts/audit_compliance.py) (`--check-bundle` after building; initial JS + CSS must be under 60 KiB gzip) · [MIT source](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md).
+- [Test runner](scripts/run_all_tests.py) · [Compliance audit](scripts/audit_compliance.py) (`scripts/audit_compliance.py --check-bundle` after building; gzipped initial Web UI JS + CSS: soft target `< 60 KiB` (61,440 B, warning only), mandatory release gate `< 75 KiB` (76,800 B)) · [MIT source](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md).

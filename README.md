@@ -252,7 +252,7 @@ The [adapter guide](docs/adapter-guide.md) covers built-in presets, custom ACP c
 
 ## Verification and measurements
 
-The [v0.6.1 smoke checklist](docs/smoke-checklist.md) covers only part of v1.2.0. `scripts/audit_compliance.py --check-bundle` enforces a hard release gate for the initial Web UI JS + CSS: `< 61,440 B` (`< 60 KiB`) after gzip compression. Measure the candidate with `scripts/bench_baseline.py` and record the commit and environment; earlier benchmarks do not describe this build.
+The [v0.6.1 smoke checklist](docs/smoke-checklist.md) covers only part of v1.2.0. For gzipped initial Web UI JS + CSS, `scripts/audit_compliance.py --check-bundle` checks a soft target of `< 60 KiB` (61,440 B, warning only) and enforces a hard release gate of `< 75 KiB` (76,800 B). Measure the candidate with `scripts/bench_baseline.py` and record the commit and environment; earlier benchmarks do not describe this build.
 
 ## License & artwork notice
 
