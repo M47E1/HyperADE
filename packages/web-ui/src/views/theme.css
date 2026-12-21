@@ -305,7 +305,7 @@
     --ctrl-radius: 4px;
   }
 
-  .theme-page .panel {
+  .theme-page .panel:not(:where(dialog *)) {
     border-radius: var(--settings-panel-radius);
     clip-path: none;
   }
@@ -379,6 +379,7 @@
     min-width: 0;
     border: 0;
     background: transparent;
+    box-shadow: none;
     color: var(--ink);
     padding: 2px 0;
     outline: none;
