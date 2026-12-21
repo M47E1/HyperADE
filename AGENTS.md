@@ -12,10 +12,10 @@
 - 交接: MCP传JSON(`repo_ref`/`patch_sha256`/`done_items`/`next_step`),脱敏验哈希,禁日志/env
 - 看板: 只读投影,缺 `N/A`,断连不断
 
-## 分工(2:1 省AGY)
-- AGY仅调度:少思考/不写代码/不读大文件,传增量diff,按裁决合`main`
-- Codex执行:编码/单测/校验/`codex_review`/落盘
-- Gemini MCP裁决:最终验收/代码优化精简/合并决策,兼前端/规划/文案/审图/调研
+## 分工(临时模式:GPT暂不可用)
+- L0/L1主线程仅调度:冻结契约/切分worktree/不亲自堆业务代码/传增量diff/跑最终门禁并合`main`
+- Neon Medium/High子线程执行:暂停`codex-bridge`;常规微修/样式/单测派`Neon Medium`,多文件核心/协议安全/独立只读审查派`Neon High`,子线程直接在自身worktree落盘编码与自测
+- 终审裁决:总管结合独立`Neon High`只读审查+真Chrome CDP核验后合并决策
 
 ## 校验
 - `python -B -X utf8 scripts/run_all_tests.py`
