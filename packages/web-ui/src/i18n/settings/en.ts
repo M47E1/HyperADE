@@ -431,5 +431,19 @@ export default {
   "ss_appearance_sprites_k": "sprite sprites portrait companion mood avatar",
   "ss_appearance_images_t": "Custom wallpaper & node icons",
   "ss_appearance_images_d": "Upload or clear global/preset wallpapers and custom node icons",
-  "ss_appearance_images_k": "wallpaper wall background image icon node icon upload"
+  "ss_appearance_images_k": "wallpaper wall background image icon node icon upload",
+  "arNotifyCopyPrompt": "Copy AI channel prompt",
+  "arNotifyPromptCopied": "AI setup prompt copied for the selected channel type.",
+  "arNotifyPasteFill": "Paste AI config to auto-fill",
+  "arNotifyPastePrompt": "Clipboard read was blocked or empty. Paste the channel JSON below and apply.",
+  "arNotifyPastePlaceholder": "Paste channel JSON from AI (Markdown code fences supported)…",
+  "arNotifyPasteApply": "Apply config",
+  "arNotifyPasteCancel": "Close",
+  "arNotifyFilled": "Auto-filled {type} channel config. Review and click “Add channel”.",
+  "arNotifyAddToggle": "+ Add push channel",
+  "arNotifyAddCollapse": "Hide add form",
+  "arParseInvalidJson": "No valid JSON object found. Make sure you copied the full configuration.",
+  "arParseBadPort": "Invalid port number in config. Check the port range and try again.",
+  "arParseInvalidFields": "One or more config fields have an invalid format. Check the AI JSON output.",
+  "arParseNoFields": "No usable configuration fields were found in the JSON."
 };

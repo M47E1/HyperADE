@@ -1,5 +1,8 @@
 import { t } from '../i18n';
 import './colab.css';
+import {
+  buildSshAgentPrompt, copyAgentText, parseSshAgentConfig, readClipboardText,
+} from '../agentReady';
 import { useEffect, useState } from '../kit';
 import {
   connectSshNode, formatSshError, listSshConfigHosts, listSshNodes,
@@ -37,6 +40,9 @@ export default function SshModal({ close, onNotice }: { close: () => void; onNot
   const [error, setError] = useState('');
   const [listError, setListError] = useState('');
   const [probeOk, setProbeOk] = useState('');
+  const [agentNotice, setAgentNotice] = useState('');
+  const [pasteOpen, setPasteOpen] = useState(false);
+  const [pasteRaw, setPasteRaw] = useState('');
 
   const busy = Boolean(busyAction);
 
@@ -91,10 +97,47 @@ export default function SshModal({ close, onNotice }: { close: () => void; onNot
     setError('');
   }
 
+  async function copySshPrompt() {
+    setError('');
+    const ok = await copyAgentText(buildSshAgentPrompt({ host, user, port }));
+    setAgentNotice(t(ok ? 'arSshPromptCopied' : 'copyManual'));
+  }
+
+  function applyPastedSsh(raw: string) {
+    const parsed = parseSshAgentConfig(raw);
+    if (!parsed.ok) {
+      setError(t(parsed.errorKey));
+      setAgentNotice('');
+      return;
+    }
+    const { values } = parsed;
+    setHost(values.host);
+    setUser(values.user ?? '');
+    setPort(values.port ?? '');
+    setName(values.name);
+    resetTrust();
+    setError('');
+    setPasteOpen(false);
+    setPasteRaw('');
+    setAgentNotice(t('arSshFilled', { host: values.host }));
+  }
+
+  async function pasteSshConfig() {
+    setError('');
+    const clip = await readClipboardText();
+    if (clip) {
+      applyPastedSsh(clip);
+    } else {
+      setPasteOpen(true);
+      setAgentNotice(t('arPastePrompt'));
+    }
+  }
+
   async function testConnection() {
     if (busy) return;
     setError('');
     setProbeOk('');
+    setAgentNotice('');
     try {
       const payload = normalizeSshPayload({ host, user, port }, { requireName: false, acceptNewHostKey: acceptHostKey });
       setBusyAction('probe');
@@ -113,9 +156,11 @@ export default function SshModal({ close, onNotice }: { close: () => void; onNot
     if (busy) return;
     setError('');
     setProbeOk('');
+    setAgentNotice('');
     try {
+      const effectiveName = name.trim() || host.trim();
       const payload = normalizeSshPayload(
-        { name, host, user, port },
+        { name: effectiveName, host, user, port },
         { requireName: true, acceptNewHostKey: acceptHostKey },
       ) as ReturnType<typeof normalizeSshPayload> & { name: string };
       setBusyAction('connect');
@@ -226,15 +271,32 @@ export default function SshModal({ close, onNotice }: { close: () => void; onNot
         </label>
         <small class="muted">{t('sshAcceptHint')}</small>
         {probeOk && <Notice>{probeOk}</Notice>}
+        {agentNotice && <Notice>{agentNotice}</Notice>}
         {error && <Notice error>{error}</Notice>}
         <div class="row wrap">
           <button type="button" disabled={busy || !host.trim()} onClick={() => void testConnection()}>
             {busyAction === 'probe' ? t('sshTesting') : t('sshTest')}
           </button>
-          <button type="submit" class="primary" disabled={busy || !host.trim() || !name.trim()}>
+          <button type="submit" class="primary" disabled={busy || !host.trim()}>
             {busyAction === 'connect' ? t('sshConnecting') : t('sshConnect')}
           </button>
+          <button type="button" disabled={busy} onClick={() => void copySshPrompt()}>
+            {t('arSshCopyPrompt')}
+          </button>
+          <button type="button" disabled={busy} onClick={() => void pasteSshConfig()}>
+            {t('arSshPasteFill')}
+          </button>
         </div>
+        {pasteOpen && <div class="panel stack">
+          <textarea rows={4} value={pasteRaw} disabled={busy} placeholder={t('arPastePlaceholder')}
+            onInput={e => setPasteRaw(e.currentTarget.value)}/>
+          <div class="row wrap">
+            <button type="button" class="primary" disabled={busy || !pasteRaw.trim()}
+              onClick={() => applyPastedSsh(pasteRaw)}>{t('arPasteApply')}</button>
+            <button type="button" disabled={busy}
+              onClick={() => { setPasteOpen(false); setPasteRaw(''); }}>{t('arPasteCancel')}</button>
+          </div>
+        </div>}
       </form>
 
       <div class="ephem-arch">

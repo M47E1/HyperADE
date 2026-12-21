@@ -45,3 +45,9 @@ defaultImports['./replyText'] = await moduleUrl('replyText.ts');
 export const apiUrl = await moduleUrl('api.ts', { './types': typesUrl });
 export const routeApiUrl = await moduleUrl('routeApi.ts', { './api': apiUrl });
 defaultImports['../routeApi'] = routeApiUrl;
+export const agentReadyUrl = await moduleUrl('agentReady.ts', {
+  './extensionsApi': 'data:text/javascript,export const stageExtensionPrompt=()=>{};',
+  './state': 'data:text/javascript,export const getState=()=>({epoch:0,nodes:[],mesh:undefined}),selectCommander=()=>{};',
+  './types': typesUrl,
+});
+defaultImports['./agentReady'] = defaultImports['../agentReady'] = agentReadyUrl;

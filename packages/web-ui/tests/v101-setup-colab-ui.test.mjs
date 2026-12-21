@@ -137,6 +137,11 @@ function fixture(ctx) {
     '../agentDescription': { describedAdapters: [], defaultAgentDescription: () => '' },
     '../RefreshButton': { RefreshButton: 'button' }, '../types': { probeLabel: {} },
     '../routeApi': { readOnboardingQr: async () => ({ demo_mode: state.demo, reachable_from_phone: false }) },
+    '../agentReady': {
+      buildCloudflareAgentPrompt: () => '', copyAgentText: async () => true, detectClientOs: () => 'windows',
+      dispatchPromptToLocalAgent: () => false, getOnlineLocalAgent: () => null,
+      parseCloudflareAgentConfig: () => ({ ok: false, errorKey: 'arParseInvalidJson' }), readClipboardText: async () => null,
+    },
     './colab.css': {},
   };
   imports['./demoSwitch'] = load('demoSwitch.ts', imports);

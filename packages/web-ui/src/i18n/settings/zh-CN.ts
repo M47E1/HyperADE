@@ -431,5 +431,19 @@ export default {
   "ss_appearance_sprites_k": "sprite sprites portrait companion mood avatar 立绘 角色 形象 伙伴 表情",
   "ss_appearance_images_t": "自定义壁纸与节点图标",
   "ss_appearance_images_d": "上传或清除全局/分主题壁纸及各节点自定义图标",
-  "ss_appearance_images_k": "wallpaper wall background image icon node icon upload 壁纸 背景 图片 节点图标 图标"
+  "ss_appearance_images_k": "wallpaper wall background image icon node icon upload 壁纸 背景 图片 节点图标 图标",
+  "arNotifyCopyPrompt": "复制 AI 配渠道提示词",
+  "arNotifyPromptCopied": "已复制当前渠道类型的 AI 代配提示词。",
+  "arNotifyPasteFill": "粘贴 AI 配置一键填表",
+  "arNotifyPastePrompt": "自动读取剪贴板失败或为空，请将 AI 返回的渠道 JSON 粘贴到下方后点击确认填入。",
+  "arNotifyPastePlaceholder": "粘贴 AI 返回的推送渠道 JSON（支持 Markdown 代码块）…",
+  "arNotifyPasteApply": "确认填入",
+  "arNotifyPasteCancel": "收起",
+  "arNotifyFilled": "已自动填入 {type} 渠道配置，核对后点击「添加推送渠道」即可。",
+  "arNotifyAddToggle": "+ 添加推送渠道",
+  "arNotifyAddCollapse": "收起添加表单",
+  "arParseInvalidJson": "未识别到有效 JSON 对象，请确认已复制完整的配置内容。",
+  "arParseBadPort": "配置中的端口号无效，请检查端口范围后重试。",
+  "arParseInvalidFields": "配置字段格式不符合要求，请核对 AI 输出的 JSON 字段类型。",
+  "arParseNoFields": "未在 JSON 中找到可填入的有效字段。"
 };

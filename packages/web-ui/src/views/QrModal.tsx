@@ -1,5 +1,9 @@
 import { t, type Key } from '../i18n';
 import { useEffect, useState } from 'preact/hooks';
+import {
+  buildCloudflareAgentPrompt, copyAgentText, detectClientOs, dispatchPromptToLocalAgent,
+  getOnlineLocalAgent, parseCloudflareAgentConfig, readClipboardText,
+} from '../agentReady';
 import { errorText } from '../api';
 import { readOnboardingQr } from '../routeApi';
 import { Copy, RefreshCw } from '../openIcons';
@@ -19,7 +23,7 @@ export default function QrModal({ close }: { close: () => void }) {
       {!advanced && <><strong>{t('directTitle')}</strong><TailscalePanel local={local} onBusy={setBusy}/></>}
       <details class="qr-advanced" onToggle={e => setAdvanced(e.currentTarget.open)}>
         <summary onClick={e => { if (busy) e.preventDefault(); }}>{t('advancedAccess')}</summary>
-        {advanced && <CloudflarePanel local={local} onBusy={setBusy}/>}
+        {advanced && <CloudflarePanel local={local} onBusy={setBusy} close={close}/>}
       </details>
     </div>
   </Modal>;
@@ -149,7 +153,7 @@ export function cloudflareQr(state?: CloudflareState) {
     ? { url: state.url, svg: state.svg } : undefined;
 }
 
-function CloudflarePanel({ local, onBusy }: { local: boolean; onBusy: (busy: boolean) => void }) {
+function CloudflarePanel({ local, onBusy, close }: { local: boolean; onBusy: (busy: boolean) => void; close?: () => void }) {
   const [state, setState] = useState<CloudflareState>();
   const [revision, setRevision] = useState(0);
   const [draft, setDraft] = useState(blank);
@@ -158,6 +162,9 @@ function CloudflarePanel({ local, onBusy }: { local: boolean; onBusy: (busy: boo
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [copyMsg, setCopyMsg] = useState<Key | ''>('');
+  const [agentNotice, setAgentNotice] = useState('');
+  const [pasteOpen, setPasteOpen] = useState(false);
+  const [pasteRaw, setPasteRaw] = useState('');
 
   function load(result: CloudflareState) {
     const { hostname, port, issuer, aud, owner_email } = result.config;
@@ -190,7 +197,7 @@ function CloudflarePanel({ local, onBusy }: { local: boolean; onBusy: (busy: boo
 
   async function act(run: () => Promise<CloudflareState>, updateDraft = true) {
     if (busy || !local) return;
-    onBusy(true); setBusy(true); setError(''); setCopyMsg('');
+    onBusy(true); setBusy(true); setError(''); setCopyMsg(''); setAgentNotice('');
     try {
       const result = await run();
       if (updateDraft) load(result);
@@ -217,18 +224,81 @@ function CloudflarePanel({ local, onBusy }: { local: boolean; onBusy: (busy: boo
   }
 
   async function copy(text: string, done: Key) {
-    try {
-      if (navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(text);
-        setCopyMsg(done); return;
-      }
-    } catch { /* Manual fallback below. */ }
-    setCopyMsg('copyManual');
+    setAgentNotice('');
+    const ok = await copyAgentText(text);
+    setCopyMsg(ok ? done : 'copyManual');
   }
 
   const runtime = state?.runtime, qr = cloudflareQr(state);
   const disabled = !state || state.demo_mode || busy;
   const rescan = () => void act(rescanCloudflare, false);
+  const clientOs = detectClientOs();
+  const localAgent = local && !state?.demo_mode ? getOnlineLocalAgent() : null;
+
+  function makePrompt() {
+    return buildCloudflareAgentPrompt({
+      localPort: draft.port || '18091',
+      hostname: draft.hostname,
+      cloudflaredFound: runtime?.cloudflared_found,
+      os: clientOs,
+    });
+  }
+
+  async function copyPrompt() {
+    setError('');
+    setCopyMsg('');
+    const ok = await copyAgentText(makePrompt());
+    setAgentNotice(t(ok ? 'arPromptCopied' : 'copyManual'));
+  }
+
+  function sendPromptToAgent() {
+    setError('');
+    setCopyMsg('');
+    if (dispatchPromptToLocalAgent(makePrompt())) {
+      setAgentNotice(t('arSentToAgent'));
+      close?.();
+    }
+  }
+
+  function applyPastedConfig(raw: string) {
+    const parsed = parseCloudflareAgentConfig(raw);
+    if (!parsed.ok) {
+      setError(t(parsed.errorKey));
+      setAgentNotice('');
+      return;
+    }
+    const { values } = parsed;
+    setDraft(old => ({
+      hostname: values.hostname ?? old.hostname,
+      port: values.port ?? old.port,
+      issuer: values.issuer ?? old.issuer,
+      aud: values.aud ?? old.aud,
+      owner_email: values.owner_email ?? old.owner_email,
+    }));
+    if (values.token !== undefined) setToken(values.token);
+    setError('');
+    setCopyMsg('');
+    setPasteOpen(false);
+    setPasteRaw('');
+    setAgentNotice(t('arFilledCf', { count: Object.keys(values).length }));
+  }
+
+  async function pasteFromClipboard() {
+    setError('');
+    setCopyMsg('');
+    const clip = await readClipboardText();
+    if (clip) {
+      applyPastedConfig(clip);
+    } else {
+      setPasteOpen(true);
+      setAgentNotice(t('arPastePrompt'));
+    }
+  }
+
+  const showWinInstall = runtime?.cloudflared_found === false ? clientOs === 'windows' : runtime === undefined;
+  const showMacInstall = runtime?.cloudflared_found === false ? clientOs === 'mac' : runtime === undefined;
+  const showLinuxInstall = runtime?.cloudflared_found === false && clientOs === 'linux';
+
   const fields = [
     ['hostname', t('hostname'), 'mobile.example.com'], ['port', t('isolatedPort'), '18091'],
     ['issuer', t('team'), 'team.cloudflareaccess.com'],
@@ -237,27 +307,48 @@ function CloudflarePanel({ local, onBusy }: { local: boolean; onBusy: (busy: boo
   return <section class="stack">
     <div class="row wrap">
       <span class="badge">{t('recommend')}</span>
-      <button type="button" aria-expanded={tutorial} aria-controls="cf-onboarding-tutorial"
-        onClick={() => setTutorial(value => !value)}>{t('tutorial')}</button>
     </div>
-    {tutorial && <div id="cf-onboarding-tutorial" class="panel stack">
-      <ol class="stack">
-        <li>{t('install')} <code>cloudflared</code>{t('versionHint')}
-          <div class="stack">
-            <div class="row wrap"><code>{WINDOWS_INSTALL}</code><button type="button"
-              onClick={() => void copy(WINDOWS_INSTALL, 'winCopied')}>{t('copyWin')}</button></div>
-            <div class="row wrap"><code>{MAC_INSTALL}</code><button type="button"
-              onClick={() => void copy(MAC_INSTALL, 'macCopied')}>{t('copyMac')}</button></div>
-            <div><button type="button" disabled={disabled || !local} onClick={rescan}>{t('rescan')}</button></div>
-          </div>
-        </li>
-        <li>{t('createTunnel')}
-          {' '}<code>http://127.0.0.1:{draft.port || '18091'}</code>{t('defaultPort')}</li>
-        <li>{t('createAccess')}</li>
-        <li>{t('startAccess')}</li>
-        <li>{t('scanAccess')}</li>
-      </ol>
+    {local && !state?.demo_mode && <div class="panel stack">
+      <strong>{t('arAgentCardTitle')}</strong>
+      <small class="muted">{t('arAgentCardDesc')}</small>
+      <div class="row wrap">
+        <button type="button" class="primary" disabled={busy} onClick={() => void copyPrompt()}>{t('arCopyPrompt')}</button>
+        {localAgent && <button type="button" disabled={busy} onClick={sendPromptToAgent}>{t('arSendLocalAgent')}</button>}
+        <button type="button" disabled={disabled} onClick={() => void pasteFromClipboard()}>{t('arPasteFill')}</button>
+      </div>
+      {pasteOpen && <div class="stack">
+        <textarea rows={4} value={pasteRaw} disabled={disabled} placeholder={t('arPastePlaceholder')}
+          onInput={e => setPasteRaw(e.currentTarget.value)}/>
+        <div class="row wrap">
+          <button type="button" class="primary" disabled={disabled || !pasteRaw.trim()}
+            onClick={() => applyPastedConfig(pasteRaw)}>{t('arPasteApply')}</button>
+          <button type="button" disabled={busy}
+            onClick={() => { setPasteOpen(false); setPasteRaw(''); }}>{t('arPasteCancel')}</button>
+        </div>
+      </div>}
     </div>}
+    <details class="qr-manual-details" open={tutorial} onToggle={e => setTutorial(e.currentTarget.open)}>
+      <summary>{t('arManualGuide')}</summary>
+      {tutorial && <div id="cf-onboarding-tutorial" class="panel stack">
+        <ol class="stack">
+          <li>{t('install')} <code>cloudflared</code>{t('versionHint')}
+            <div class="stack">
+              {showWinInstall && <div class="row wrap"><code>{WINDOWS_INSTALL}</code><button type="button"
+                onClick={() => void copy(WINDOWS_INSTALL, 'winCopied')}>{t('copyWin')}</button></div>}
+              {showMacInstall && <div class="row wrap"><code>{MAC_INSTALL}</code><button type="button"
+                onClick={() => void copy(MAC_INSTALL, 'macCopied')}>{t('copyMac')}</button></div>}
+              {showLinuxInstall && <small class="muted">{t('arLinuxInstallHint')}</small>}
+              <div><button type="button" disabled={disabled || !local} onClick={rescan}>{t('rescan')}</button></div>
+            </div>
+          </li>
+          <li>{t('createTunnel')}
+            {' '}<code>http://127.0.0.1:{draft.port || '18091'}</code>{t('defaultPort')}</li>
+          <li>{t('createAccess')}</li>
+          <li>{t('startAccess')}</li>
+          <li>{t('scanAccess')}</li>
+        </ol>
+      </div>}
+    </details>
     {!local && <Notice>{t('gatewayOnly')}</Notice>}
     {local && <div class="row wrap" role="status">
       <span class="badge">{t('cloudflared')}{!runtime ? t('notChecked') : runtime.cloudflared_found
@@ -269,6 +360,7 @@ function CloudflarePanel({ local, onBusy }: { local: boolean; onBusy: (busy: boo
     {state?.demo_mode && <DemoAccess message={t('tunnelDemo')} onBusy={onBusy}
       reload={() => setRevision(value => value + 1)}/>}
     {error ? <Notice error>{error}</Notice> : state?.error && <Notice error>{state.error}</Notice>}
+    {agentNotice && <Notice>{agentNotice}</Notice>}
     {runtime?.last_error && !runtime.ready && <Notice>{t('recovering')}</Notice>}
     {local && <form class="stack" onSubmit={event => { event.preventDefault(); save(true); }}>
       {fields.map(([key, label, placeholder]) => <label class="stack" key={key}>

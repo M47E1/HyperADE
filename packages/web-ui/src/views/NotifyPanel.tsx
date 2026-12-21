@@ -1,5 +1,8 @@
 import { t, type Key } from '../i18n';
 import { useEffect, useState } from 'preact/hooks';
+import {
+  buildNotifyAgentPrompt, copyAgentText, parseNotifyAgentConfig, readClipboardText,
+} from '../agentReady';
 import { errorText } from '../api';
 import { readNotifyConfig, testNotify, writeNotifyConfig } from '../routeApi';
 import type { NotifyChannelType, NotifyConfig, NotifyEventType } from '../types';
@@ -82,6 +85,10 @@ export function NotifyPanel({ demo, ready }: { demo: boolean; ready: boolean }) 
   const [secret, setSecret] = useState('');
   const [extra, setExtra] = useState('');
   const [allowHttp, setAllowHttp] = useState(false);
+  const [addTouched, setAddTouched] = useState(false);
+  const [addOpen, setAddOpen] = useState(false);
+  const [pasteOpen, setPasteOpen] = useState(false);
+  const [pasteRaw, setPasteRaw] = useState('');
 
   useEffect(() => {
     if (!ready) return;
@@ -92,15 +99,17 @@ export function NotifyPanel({ demo, ready }: { demo: boolean; ready: boolean }) 
   }, [ready, demo]);
 
   const disabled = !ready || demo || busy;
+  const showAddForm = cfg ? (addTouched ? addOpen : cfg.channels.length === 0) : false;
 
-  async function save(patch: Record<string, unknown>, okText: string): Promise<boolean> {
-    if (disabled) return false;
+  async function save(patch: Record<string, unknown>, okText: string): Promise<NotifyConfig | null> {
+    if (disabled) return null;
     setBusy(true); setError(''); setNotice('');
     try {
-      setCfg(await writeNotifyConfig(patch));
+      const next = await writeNotifyConfig(patch);
+      setCfg(next);
       setNotice(okText);
-      return true;
-    } catch (err) { setError(errorText(err)); return false; }
+      return next;
+    } catch (err) { setError(errorText(err)); return null; }
     finally { setBusy(false); }
   }
 
@@ -112,6 +121,43 @@ export function NotifyPanel({ demo, ready }: { demo: boolean; ready: boolean }) 
       setNotice(res.ok ? t('testSent', { sent: res.sent }) : t('testPartial', { sent: res.sent, failed: res.failed }));
     } catch (err) { setError(errorText(err)); }
     finally { setBusy(false); }
+  }
+
+  async function copyNotifyPrompt() {
+    setError('');
+    const ok = await copyAgentText(buildNotifyAgentPrompt(type));
+    setNotice(t(ok ? 'arNotifyPromptCopied' : 'manualCmd'));
+  }
+
+  function applyPastedNotify(raw: string) {
+    const parsed = parseNotifyAgentConfig(raw, type);
+    if (!parsed.ok) {
+      setError(t(parsed.errorKey));
+      setNotice('');
+      return;
+    }
+    const { values } = parsed;
+    setType(values.type);
+    setLabel(values.label);
+    setEndpoint(values.endpoint);
+    setSecret(values.secret);
+    setExtra(values.extra);
+    setAllowHttp(values.allowHttp);
+    setError('');
+    setPasteOpen(false);
+    setPasteRaw('');
+    setNotice(t('arNotifyFilled', { type: values.type }));
+  }
+
+  async function pasteNotifyConfig() {
+    setError('');
+    const clip = await readClipboardText();
+    if (clip) {
+      applyPastedNotify(clip);
+    } else {
+      setPasteOpen(true);
+      setNotice(t('arNotifyPastePrompt'));
+    }
   }
 
   function addChannel(event: Event) {
@@ -137,7 +183,13 @@ export function NotifyPanel({ demo, ready }: { demo: boolean; ready: boolean }) 
       if (secret.trim()) config.secret = secret.trim();
     }
     void save({ add_channel: { label: label.trim() || type, config } }, t('addedChannel'))
-      .then(ok => { if (ok) { setLabel(''); setEndpoint(''); setSecret(''); setExtra(''); setAllowHttp(false); } });
+      .then(next => {
+        if (next) {
+          setLabel(''); setEndpoint(''); setSecret(''); setExtra(''); setAllowHttp(false);
+          setPasteOpen(false); setPasteRaw('');
+          setAddTouched(true); setAddOpen(false);
+        }
+      });
   }
 
   return <section class="panel stack">
@@ -175,13 +227,37 @@ export function NotifyPanel({ demo, ready }: { demo: boolean; ready: boolean }) 
             <button type="button" disabled={disabled} onClick={() => void runTest(ch.id)}>{t('sendTest')}</button>
             <button type="button" disabled={disabled} onClick={() => {
               if (window.confirm(t('channelRemoveConfirm', { name: ch.label || ch.id }))) {
-                void save({ remove_channel_id: ch.id }, t('channelRemoved'));
+                void save({ remove_channel_id: ch.id }, t('channelRemoved')).then(next => {
+                  if (next && next.channels.length === 0) { setAddTouched(false); setAddOpen(false); }
+                });
               }
             }}>{t('remove')}</button>
           </div>
         </div>)}
       </div> : <p class="muted">{t('noChannels')}</p>}
-      <form class="stack" onSubmit={addChannel}>
+      {!showAddForm ? <div class="row wrap">
+        <button type="button" disabled={disabled} onClick={() => { setAddTouched(true); setAddOpen(true); }}>
+          {t('arNotifyAddToggle')}
+        </button>
+      </div> : <form class="stack" onSubmit={addChannel}>
+        <div class="row wrap">
+          <button type="button" disabled={disabled} onClick={() => void copyNotifyPrompt()}>{t('arNotifyCopyPrompt')}</button>
+          <button type="button" disabled={disabled} onClick={() => void pasteNotifyConfig()}>{t('arNotifyPasteFill')}</button>
+          {cfg.channels.length > 0 && <button type="button" disabled={disabled}
+            onClick={() => { setAddTouched(true); setAddOpen(false); setPasteOpen(false); setPasteRaw(''); }}>
+            {t('arNotifyAddCollapse')}
+          </button>}
+        </div>
+        {pasteOpen && <div class="panel stack">
+          <textarea rows={4} value={pasteRaw} disabled={disabled} placeholder={t('arNotifyPastePlaceholder')}
+            onInput={e => setPasteRaw(e.currentTarget.value)}/>
+          <div class="row wrap">
+            <button type="button" class="primary" disabled={disabled || !pasteRaw.trim()}
+              onClick={() => applyPastedNotify(pasteRaw)}>{t('arNotifyPasteApply')}</button>
+            <button type="button" disabled={disabled}
+              onClick={() => { setPasteOpen(false); setPasteRaw(''); }}>{t('arNotifyPasteCancel')}</button>
+          </div>
+        </div>}
         <div class="split-grid">
           <label class="field"><span>{t('channelType')}</span><select value={type} disabled={disabled}
             onChange={e => {
@@ -215,7 +291,7 @@ export function NotifyPanel({ demo, ready }: { demo: boolean; ready: boolean }) 
             <button type="submit" class="primary" disabled={disabled}>{t('addChannel')}</button>
           </span>
         </div>
-      </form>
+      </form>}
     </>}
   </section>;
 }

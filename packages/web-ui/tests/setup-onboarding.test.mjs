@@ -361,10 +361,12 @@ test('QR modal defaults to Tailscale, expands Cloudflare and opens the offline f
   assert.ok(cfPanel);
   const panel = () => render(child, cfPanel.type, cfPanel.props);
   assert.equal(walk(panel()).filter(n => n.type === 'li').length, 0);
-  click(panel(), '配置教程');
+  const manual = () => walk(panel()).find(n => n.type === 'details' && n.props.class === 'qr-manual-details');
+  assert.ok(manual() && !manual().props.open);
+  manual().props.onToggle({ currentTarget: { open: true } });
   assert.equal(walk(panel()).filter(n => n.type === 'li').length, 5);
   assert.ok(walk(panel()).some(n => n.type === 'code' && n.props.children === 'brew install cloudflared'));
-  click(panel(), '配置教程');
+  manual().props.onToggle({ currentTarget: { open: false } });
   assert.equal(walk(panel()).filter(n => n.type === 'li').length, 0);
   advanced.props.onToggle({ currentTarget: { open: false } });
   assert.ok(walk(render(parent, QrModal, props)).some(n => n.type.name === 'TailscalePanel'));

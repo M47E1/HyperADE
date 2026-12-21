@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
+import { copyAgentText } from '../agentReady';
 import {
   buildAgentExtensionPrompt, EXTENSION_TEMPLATES, extErrorText, isReservedExtId, isValidExtId,
   MAX_API_DOC_CHARS, scaffoldExtension, scheduleExtensionsRefresh, stageExtensionPrompt,
@@ -127,12 +128,8 @@ export function BuildWithAgentModal({
       endpointUrl: endpointUrl.trim() || undefined,
       apiDoc: apiDoc.trim() || undefined,
     });
-    try {
-      await navigator.clipboard.writeText(prompt);
-      if (mountedRef.current) setCopyStatus(t('extBuildCopied'));
-    } catch {
-      if (mountedRef.current) setCopyStatus(t('manualCmd'));
-    }
+    const ok = await copyAgentText(prompt);
+    if (mountedRef.current) setCopyStatus(t(ok ? 'extBuildCopied' : 'manualCmd'));
   }
 
   const body = <form class="ext-build" noValidate onSubmit={event => { event.preventDefault(); void submit(); }}>
