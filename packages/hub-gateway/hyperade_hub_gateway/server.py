@@ -72,7 +72,7 @@ from .remote import MEDIA_LIMIT, PREFIX, SSE, CursorReset, RemoteNode, reply
 
 COOKIE = "hyperade_session"
 CLIPS = "/api/drop/clips"
-_UPDATE_CHECK_TIMEOUT = 8.0
+_UPDATE_CHECK_TIMEOUT = 18.0
 _RECOVERY_HTML = """<!doctype html><html lang="zh-CN"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>HyperADE · 401 authentication_required</title>

@@ -13,7 +13,9 @@ from pathlib import Path
 from time import monotonic, time
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlsplit
-from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+from urllib.request import HTTPRedirectHandler, Request
+
+from hyperade_notify.proxy import open_outbound
 
 from . import __version__
 
@@ -24,7 +26,7 @@ MANIFEST = "SHA256SUMS.txt"
 CACHE_TTL = 1800
 FAILURE_CACHE_TTL = 60
 RATE_LIMIT_CACHE_TTL = 300
-TIMEOUT = 5
+TIMEOUT = 15
 MAX_ASSET = 512 << 20
 _VERSION = re.compile(
     r"v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
@@ -78,7 +80,7 @@ def _open(url, *, asset):
         "User-Agent": "HyperADE-Updater",
         "Accept": "application/octet-stream" if asset else "application/vnd.github+json",
     })
-    return build_opener(ProxyHandler({}), Redirect(hosts, asset)).open(request, timeout=TIMEOUT)
+    return open_outbound(request, opener_handlers=(Redirect(hosts, asset),), timeout=TIMEOUT)
 
 
 def _fetch(url, limit, *, asset=False, output=None, progress=None, total=None):

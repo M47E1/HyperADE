@@ -27,7 +27,7 @@ from tempfile import mkdtemp
 from time import monotonic
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urljoin, urlsplit
-from urllib.request import ProxyHandler, Request, build_opener
+from urllib.request import Request
 
 from hyperade_adapter_base import AdapterError
 from hyperade_artifact_sandbox.policy import plain_segment
@@ -42,6 +42,7 @@ from hyperade_hub_gateway.setup import SetupStore, merge_dirs
 from hyperade_hub_gateway.updater import DOWNLOAD_HOSTS, RELEASES, Redirect, assert_url
 from hyperade_loopback_auth import DEFAULT_HOST, DEFAULT_PORT, ENV_TOKEN, HEADER_TOKEN, checked, current, verify_peer
 from hyperade_loopback_auth.fs import write_private
+from hyperade_notify.proxy import open_outbound
 from hyperade_protocol import DEFAULT_MAX_JSON_BYTES, decode_json, encode_json
 from hyperade_protocol._extension_runtime import resolve_ext_dirs
 from hyperade_protocol.extensions import UI_SLOT_KINDS, validate_ext_id, validate_extension_manifest
@@ -349,7 +350,7 @@ def _download(url: str, limit: int, *, allowed_hosts=DOWNLOAD_HOSTS, fetch=None)
     req = Request(url, headers={"User-Agent": "HyperADE-Ext", "Accept": "*/*"})
     deadline, buf = monotonic() + _TIMEOUT, bytearray()
     try:
-        with build_opener(ProxyHandler({}), _BoundedRedirect(allowed_hosts, deadline)).open(req, timeout=_TIMEOUT) as resp:
+        with open_outbound(req, opener_handlers=(_BoundedRedirect(allowed_hosts, deadline),), timeout=_TIMEOUT) as resp:
             _validate_https(resp.geturl(), allowed_hosts)
             if resp.status != 200:
                 raise ExtCliError(502, "download_failed", f"Unexpected HTTP status {resp.status}")

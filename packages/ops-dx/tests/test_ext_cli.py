@@ -1117,7 +1117,7 @@ class ArchiveAndCatalogTests(_TempCase):
                     opener = Mock()
                     opener.open.side_effect = lambda r, timeout=None: redir.redirect_request(r, None, 302, "", {}, _target)
                     return opener
-                with patch.object(ext_cli, "build_opener", side_effect=fake_build), self.assertRaises(ExtCliError) as ctx:
+                with patch.object(urllib.request, "build_opener", side_effect=fake_build), self.assertRaises(ExtCliError) as ctx:
                     _download(req.full_url, 1024, allowed_hosts=handler.hosts)
                 self.assertEqual((ctx.exception.status, ctx.exception.code), (400, "origin_denied"))
 
@@ -1148,7 +1148,7 @@ class ArchiveAndCatalogTests(_TempCase):
             self.assertEqual((ctx.exception.status, ctx.exception.code), (413, "payload_too_large"))
             opener = Mock()
             opener.open.return_value = _FakeResponse([b"x" * 20, b"x" * 20], DEFAULT_CATALOG_URL)
-            with patch.object(ext_cli, "build_opener", return_value=opener), self.assertRaises(ExtCliError) as ctx:
+            with patch.object(urllib.request, "build_opener", return_value=opener), self.assertRaises(ExtCliError) as ctx:
                 fetch_catalog()
             self.assertEqual((ctx.exception.status, ctx.exception.code), (413, "payload_too_large"))
 
@@ -1263,10 +1263,17 @@ class ArchiveAndCatalogTests(_TempCase):
         opener = Mock()
         opener.open.return_value = _FakeResponse([], DEFAULT_ARCHIVE_URL)
         with patch.object(ext_cli, "monotonic", side_effect=lambda: next(ticks)), \
-                patch.object(ext_cli, "build_opener", return_value=opener), \
+                patch.object(urllib.request, "build_opener", return_value=opener), \
                 self.assertRaises(ExtCliError) as ctx:
             _download(DEFAULT_ARCHIVE_URL, 1024)
         self.assertEqual((ctx.exception.status, ctx.exception.code), (502, "download_failed"))
+
+        # _download delegates to shared open_outbound with _BoundedRedirect and _TIMEOUT.
+        with patch.object(ext_cli, "open_outbound", return_value=_FakeResponse([b"ok"], DEFAULT_ARCHIVE_URL)) as opened:
+            self.assertEqual(_download(DEFAULT_ARCHIVE_URL, 1024), b"ok")
+        self.assertEqual(opened.call_args.args[0].full_url, DEFAULT_ARCHIVE_URL)
+        self.assertEqual(opened.call_args.kwargs["timeout"], ext_cli._TIMEOUT)
+        self.assertIsInstance(opened.call_args.kwargs["opener_handlers"][0], ext_cli._BoundedRedirect)
 
 
 class InstallAndCliTests(_TempCase):
@@ -1759,7 +1766,7 @@ class InstallAndCliTests(_TempCase):
             return rc, out.getvalue(), err.getvalue()
 
         boom = Mock(side_effect=AssertionError("offline command attempted network access"))
-        with patch.object(urllib.request, "build_opener", boom), patch.object(ext_cli, "build_opener", boom):
+        with patch.object(urllib.request, "build_opener", boom), patch.object(ext_cli, "open_outbound", boom):
             with redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as sysexit:
                 ext_main(["--help"])
             self.assertEqual(sysexit.exception.code, 0)
@@ -2003,7 +2010,7 @@ class ExtensionRouteTests(_TempCase):
             self.assertTrue(inst["reloaded"])
             self.assertIn("demo-ext", [row["id"] for row in self._api("GET", "/api/extensions")])
 
-        with patch.object(ext_cli, "build_opener", side_effect=URLError("offline")):
+        with patch.object(urllib.request, "build_opener", side_effect=URLError("offline")):
             err = self._api("GET", "/api/extensions/catalog", status=502)
             self.assertEqual(err["error"], "catalog_unavailable")
 

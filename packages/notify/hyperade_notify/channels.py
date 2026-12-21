@@ -12,7 +12,9 @@ import time
 from dataclasses import asdict, dataclass, field
 from urllib.error import HTTPError
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
-from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+from urllib.request import HTTPRedirectHandler, Request
+
+from .proxy import open_outbound
 
 _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _LABEL = re.compile(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?")
@@ -264,10 +266,10 @@ def push_transport(request, *, timeout=10.0):
 
 
 def default_transport(request, *, timeout=5.0):
-    """Send one POST; no redirects, proxy discovery, or response diagnostics."""
+    """Send one POST; no redirects or response diagnostics, using safe system proxy."""
     try:
         post = Request(request.url, data=request.body, headers=request.headers, method="POST")
-        with build_opener(ProxyHandler({}), _NoRedirect()).open(post, timeout=timeout) as response:
+        with open_outbound(post, opener_handlers=(_NoRedirect(),), timeout=timeout) as response:
             return response.read(16 * 1024)
     except HTTPError as exc:
         exc.close()

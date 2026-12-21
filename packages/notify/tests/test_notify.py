@@ -5,9 +5,11 @@ import json
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
 
 from hyperade_notify import NotifyDispatcher, NotifyMessage, normalize_agent_event, redacted_config
+from hyperade_notify import channels
 from hyperade_notify.channels import NotifyDeliveryError, default_transport, format_request
 
 _STAMP = 1700000000
@@ -197,6 +199,21 @@ class ChannelTests(unittest.TestCase):
             finally:
                 server.shutdown()
                 runner.join(2)
+
+    def test_default_transport_delegates_to_open_outbound_with_no_redirect(self):
+        req = format_request(dict(type="webhook", url=_URL), _MESSAGE)
+        fake_resp = Mock()
+        fake_resp.__enter__ = Mock(return_value=fake_resp)
+        fake_resp.__exit__ = Mock(return_value=False)
+        fake_resp.read.return_value = b"ok"
+        with patch.object(channels, "open_outbound", return_value=fake_resp) as opened:
+            self.assertEqual(default_transport(req, timeout=7.5), b"ok")
+        self.assertEqual(opened.call_count, 1)
+        args, kwargs = opened.call_args
+        self.assertEqual(args[0].full_url, req.url)
+        self.assertEqual(kwargs["timeout"], 7.5)
+        self.assertEqual(len(kwargs["opener_handlers"]), 1)
+        self.assertIsInstance(kwargs["opener_handlers"][0], channels._NoRedirect)
 
 
 class DispatcherTests(unittest.TestCase):

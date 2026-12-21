@@ -32,6 +32,7 @@ test('update UI keeps release text inert and sends only a version to the native 
   assert.match(modal, /post\('apply_update:' \+ info\?\.latest_version\)/);
   assert.match(modal, /native && update && !!info\.asset/);
   assert.match(modal, /source_dirty/);
+  assert.match(modal, /setTimeout\(\(\) => stop\(t\('updateTimeout'\)\), 22_000\)/);
   const toolbar = await read('TopbarTools.tsx');
   assert.match(toolbar, /mesh\?\.can_check_update === true/);
   assert.match(toolbar, /if \(autoCheckUpdates\(\)\) void check\(\)/);

@@ -9,7 +9,7 @@ from urllib.request import Request
 from unittest.mock import patch
 
 from hyperade_hub_gateway.gateway import EventLog
-from hyperade_hub_gateway import updater
+from hyperade_hub_gateway import server, updater
 
 
 class UpdateTests(unittest.TestCase):
@@ -170,3 +170,36 @@ class UpdateTests(unittest.TestCase):
         self.assertIn(b'"type":"mesh.updated"', next(stream))
         local = log.read(0, stop, deadline=time() + 1, allow_local=True)
         self.assertIn(b'"type":"system.update_available"', next(local))
+
+    def test_timeouts_and_open_outbound_integration(self):
+        self.assertEqual(updater.TIMEOUT, 15)
+        self.assertEqual(server._UPDATE_CHECK_TIMEOUT, 18.0)
+        with patch.object(updater, "open_outbound", return_value="resp") as opened:
+            self.assertEqual(updater._open(updater.LATEST, asset=False), "resp")
+        req = opened.call_args.args[0]
+        self.assertEqual(req.full_url, updater.LATEST)
+        self.assertEqual(opened.call_args.kwargs["timeout"], 15)
+        handlers = opened.call_args.kwargs["opener_handlers"]
+        self.assertEqual(len(handlers), 1)
+        self.assertIsInstance(handlers[0], updater.Redirect)
+        self.assertFalse(handlers[0].allow)
+
+        # Asset download deadline remains 120s (distinct from 15s metadata check timeout).
+        class _Stream:
+            status = 200
+            def __enter__(self): return self
+            def __exit__(self, *_): return False
+            def geturl(self): return updater.RELEASES + "/download/v1.2.3/HyperADE-v1.2.3-win-x64-full.zip"
+            def read1(self, _n):
+                if not hasattr(self, "_done"):
+                    self._done = True
+                    return b"abc"
+                return b""
+
+        ticks = iter([100.0, 219.0, 219.5])
+        with tempfile.TemporaryFile() as out, \
+                patch.object(updater, "_open", return_value=_Stream()), \
+                patch.object(updater, "monotonic", side_effect=lambda: next(ticks)):
+            digest = updater._fetch(updater.RELEASES + "/download/v1.2.3/HyperADE-v1.2.3-win-x64-full.zip",
+                                    1024, asset=True, output=out)
+            self.assertEqual(digest, hashlib.sha256(b"abc").hexdigest())

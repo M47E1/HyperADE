@@ -46,7 +46,7 @@ export default function UpdateModal({ info: propInfo, checking: parentChecking, 
   }
   useEffect(() => {
     if (!checking) return;
-    const timer = setTimeout(() => stop(t('updateTimeout')), 10_000);
+    const timer = setTimeout(() => stop(t('updateTimeout')), 22_000);
     if (local) {
       const { signal } = local;
       void apiFetch<UpdateCheck>('/api/system/update/check?force=1', { signal }).then(result => {
