@@ -1469,3 +1469,110 @@ class CodexTests(AdapterContractMixin, unittest.TestCase):
         ):
             with self.subTest(ok=ok):
                 self.assertTrue(has_prompt_content(ok))
+
+    def test_list_timeout_drops_only_late_reply_and_retries_once(self):
+        adapter = self.make_adapter()
+        with patch.object(adapter, "_discover_models"):
+            conn = adapter._connection()
+        adapter.timeout = 15
+        waits = []
+
+        def wait(result, timeout):
+            waits.append(timeout)
+            if len(waits) == 1:
+                raise FutureTimeoutError
+            return result(timeout)
+
+        with patch("hyperade_adapter_codex.rpc.wait_probe", wait), patch("hyperade_adapter_codex.adapter.sleep") as backoff:
+            self.assertEqual(len(adapter.list_threads()["threads"]), 2)
+        backoff.assert_called_once_with(0.25)
+        self.assertEqual(len(waits), 2)
+        self.assertLessEqual(waits[1], 8)
+        self.assertIs(conn, adapter.conn)
+        self.assertTrue(conn.alive)
+        self.assertFalse(conn.pending)
+        self.assertEqual(sum(m.get("method") == "thread/list" for m in self.fake.received), 2)
+
+    def test_list_timeout_snapshot_is_recent_isolated_and_cursor_specific(self):
+        adapter = self.make_adapter()
+        with patch.object(adapter, "_discover_models"):
+            page = adapter.list_threads(limit=1)
+        adapter.active["saved-1"] = (adapter.conn, "turn")
+        adapter.pages.clear()
+        page["threads"].clear()
+        with patch.object(adapter.conn, "call", side_effect=AdapterError(504, "timed_out", "busy")) as call, \
+                patch("hyperade_adapter_codex.adapter.sleep"):
+            with self.assertRaises(AdapterError) as cold:
+                adapter.list_threads(cursor="1", limit=1)
+            self.assertEqual((cold.exception.status, cold.exception.code), (504, "timed_out"))
+            self.assertEqual(call.call_count, 2)
+            warm = adapter.list_threads(limit=1)
+            self.assertTrue(warm["has_more"])
+            warm["threads"].clear()
+            self.assertEqual(adapter.list_threads(limit=1)["threads"][0]["id"], "saved-1")
+            key = (None, 1)
+            adapter._last_pages[key] = (monotonic() - 301, warm)
+            with self.assertRaises(AdapterError):
+                adapter.list_threads(limit=1)
+            call.side_effect = AdapterError(502, "protocol_error", "bad reply")
+            call.reset_mock()
+            with self.assertRaises(AdapterError):
+                adapter.list_threads(limit=1)
+            call.assert_called_once()
+
+    def test_list_reconnects_on_disconnect_and_forgets_old_executable(self):
+        adapter = self.make_adapter()
+        with patch.object(adapter, "_discover_models"), patch("hyperade_adapter_codex.adapter.sleep"):
+            conn = adapter._connection()
+
+            def disconnect(*args, **kwargs):
+                conn.close()
+                raise AdapterError(503, "disconnected", "connection lost")
+
+            with patch.object(conn, "call", disconnect):
+                self.assertEqual(len(adapter.list_threads()["threads"]), 2)
+        self.assertIsNot(adapter.conn, conn)
+        self.assertEqual(len(self.fake.argv), 2)
+        self.assertTrue(adapter._last_pages)
+        with patch("hyperade_adapter_codex.adapter.find_cli", return_value=None):
+            self.assertTrue(adapter.refresh_executable())
+        self.assertFalse(adapter._last_pages)
+
+    def test_fallback_projects_current_activity_and_retires_only_idle_resident(self):
+        adapter = self.make_adapter()
+        self.fake.threads["room"] = self.fake.thread("room")
+        with patch.object(adapter, "_discover_models"), patch("hyperade_adapter_codex.adapter.sleep"):
+            adapter.list_threads()
+            conn = adapter.conn
+            adapter.pages.clear()
+            adapter.active["saved-1"] = (conn, "turn")
+            adapter._room_threads["room"] = {"id": "room", "title": "Updated", "running": True, "messages": []}
+            with patch.object(conn, "call", side_effect=AdapterError(504, "timed_out", "busy")) as call:
+                rows = {row["id"]: row for row in adapter.list_threads()["threads"]}
+                self.assertTrue(rows["saved-1"]["running"])
+                self.assertNotIn("running", rows["saved-2"])
+                self.assertEqual(rows["room"], {"id": "room", "title": "Updated", "running": True})
+                self.assertTrue(conn.alive)
+                self.assertIs(adapter.conn, conn)
+                adapter.active.clear()
+                with adapter.submit_lock:
+                    adapter.list_threads()
+                    self.assertTrue(conn.alive)
+                self.assertNotIn("running", adapter.list_threads()["threads"][0])
+                self.assertEqual(call.call_count, 6)
+            self.assertFalse(conn.alive)
+            self.assertIsNone(adapter.conn)
+            self.assertTrue(adapter.list_threads()["threads"])
+            self.assertIsNot(adapter.conn, conn)
+
+    def test_cold_list_timeout_reclaims_idle_resident_without_a_snapshot(self):
+        adapter = self.make_adapter()
+        with patch.object(adapter, "_discover_models"), patch("hyperade_adapter_codex.adapter.sleep"):
+            conn = adapter._connection()
+            with patch.object(conn, "call", side_effect=AdapterError(504, "timed_out", "busy")) as call:
+                with self.assertRaises(AdapterError) as cold:
+                    adapter.list_threads()
+                self.assertEqual((cold.exception.status, cold.exception.code), (504, "timed_out"))
+                self.assertEqual(call.call_count, 2)
+        self.assertIsNone(adapter.conn)
+        self.assertFalse(conn.alive)

@@ -1,10 +1,24 @@
-import { t } from './i18n';
+import { lookup, t } from './i18n';
 import { isAdapterId } from './types';
 import type {
   AgentEvent, AgentEventType, AgentTarget, ExtensionEntry, MeshState, ThemeConfig, ThreadDetail,
 } from './types';
 
+let authExpired = false;
+const wakePaused = new Set<() => void>();
+function authorized() {
+  authExpired = false;
+  for (const wake of wakePaused) wake();
+}
+export const isSessionExpired = () => authExpired;
 export function errorText(error: unknown) {
+  if (error instanceof ApiError) {
+    const code = error.code ?? error.detail;
+    if (code === 'authentication_required' && error.status === 401)
+      return lookup('errAuthExpired') ?? `${t('hubLost')} (${t('expired')} · hyperade up --open · ${code})`;
+    if (code === 'timed_out' || code === 'node_transport_failed')
+      return lookup(code === 'timed_out' ? 'errTimedOut' : 'errNodeTransport') ?? `${t('requestFailed')} (${t('retryLink')} · ${code})`;
+  }
   return error instanceof Error ? error.message : t('requestFailed');
 }
 
@@ -41,13 +55,16 @@ export async function fetchApiResponse(path: string, init: RequestInit = {}, acc
     const body = await response.json().catch(() => undefined) as ErrorBody | undefined;
     const message = body?.message ?? body?.error;
     // Only retry the Hub's pre-dispatch auth denial, not an ambiguous failure or a consumed stream.
-    if (retry && response.status === 401 && body?.error === 'authentication_required' &&
-        !(init.body instanceof ReadableStream) && !init.signal?.aborted && await recoverSession()) {
-      init.signal?.throwIfAborted();
-      return fetchApiResponse(path, init, accept, false);
+    if (response.status === 401 && body?.error === 'authentication_required') {
+      if (retry && !(init.body instanceof ReadableStream) && !init.signal?.aborted && await recoverSession()) {
+        init.signal?.throwIfAborted();
+        return fetchApiResponse(path, init, accept, false);
+      }
+      authExpired = true;
     }
     throw new ApiError(response.status, typeof message === 'string' ? message : undefined, body?.error, body);
   }
+  if (authExpired && url.pathname !== '/api/health') authorized();
   return response;
 }
 
@@ -127,7 +144,7 @@ async function streamEvents(
   if (response.status !== 200 || !response.body || response.headers.get('Content-Type')?.split(';')[0] !== 'text/event-stream') {
     throw new ApiError(response.status, t('streamError'));
   }
-  opened();
+  authorized(); opened();
   const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
   let pending = '';
   let data = '';
@@ -172,9 +189,7 @@ export function watchEvents(
   let active: AbortController | undefined;
   let retry: ReturnType<typeof setTimeout> | undefined;
   let delay = 500;
-  let closed = false;
   let cursor = cursorOf(since);
-  let wakeQueued = false;
 
   async function open(reconnecting: boolean) {
     const attempt = active = new AbortController();
@@ -199,41 +214,50 @@ export function watchEvents(
         connected(true);
       }, heartbeat => { if (heartbeat) replay = false; delay = 500; watchdog(); });
     } catch (error) {
-      if (!closed && active === attempt && error instanceof ApiError) {
+      if (active === attempt && error instanceof ApiError) {
         if (error.status === 409) cursor = undefined;
-        if (error.status === 401 && await recoverSession() && active === attempt) delay = 500;
+        if (error.status === 401) {
+          const renewed = await recoverSession();
+          if (active === attempt) {
+            if (renewed) { authorized(); delay = 500; }
+            else authExpired = true;
+          }
+        }
       }
     } finally {
       clearTimeout(idle);
       attempt.abort();
-      if (!closed && active === attempt) {
+      if (active === attempt) {
         connected(false);
+        if (authExpired) return void wakePaused.add(wake);
         retry = setTimeout(() => void open(true), delay);
         delay = Math.min(delay * 2, 15_000);
       }
     }
   }
 
-  function wake() {
-    if (closed || wakeQueued) return;
-    wakeQueued = true;
-    queueMicrotask(() => {
-      wakeQueued = false;
-      if (closed) return;
-      clearTimeout(retry);
-      active?.abort();
-      connected(false);
-      delay = 500;
-      void open(true);
-    });
+  async function wake() {
+    if (authExpired && !restoreSession) return;
+    // Coalesce recovery, visibility and online signals for the same attempt.
+    const pending = active;
+    await Promise.resolve();
+    if (!active || pending !== active) return;
+    wakePaused.delete(wake);
+    clearTimeout(retry);
+    active.abort();
+    connected(false);
+    delay = 500;
+    void open(true);
   }
-  const visible = () => { if (document.visibilityState === 'visible') wake(); };
-  if (typeof document !== 'undefined') document.addEventListener('visibilitychange', visible);
-  if (typeof window !== 'undefined') window.addEventListener('online', wake);
+  const listeners = new AbortController();
+  globalThis.document?.addEventListener('visibilitychange', () => document.visibilityState === 'visible' && wake(), listeners);
+  globalThis.window?.addEventListener('online', wake, listeners);
   void open(false);
   return () => {
-    closed = true; clearTimeout(retry); active?.abort();
-    if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', visible);
-    if (typeof window !== 'undefined') window.removeEventListener('online', wake);
+    listeners.abort();
+    wakePaused.delete(wake);
+    clearTimeout(retry);
+    active?.abort();
+    active = undefined;
   };
 }

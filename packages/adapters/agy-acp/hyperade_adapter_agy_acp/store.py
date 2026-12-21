@@ -36,6 +36,33 @@ def _safe(path, directory=False):
     return info
 
 
+def _clean_user_text(text):
+    start, stop = "<USER_REQUEST>", "</USER_REQUEST>"
+    if not text.startswith(start):
+        return text
+    first = text.find(stop)
+    if first < 0:
+        return text
+    # Each backward search consumes its block; never copy the shrinking prefix.
+    end = len(text)
+    while not text.endswith(stop, 0, end):
+        for tag in ("USER_SETTINGS_CHANGE", "ADDITIONAL_METADATA"):
+            if text.endswith(f"</{tag}>", 0, end):
+                pos = text.rfind(f"\n<{tag}>", first + len(stop), end)
+                if pos < 0:
+                    return text
+                end = pos
+                while end and text[end - 1].isspace():
+                    end -= 1
+                break
+        else:
+            return text
+    stripped_meta = end < len(text)
+    if not stripped_meta and first < end - len(stop):
+        return text
+    return text[len(start):end - len(stop)].strip()
+
+
 def _message(line):
     try:
         row = strict_json_loads(line, max_bytes=MAX_LINE)
@@ -46,7 +73,11 @@ def _message(line):
         if isinstance(raw, list):
             raw = "\n".join(part["text"] for part in raw if isinstance(part, dict)
                             and isinstance(part.get("text"), str))
-        return {"role": role, "text": raw.strip()} if role and isinstance(raw, str) and raw.strip() else None
+        if role and isinstance(raw, str):
+            text = raw.strip()
+            if role == "user":
+                text = _clean_user_text(text)
+            return {"role": role, "text": text} if text else None
     except (ValueError, TypeError, AttributeError):
         return None
 

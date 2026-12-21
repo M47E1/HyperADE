@@ -109,8 +109,9 @@ class RpcConnection:
                 ):
                     raise
 
-    def _submit(self, message, request_id=None, *, best_effort=False, deadline=None):
-        wait = min(2, self.timeout) if best_effort else self.timeout
+    def _submit(self, message, request_id=None, *, best_effort=False, deadline=None,
+                timeout=None, keep_alive_on_timeout=False):
+        wait = timeout if timeout is not None else (min(2, self.timeout) if best_effort else self.timeout)
         if deadline is not None:
             wait = min(wait, deadline - monotonic())
             if wait <= 0:
@@ -133,7 +134,7 @@ class RpcConnection:
         try:
             return wait_probe(future.result, wait)
         except TimeoutError as exc:
-            if best_effort:
+            if best_effort or keep_alive_on_timeout:
                 with self.lock:
                     self.pending.pop(request_id, None)
             else:
@@ -143,11 +144,12 @@ class RpcConnection:
     def send(self, message):
         self._submit(message)
 
-    def call(self, method, params, *, best_effort=False, deadline=None):
+    def call(self, method, params, *, best_effort=False, deadline=None, timeout=None, keep_alive_on_timeout=False):
         with self.lock:
             request_id = next(self.ids)
         reply = self._submit({"method": method, "id": request_id, "params": params}, request_id,
-                             best_effort=best_effort, deadline=deadline)
+                             best_effort=best_effort, deadline=deadline, timeout=timeout,
+                             keep_alive_on_timeout=keep_alive_on_timeout)
         if self.room:
             if method == "turn/start" and "result" in reply:
                 return self.room.turn_fields(reply["result"])

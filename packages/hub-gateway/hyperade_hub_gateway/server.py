@@ -8,11 +8,12 @@ import re
 import socket
 import sqlite3
 import sys
+from concurrent.futures import Future
 from contextlib import nullcontext, suppress
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from tempfile import SpooledTemporaryFile
-from threading import BoundedSemaphore
+from threading import BoundedSemaphore, Thread
 from urllib.parse import parse_qs, unquote, urlsplit
 from xml.etree.ElementTree import ParseError
 
@@ -71,6 +72,16 @@ from .remote import MEDIA_LIMIT, PREFIX, SSE, CursorReset, RemoteNode, reply
 
 COOKIE = "hyperade_session"
 CLIPS = "/api/drop/clips"
+_UPDATE_CHECK_TIMEOUT = 8.0
+_RECOVERY_HTML = """<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HyperADE · 401 authentication_required</title>
+<style>:root{color-scheme:light dark}body{max-width:38rem;margin:10vh auto;padding:1rem;font:1rem/1.6 system-ui}code{background:#8882;padding:.2em}</style>
+<h1>HyperADE</h1><code>401 authentication_required</code>
+<p>本机 Hub 已重启或浏览器会话已过期。请从桌面应用或系统托盘重新打开 HyperADE，
+或运行 <code>hyperade up --open</code> 打开新的授权入口。</p>
+<p lang="en">The local Hub restarted or your browser session expired. Reopen HyperADE
+from the desktop app or system tray, or run <code>hyperade up --open</code> for a newly authorized session.</p></html>""".encode()
 _HANDOFF = {"/api/handoff/" + action: action for action in HANDOFF_LIMITS}
 _CLIP_DELETE = re.compile(CLIPS + r"/[0-9a-f]{32}")
 _PUSH = "/api/notify/webpush/"
@@ -247,9 +258,28 @@ class Handler(BaseHTTPRequestHandler):
         if self.command != "HEAD" and status != 304:
             self.wfile.write(data)
 
+    def _html_navigation(self):
+        if (self.command not in ("GET", "HEAD") or urlsplit(self.path).path not in ("/", "/index.html")
+                or len(self.headers.get_all("Sec-Fetch-Mode", [])) > 1
+                or self.headers.get("Sec-Fetch-Mode", "").strip().lower() not in ("", "navigate")
+                or len(self.headers.get_all("Sec-Fetch-Dest", [])) > 1
+                or self.headers.get("Sec-Fetch-Dest", "").strip().lower() not in ("", "document")):
+            return False
+        for item in ",".join(self.headers.get_all("Accept", [])).lower().split(","):
+            mime, *params = item.split(";")
+            if mime.strip() == "text/html" and not any(re.fullmatch(r"q\s*=\s*0(?:\.0*)?", p.strip()) for p in params):
+                return True
+        return False
+
     def _deny(self, status, error):
         self.close_connection = True
         try:
+            if status == 401 and error == "authentication_required" and self._html_navigation():
+                return self._send((401, {
+                    "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store",
+                    "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer",
+                    "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'",
+                }, _RECOVERY_HTML))
             self._send(reply({"error": error}, status))
         except OSError:
             pass
@@ -445,7 +475,34 @@ class Handler(BaseHTTPRequestHandler):
         if path == UPDATE + "check" and self.command == "GET":
             if url.query not in ("", "force=0", "force=1"):
                 return self._deny(400, "invalid_request")
-            return self._send(reply(hub.updater.check(force=url.query == "force=1", announce=publish)))
+
+            updater = hub.updater
+
+            def check():
+                try:
+                    future.set_result(updater.check(force=url.query == "force=1", announce=publish))
+                except Exception as exc:
+                    future.set_exception(exc)
+                finally:
+                    with hub.lock:
+                        updater._pending_check = None
+
+            # A caller timing out does not cancel the shared GitHub request.
+            with hub.lock:
+                pending = getattr(updater, "_pending_check", None)
+                if pending is None:
+                    future = Future()
+                    worker = Thread(target=check, daemon=True)
+                    worker.start()
+                    updater._pending_check = worker, future
+                else:
+                    worker, future = pending
+            worker.join(_UPDATE_CHECK_TIMEOUT)
+            if worker.is_alive():
+                return self._send(reply(dict(status="offline", current_version=__version__, latest_version=None,
+                                             update_available=False, deployment_mode="unknown", sha256_status="unavailable",
+                                             asset=None, timed_out=True)))
+            return self._send(reply(future.result()))
         if path == UPDATE + "apply" and self.command == "POST":
             # Only the native shell (or explicit primary-token client) may stage a binary.
             if not token or self._one("Origin") is not None:

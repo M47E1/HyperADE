@@ -433,3 +433,29 @@ class AcpTests(AdapterContractMixin, unittest.TestCase):
         self._until(lambda: any(e.type == "turn.completed" for e in self._events(adapter)))
         config = next(m["params"] for m in self.fake.received if m.get("method") == "session/set_config_option")
         self.assertEqual((config["configId"], config["value"]), ("model", "chosen"))
+
+    def test_user_envelope_is_projection_only(self):
+        adapter = self.make_adapter()
+        text = ("<USER_REQUEST>\nReal request\n</USER_REQUEST>\r\n"
+                "<ADDITIONAL_METADATA>hidden</ADDITIONAL_METADATA>\n"
+                "<USER_SETTINGS_CHANGE>more</USER_SETTINGS_CHANGE>")
+        data = (json.dumps({"type": "USER_INPUT", "text": text}) + "\n").encode()
+        path = self._write("clean", data)
+        detail = adapter.get_thread("clean")
+        self.assertEqual(detail["title"], "Real request")
+        self.assertEqual(detail["messages"][0]["text"], "Real request")
+        row = next(row for row in adapter.list_threads()["threads"] if row["id"] == "clean")
+        self.assertEqual(row["preview"], "Real request")
+        self.assertEqual(path.read_bytes(), data)
+
+    def test_literal_tags_survive_in_user_content_and_assistant_replies(self):
+        plain = "Explain <USER_REQUEST>\n</USER_REQUEST>\n<ADDITIONAL_METADATA>example</ADDITIONAL_METADATA>"
+        wrapped = "<USER_REQUEST>" + plain + "</USER_REQUEST>"
+        metadata = "\n<ADDITIONAL_METADATA>hidden</ADDITIONAL_METADATA>"
+        parallel = "<USER_REQUEST>A</USER_REQUEST> and <USER_REQUEST>B</USER_REQUEST>"
+        for role, text, expected in (("USER_INPUT", plain, plain), ("USER_INPUT", wrapped + metadata, plain),
+                                     ("USER_INPUT", parallel, parallel), ("USER_INPUT", wrapped, wrapped),
+                                     ("USER_INPUT", "<USER_REQUEST>hello</USER_REQUEST>", "hello"),
+                                     ("PLANNER_RESPONSE", wrapped, wrapped), ("USER_INPUT", wrapped + " tail", wrapped + " tail")):
+            row = store._message(json.dumps({"type": role, "text": text}).encode())
+            self.assertEqual(row["text"], expected)

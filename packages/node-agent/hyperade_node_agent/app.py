@@ -5,7 +5,7 @@ import os
 import re
 import stat
 import tempfile
-from collections import OrderedDict, deque
+from collections import Counter, OrderedDict, deque
 from collections.abc import Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext, suppress
@@ -13,7 +13,7 @@ from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from hashlib import sha256
 from ipaddress import ip_network
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from secrets import token_bytes, token_hex
 from threading import TIMEOUT_MAX, Condition, Event, Lock, RLock, Thread
 from time import monotonic
@@ -770,7 +770,25 @@ class NodeApp(AgentManagement):
             return deepcopy(self._health[adapter_id])
 
     def list_workspaces(self, adapter_id):
-        return self._adapter(adapter_id).list_workspaces()
+        rows = [dict(row) for row in self._adapter(adapter_id).list_workspaces()]
+        groups = {}
+        for row in rows:
+            # Opaque IDs are not filesystem roots for Git operations.
+            if not row.get("path") and (os.path.isabs(row["id"]) or PureWindowsPath(row["id"]).is_absolute()):
+                row["path"] = row["id"]
+            if row.get("name"):
+                groups.setdefault(row["name"].casefold(), []).append(row)
+        for group in groups.values():
+            if len(group) < 2:
+                continue
+            paths = [PurePosixPath((row.get("path") or row["id"]).replace("\\", "/")) for row in group]
+            parents = Counter(path.parent for path in paths)
+            labels = [(path.parent if parents[path.parent] == 1 else path).parts for path in paths]
+            counts = Counter(parts[i:] for parts in labels for i in range(len(parts)))
+            for row, parts in zip(group, labels):
+                suffix = next((parts[i:] for i in reversed(range(len(parts))) if counts[parts[i:]] == 1), ())
+                row["name"] += " · " + (str(PurePosixPath(*suffix)) if suffix else row["id"])
+        return rows
 
     def workspace_files(self, adapter_id, workspace_id, q="", limit=40):
         from .workspace_files import suggest_files
