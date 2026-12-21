@@ -263,6 +263,50 @@ class OpenOutboundTests(unittest.TestCase):
         resolve.assert_not_called()
         self.assertEqual(seen, [{}])
 
+    def test_explicit_proxy_handler_never_calls_proxy_bypass(self):
+        seen = []
+
+        sentinel = SimpleNamespace(code=200, msg="OK", info=lambda: {})
+
+        class _CaptureHTTPSHandler(urllib.request.BaseHandler):
+            handler_order = 200
+
+            def https_open(self, req):
+                seen.append((req.host, getattr(req, "_tunnel_host", None)))
+                return sentinel
+
+        boom = Mock(side_effect=AssertionError("must not call proxy_bypass"))
+        patches = [
+            patch.object(proxy, "resolve_proxy", return_value="http://127.0.0.1:7897"),
+            patch.object(proxy, "_read_windows_registry", return_value=(None, "")),
+            patch.dict(os.environ, _clear_proxy_env(), clear=False),
+            patch.object(urllib.request, "proxy_bypass", boom),
+        ]
+        if hasattr(urllib.request, "proxy_bypass_registry"):
+            patches.append(patch.object(urllib.request, "proxy_bypass_registry", boom))
+        for p in patches:
+            p.start()
+        try:
+            res = proxy.open_outbound(Request(_PUBLIC), opener_handlers=(_CaptureHTTPSHandler(),), timeout=5)
+        finally:
+            for p in patches:
+                p.stop()
+        self.assertIs(res, sentinel)
+        self.assertEqual(seen, [("127.0.0.1:7897", "api.github.com")])
+        boom.assert_not_called()
+
+    def test_explicit_proxy_handler_skips_direct_redirect_targets(self):
+        handler = proxy._ExplicitProxyHandler({"http": "http://127.0.0.1:7897", "https": "http://127.0.0.1:7897"})
+        for direct_url, expected_host in (
+            ("http://127.0.0.1:8080/x", "127.0.0.1:8080"),
+            ("https://10.0.0.5/internal", "10.0.0.5"),
+        ):
+            with self.subTest(url=direct_url):
+                req = Request(direct_url)
+                self.assertIsNone(handler.proxy_open(req, "http://127.0.0.1:7897", req.type))
+                self.assertEqual(req.host, expected_host)
+                self.assertIsNone(getattr(req, "_tunnel_host", None))
+
 
 if __name__ == "__main__":
     unittest.main()

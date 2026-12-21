@@ -254,6 +254,18 @@ def _clone_request(request):
     return clone
 
 
+class _ExplicitProxyHandler(ProxyHandler):
+    def proxy_open(self, req, proxy, type):
+        if is_direct_target(req.full_url):
+            return None
+        orig_type = req.type
+        parts = urlsplit(proxy)
+        req.set_proxy(parts.netloc, parts.scheme)
+        if orig_type == parts.scheme or orig_type == "https":
+            return None
+        return self.parent.open(req, timeout=req.timeout)
+
+
 def open_outbound(request, *, opener_handlers=(), timeout, allow_proxy=True):
     url = request.full_url if isinstance(request, Request) else str(request)
     proxy = resolve_proxy(url) if allow_proxy else None
@@ -262,7 +274,7 @@ def open_outbound(request, *, opener_handlers=(), timeout, allow_proxy=True):
     started = monotonic()
     try:
         return urllib.request.build_opener(
-            ProxyHandler({"http": proxy, "https": proxy}), *opener_handlers
+            _ExplicitProxyHandler({"http": proxy, "https": proxy}), *opener_handlers
         ).open(_clone_request(request), timeout=timeout)
     except HTTPError:
         raise
