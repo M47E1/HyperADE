@@ -1,4 +1,4 @@
-import { lookup, t, type Key } from '../i18n';
+import { lookup, t, withScope, type Key } from '../i18n';
 import { ApiError, apiFetch, errorText } from '../api';
 import type { AgentTarget, ExtensionEntry, MeshState, OnboardingQrResponse, ProbeStatus } from '../types';
 import type { PairedPeer } from '../state';
@@ -34,10 +34,14 @@ function post<T>(path: string, payload: object, signal?: AbortSignal) {
   return apiFetch<T>(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload), signal });
 }
 const agentRoot = (node: string) => '/api/nodes/' + encodeURIComponent(node) + '/agents/';
-type Probe = { probe_status: Exclude<ProbeStatus, 'unverified'>; latency_ms: number; message: string };
+export type Probe = { reason_code?: string; probe_status: Exclude<ProbeStatus, 'unverified'>; latency_ms: number; message: string };
 export const probeAgent = ({ node, adapter }: AgentTarget, signal?: AbortSignal) =>
   post<Probe>(agentRoot(node) + encodeURIComponent(adapter) + '/probe', {}, signal);
-export const readAgentSetup = (node: string, signal?: AbortSignal) => apiFetch<AgentSetup>(agentRoot(node) + 'setup', { signal });
+export function readAgentSetup(node: string, signal?: AbortSignal) {
+  const request = apiFetch<AgentSetup>(agentRoot(node) + 'setup', { signal });
+  // The manager can open from a modal without visiting Settings first.
+  return lookup('cliNotFound') ? request : withScope('settings', request);
+}
 export const rescanNode = (node: string) => post(agentRoot(node) + 'rescan', {});
 export const changeAgentPath = (node: string, adapter_id: string, path: string | null) =>
   post<Probe>(agentRoot(node) + 'path', { adapter_id, path });
@@ -121,12 +125,20 @@ const diagnosticMessages = new Map<string, Key>([
   ['nonzero_exit', 'cliNonzeroExit'], ['probe_failed', 'cliProbeFailed'],
 ]);
 
-export function diagnosticReason(item: Diagnostic) {
+export function diagnosticReason(item: Partial<Diagnostic>) {
+  if (item.status === 'needs_login') return item.login_cmd
+    ? t('cliLoginCommand', { cmd: item.login_cmd }) : t('cliLoginTarget');
   const key = item.reason_code && diagnosticMessages.get(item.reason_code);
-  return (key && lookup(key)) || item.reason_text || item.hint;
+  if (key) return t(key);
+  if (item.status === 'error') return t('cliProbeFailed');
+  if (item.status === 'not_installed') return t('cliNotFound');
+  if (item.status === 'unverified') return t('checking');
+  if (item.status === 'ready') return t('connected');
+  return item.reason_text || item.hint;
 }
 
 const setupMessages = new Map<string, Key>([
+  ['unsafe_directory', 'localAbsoluteDirectory'],
   ['local_setup_only', 'manageLocal'], ['unsafe_executable', 'localExe'],
   ['adapter_busy', 'busyAgent'], ['agent_config_write_failed', 'saveAgentError'], ['conflict', 'duplicateId'],
 ]);

@@ -6,7 +6,7 @@ import { refreshMesh, useStore } from '../state';
 import { probeLabel } from '../types';
 import { Modal, Notice } from '../ui';
 import { changeAgentPath, changeNodeAcp, diagnosticReason, probeAgent, readAgentSetup, rescanNode, setupError } from './setupApi';
-import type { AgentSetup } from './setupApi';
+import type { AgentSetup, Probe } from './setupApi';
 
 const focusPath = (input: HTMLInputElement | null) => input?.focus();
 
@@ -18,27 +18,30 @@ export default function AgentManagerModal({ nodeId, initialAdapter, close }: {
   const [selected, setSelected] = useState(nodeId);
   const node = nodes.find(n => n.id === selected) ?? (initialAdapter ? undefined : nodes[0]);
   const [tab, setTab] = useState<'builtin' | 'custom'>('builtin');
-  return <Modal title={t('manageAgents')} close={close}>
-    <label class="field"><span>{t('targetNode')}</span><select value={node?.id ?? ''} onChange={e => setSelected(e.currentTarget.value)}>
+  const [busy, setBusy] = useState(false);
+  const [dirty, setDirty] = useState(false);
+  return <Modal title={t('manageAgents')} busy={busy} dirty={dirty} close={close}>
+    <label class="field"><span>{t('targetNode')}</span><select disabled={busy} value={node?.id ?? ''} onChange={e => setSelected(e.currentTarget.value)}>
       {nodes.map(n => <option key={n.id} value={n.id}>{n.name}</option>)}
     </select></label>
     <div class="row wrap" role="group" aria-label={t('agentType')}>
       <button type="button" aria-pressed={tab === 'builtin'} onClick={() => setTab('builtin')}>{t('builtin')}</button>
       <button type="button" aria-pressed={tab === 'custom'} onClick={() => setTab('custom')}>{t('customAcp')}</button>
     </div>
-    {node ? <NodeAgents key={node.id} id={node.id} tab={tab} initialAdapter={node.id === nodeId ? initialAdapter : undefined}
+    {node ? <NodeAgents key={node.id} busy={busy} setBusy={setBusy} setDirty={setDirty} id={node.id} tab={tab} initialAdapter={node.id === nodeId ? initialAdapter : undefined}
       browse={node.transport === 'loopback' && isNative()}/>
       : <Notice>{t('noOnlineHost')}</Notice>}
   </Modal>;
 }
 
-function NodeAgents({ id, tab, browse, initialAdapter = '' }: {
+function NodeAgents({ id, tab, browse, busy, setBusy, setDirty, initialAdapter = '' }: {
+  busy?: boolean; setBusy?: (value: boolean) => void; setDirty?: (value: boolean) => void;
   id: string; tab: 'builtin' | 'custom'; browse: boolean; initialAdapter?: string;
 }) {
   const [state, setState] = useState<AgentSetup>();
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState('');
-  const [notice, setNotice] = useState('');
+  const [failure, setFailure] = useState<unknown>();
+  const error = failure ? setupError(failure) : '';
+  const [notice, setNotice] = useState<string | (Probe & { adapter: string })>('');
   const [edit, setEdit] = useState(initialAdapter);
   const [path, setPath] = useState('');
   const [name, setName] = useState('');
@@ -48,6 +51,11 @@ function NodeAgents({ id, tab, browse, initialAdapter = '' }: {
   const slug = name.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 32);
   const derived = slug || 'acp-' + ([...name].reduce((n, c) => Math.imul(n, 31) + c.codePointAt(0)!, 0) >>> 0).toString(36);
   const pending = state?.diagnostics.some(row => row.status === 'unverified');
+  const dirty = !!(name || customId || command || args || (edit && path !== (state?.adapter_paths?.[edit] ?? '')));
+  useEffect(() => {
+    setDirty?.(dirty);
+    return () => setDirty?.(false);
+  }, [dirty, setDirty]);
 
   useEffect(() => {
     const abort = new AbortController();
@@ -56,7 +64,7 @@ function NodeAgents({ id, tab, browse, initialAdapter = '' }: {
       setState(result);
       if (initialAdapter) setPath(result.adapter_paths?.[initialAdapter] ?? '');
     }).catch(e => {
-      if (!abort.signal.aborted) setError(setupError(e));
+      if (!abort.signal.aborted) setFailure(e);
     });
     return () => abort.abort();
   }, [id, initialAdapter]);
@@ -77,16 +85,16 @@ function NodeAgents({ id, tab, browse, initialAdapter = '' }: {
 
   async function run(task: () => Promise<void>) {
     if (busy) return;
-    setBusy(true); setError(''); setNotice('');
+    setBusy?.(true); setFailure(undefined); setNotice('');
     try {
       await task();
       await Promise.all([readAgentSetup(id).then(setState), refreshMesh()]);
-    } catch (e) { setError(setupError(e)); }
-    finally { setBusy(false); }
+    } catch (e) { setFailure(e); }
+    finally { setBusy?.(false); }
   }
   const probe = (adapter: string) => run(async () => {
     const result = await probeAgent({ node: id, adapter });
-    setNotice(`${t(probeLabel[result.probe_status])} · ${result.latency_ms}ms · ${result.message}`);
+    setNotice({ ...result, adapter });
   });
   async function copy(text: string) {
     try { await navigator.clipboard.writeText(text); setNotice(t('commandCopied')); }
@@ -100,7 +108,13 @@ function NodeAgents({ id, tab, browse, initialAdapter = '' }: {
   return <div class="stack">
     <div class="row spread"><button type="button" disabled={busy} onClick={() => void run(async () => { await rescanNode(id); })}>{t('rescan')}</button></div>
     {error && <Notice error>{error}</Notice>}
-    {notice && <p role="status">{notice}</p>}
+    {notice && <p role="status">{typeof notice === 'string' ? notice : [
+      t(probeLabel[notice.probe_status] ?? 'checking'), notice.latency_ms + 'ms',
+      notice.probe_status !== 'ready' && diagnosticReason({
+        status: notice.probe_status, reason_code: notice.reason_code, hint: notice.message,
+        login_cmd: state?.diagnostics.find(row => row.id === notice.adapter)?.login_cmd,
+      }),
+    ].filter(Boolean).join(' · ')}</p>}
     {!state && !error && <Notice>{t('loadingAgents')}</Notice>}
     {tab === 'builtin' ? state?.diagnostics.filter(row => row.group !== 'custom').map(row =>
       <div key={row.id} class="peer-row stack">
@@ -108,7 +122,7 @@ function NodeAgents({ id, tab, browse, initialAdapter = '' }: {
           <span class={'badge ' + (row.status === 'ready' ? 'good' : '')}>{t(probeLabel[row.status] ?? 'checking')}</span>
           {row.probe_latency_ms !== undefined && <small>{row.probe_latency_ms}ms</small>}
         </div>
-        <small>{diagnosticReason(row)} {row.executable_path}</small>
+        <small>{[diagnosticReason(row), row.executable_path].filter(Boolean).join(' · ')}</small>
         <div class="row wrap">
           <button type="button" disabled={busy} onClick={() => void probe(row.id)}>{t('probe')}</button>
           {row.install_cmd && <button type="button" onClick={() => void copy(row.install_cmd)}>{t('copyInstall')}</button>}
@@ -117,7 +131,7 @@ function NodeAgents({ id, tab, browse, initialAdapter = '' }: {
             onClick={() => { setEdit(edit === row.id ? '' : row.id); setPath(state.adapter_paths?.[row.id] ?? ''); }}>{t('setPath')}</button>
         </div>
         {edit === row.id && <form class="row wrap" onSubmit={e => {
-          e.preventDefault(); void run(async () => { const result = await changeAgentPath(id, row.id, path.trim()); setNotice(result.message); });
+          e.preventDefault(); void run(async () => { const result = await changeAgentPath(id, row.id, path.trim()); setNotice({ ...result, adapter: row.id }); });
         }}>
           <label class="field"><span>{t('targetPath')}</span><input ref={focusPath} required value={path} onInput={e => setPath(e.currentTarget.value)}/></label>
           {browse && <button type="button" disabled={busy} onClick={() => void pick(setPath)}>{t('browse')}</button>}

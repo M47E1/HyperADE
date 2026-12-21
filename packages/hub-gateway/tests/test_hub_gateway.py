@@ -418,7 +418,11 @@ class GatewayTests(unittest.TestCase):
             delta2, html, svg, approval = read_events(port, "/api/events?since=0", 4, {"Last-Event-ID": str(delta["seq"])})
             self.assertGreater(delta2["seq"], delta["seq"])
             self.assertEqual(approval["type"], "turn.approval_required")
-            self.assertEqual(request(port, "GET", html["payload"]["url"])[1]["Content-Security-Policy"], HTML_CSP)
+            self.assertEqual(approval["payload"]["reason"], "Approve simulated action?")
+            self.assertEqual(approval["payload"]["text"], approval["payload"]["reason"])
+            _, headers, preview = request(port, "GET", html["payload"]["url"])
+            self.assertEqual(headers["Content-Security-Policy"], HTML_CSP)
+            self.assertIn(b"preview:close", preview)
             self.assertEqual(request(port, "GET", svg["payload"]["url"])[1]["Content-Security-Policy"], SVG_CSP)
             actions = AGENT + "/threads/" + turn["thread_id"]
             self.assertEqual(request(port, "POST", actions + "/steer", {"text": "Use a checklist"})[0], 200)

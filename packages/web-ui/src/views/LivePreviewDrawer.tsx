@@ -30,7 +30,7 @@ export default function LivePreviewDrawer({ portBase, close, onSendToThread }: {
   const [note, setNote] = useState('');
   const previewUrl = buildSlotPreviewUrl(portBase, port, path);
 
-  return <Modal title={t('slotPreviewTitle')} close={close}>
+  return <Modal title={t('slotPreviewTitle')} close={close} dirty={!!note || path !== '/' || port !== portBase}>
     <div class="stack slot-preview">
       <div class="row wrap">
         <label class="field">{t('slotPreviewPort')}

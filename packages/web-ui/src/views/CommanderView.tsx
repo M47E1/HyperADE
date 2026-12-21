@@ -28,7 +28,7 @@ import { agentDisplay, spriteFamily } from '../types';
 import type { Selection } from '../state';
 import type { AgentHealth, AgentTarget, Approval, ApprovalDecision, GitDiffResponse, MediaReceipt, MeshAdapter, Message, ModelCatalog, Workspace } from '../types';
 import { ColabModal, Notice, PairModal } from '../uiCore';
-import { Modal } from '../ui';
+import * as dialogs from '../ui';
 import { Artifacts, useArtifactPreview } from '../ReplyArtifacts';
 import { checkpointSeq, finalProjection, MessageBlocks, splitHistory, turnMessages, TurnDiff, type DiffRequest } from './MessageBlocks';
 import type { HandoffSource } from '../handoffApi';
@@ -85,6 +85,8 @@ function relativeTime(iso?: string) {
 
 const shortAdapter = (id: string, displayName?: string) =>
   id === 'agy-acp' ? 'Agy' : id === 'claude-code' ? 'Claude' : id === 'codex' ? 'Codex' : id === 'dsh' ? 'DSH' : agentDisplay(id, displayName);
+
+const engineToken: Record<string, string> = { codex: 'CDX', 'claude-code': 'CLD', 'agy-acp': 'AGY', dsh: 'DSH', 'pi-rpc': 'PI' };
 
 const attachmentSize = (bytes: number) => bytes >= 2 ** 20 ? `${(bytes / 2 ** 20).toFixed(1)} MiB`
   : bytes >= 1024 ? `${(bytes / 1024).toFixed(1)} KiB` : `${bytes} B`;
@@ -211,7 +213,7 @@ export function ModelPicker({ catalog, model, effort, disabled, change }: ModelC
       value={effort === current.default_effort ? '' : effort}
       onChange={e => change({ model, effort: e.currentTarget.value || current.default_effort || '' })}>
       <option value="">{current.default_effort ? t('effort') + ' · ' + current.default_effort : t('keepEffort')}</option>
-      {current.efforts.map(level => level !== current.default_effort && <option key={level} value={level}>{level}</option>)}
+      {current.efforts.map(level => level !== current.default_effort && <option key={level} value={level}>{t('effort')} · {level}</option>)}
     </select>}
   </>;
 }
@@ -239,9 +241,8 @@ export function ApprovalCard({ approval, busy, answer, confirm, busyHint }: { ap
       {filtered && <span class="badge danger">{t('filteredApproval')}</span>}
     </div>
     {filtered && <p role="alert">{t('filteredApprovalWarning')}</p>}
-    {typeof approval.summary === 'string' && <p>{approval.summary}</p>}
-    {approval.reason && <p>{approval.reason}</p>}
-    {approval.message && <p>{approval.message}</p>}
+    {Array.from(new Set([approval.summary, approval.reason, approval.message, 'text' in approval && approval.text]),
+      detail => typeof detail === 'string' && detail && <p key={detail}>{detail}</p>)}
     {command && <pre><code>{command}</code></pre>}
     {approval.cwd && <p class="muted">{t('cwdLabel')}{approval.cwd}</p>}
     {approval.grantRoot && <p class="muted">{t('grantLabel')}{approval.grantRoot}</p>}
@@ -452,6 +453,11 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
   const [searchOpen, setSearchOpen] = useState(false);
   const [search, setSearch] = useState('');
   const [globalSearch, setGlobalSearch] = useState(false);
+  const searchTrigger = useRef<Element | null>(null);
+  function openGlobalSearch() {
+    searchTrigger.current = document.activeElement;
+    setGlobalSearch(true);
+  }
   const [terminalScope, setTerminalScope] = useState('');
   const switching = useStore(state => state.switching);
   const [exportOpen, setExportOpen] = useState(false);
@@ -470,7 +476,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
     const keydown = (event: KeyboardEvent) => {
       if (!searchShortcut(event) || busyForTarget() || document.querySelector('dialog[open], [aria-modal="true"]')) return;
       event.preventDefault();
-      setGlobalSearch(true);
+      openGlobalSearch();
     };
     window.addEventListener('keydown', keydown);
     return () => window.removeEventListener('keydown', keydown);
@@ -798,7 +804,16 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
     const box = feed.current;
     if (pinned.current && box) box.scrollTop = box.scrollHeight;
   }, []);
-  useEffect(scrollToEnd, [rows, live.approvals]);
+  const latestRequest = live.approvals.at(-1)?.request_id;
+  useLayoutEffect(() => {
+    if (latestRequest) pinned.current = true;
+  }, [latestRequest]);
+  useLayoutEffect(() => {
+    scrollToEnd();
+    if (!latestRequest || !feed.current) return;
+    const frame = requestAnimationFrame(scrollToEnd);
+    return () => cancelAnimationFrame(frame);
+  }, [earlier.length, rows, artifacts, live.approvals]);
 
   async function act(kind: string, operation: () => Promise<void>, reportError: (message: string) => void = setActionError) {
     if (busyForTarget()) return;
@@ -924,6 +939,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
     ? secondLookReplyIndex(live.detail, running || !final) : -1,
     [demo, thread, blocked, onOpenSecondLook, live.detail, running, final]);
   const openSecondLook = useCallback(() => onOpenSecondLook?.({ nodeId: target.node, adapterId: target.adapter, threadId: thread, title: live.detail?.title || listedThread?.title }), [onOpenSecondLook, target.node, target.adapter, thread, live.detail?.title, listedThread?.title]);
+  const placeholder = running ? (steer ? t('steerHint') : t('noSteer')) : t('sendHint', { node: node.name, label });
   const inputHint = blockHint || (running && !steer ? t('noSteer') : undefined);
   const sendHint = readiness || (unbound ? t('cmdUnbound') : '') || inputHint || hint || (uploading ? t('uploading') : thread && !live.detail ? t('readFirst') : t('cmdPromptRequired'));
   const raceCompareTargets = useMemo(() => {
@@ -1236,6 +1252,17 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
     projectDialog.current?.showModal();
   }
 
+  function validateProjectName(raw: string) {
+    const name = raw.trim();
+    if (!name) return 'projectRequired';
+    if (name.endsWith('.') || /[<>:"/\\|?*%\p{Cc}]/u.test(name)) return 'projectInvalidName';
+  }
+
+  function checkProjectName(raw: string) {
+    const problem = validateProjectName(raw);
+    setProjectError(problem ? t(problem) : '');
+  }
+
   function newProject(form: HTMLFormElement) {
     const reqTarget: AgentTarget = { node: target.node, adapter: target.adapter };
     const intent = projectIntent.current;
@@ -1243,11 +1270,8 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
     if (blocked || busyForTarget() || !isCurrent()) return;
     const values = new FormData(form);
     const name = String(values.get('name') ?? '').trim();
-    if (!name) { setProjectError(t('projectRequired')); return; }
-    if (name.endsWith('.') || /[<>:"/\\|?*%\p{Cc}]/u.test(name)) {
-      setProjectError(t('projectInvalidName'));
-      return;
-    }
+    const problem = validateProjectName(name);
+    if (problem) { setProjectError(t(problem)); return; }
     const parent_id = String(values.get('parent') ?? '') || undefined;
     const git_init = values.has('gitInit');
     setProjectError('');
@@ -1556,7 +1580,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
   </div>;
   const globalSearchButton = <button type="button" class="war-mini-btn" style={{ display: 'inline-flex', flexShrink: 0 }}
     title={wait || t('cmdSearchShortcut')} aria-label={t('globalSearch')} aria-haspopup="dialog"
-    aria-keyshortcuts="Control+Shift+F Meta+Shift+F" disabled={!!busy} onClick={() => setGlobalSearch(true)}>
+    aria-keyshortcuts="Control+Shift+F Meta+Shift+F" disabled={!!busy} onClick={openGlobalSearch}>
     <Search size={15}/>{t('globalSearch')}
   </button>;
 
@@ -1599,17 +1623,20 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
                 active={Math.max(0, node.adapters.findIndex(entry => entry.id === target.adapter))} count={node.adapters.length}>
                 {node.adapters.map(({ id, display_name }) => {
                   const name = shortAdapter(id, display_name);
-                  return <button key={id} type="button" aria-pressed={id === target.adapter} title={name}
+                  return <button key={id} type="button" aria-pressed={id === target.adapter} title={name} aria-label={name} data-token={engineToken[id]}
                     disabled={sidebarLocked} onClick={() => { if (id !== target.adapter) pickThread('', '', { ...target, adapter: id }); }}>
                     <span>{name}</span>
                   </button>;
                 })}
               </SegmentedSwitch> : <div class="cmd-pill-strip is-engine" role="group" aria-label={t('engines')}>
-                {node.adapters.map(({ id, display_name, online }) => <button key={id} type="button"
-                  data-online={online !== false} aria-pressed={id === target.adapter}
-                  disabled={sidebarLocked} onClick={() => { if (id !== target.adapter) pickThread('', '', { ...target, adapter: id }); }}>
-                  <i aria-hidden="true"/>{shortAdapter(id, display_name)}
-                </button>)}
+                {node.adapters.map(({ id, display_name, online }) => {
+                  const name = shortAdapter(id, display_name);
+                  return <button key={id} type="button" title={name} aria-label={name} data-token={engineToken[id]}
+                    data-online={online !== false} aria-pressed={id === target.adapter}
+                    disabled={sidebarLocked} onClick={() => { if (id !== target.adapter) pickThread('', '', { ...target, adapter: id }); }}>
+                    <i aria-hidden="true"/><span>{name}</span>
+                  </button>;
+                })}
               </div>}
               {mesh?.local_setup === true && !demo && <button type="button" class="cmd-slot-add" disabled={sidebarOffline} title={sidebarOffline ? sidebarHint : undefined} onClick={onManage}>{t('addAgent')}</button>}
             </div>
@@ -1724,7 +1751,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
           </div>
           {thread && live.detail?.usage_summary && <span class="badge cmd-usage-pill">{formatUsageCapsule(live.detail.usage_summary)}</span>}
           {(mobile || indexCollapsed) && globalSearchButton}
-          {isSplit && focusedPaneId === 'primary' && <span class="badge">{t('splitFocused')}</span>}
+          {isSplit && <span class="badge cmd-focus-badge" aria-hidden={focusedPaneId !== 'primary'}>{t('splitFocused')}</span>}
           {tree && !demo && <WorktreeBadge key={scope + tree.task_id} target={target} tree={tree}
             workspace={activeWorkspaceId} disabled={gitDisabled} busy={busy === 'git'} allowForce={!primaryRaceMeta} run={runGit}
             removed={treeRemoved}/>}
@@ -1799,7 +1826,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
               setTreeNotice(msg);
             }}/>
         </Suspense>}
-        <div class="cmd-turns" ref={feed} onScroll={event => {
+        <div class="cmd-turns" ref={feed} onLoadCapture={scrollToEnd} onScroll={event => {
           const box = event.currentTarget;
           pinned.current = box.scrollHeight - box.scrollTop - box.clientHeight < 60;
         }}>
@@ -1967,10 +1994,10 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
               }}/>
             </label>}
             <div class="cmd-input-wrap" style={{ minWidth: 0 }}>
-              <div class="cmd-input-mirror" aria-hidden="true">{(draft || ' ') + (draft.endsWith('\n') ? ' ' : '')}</div>
+              <div class="cmd-input-mirror" aria-hidden="true">{draft ? draft + (draft.endsWith('\n') ? ' ' : '') : placeholder}</div>
               <textarea ref={composer} rows={1} wrap="soft" title={inputHint}
                 style={{ minWidth: 0, maxWidth: '100%', overflowX: 'hidden', overflowWrap: 'anywhere', whiteSpace: 'pre-wrap' }} value={draft} aria-label={t('prompt')}
-                placeholder={running ? (steer ? t('steerHint') : t('noSteer')) : t('sendHint', { node: node.name, label })}
+                placeholder={placeholder}
                 aria-describedby={restart ? 'steer-restart-hint' : undefined}
                 disabled={!!busy || (!readiness && (unavailable || (running && !steer)))} onInput={event => {
                   stagedDraftRef.current = undefined; setDraft(event.currentTarget.value); setCaret(event.currentTarget.selectionStart);
@@ -2120,6 +2147,11 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
       </Suspense>}
     </div>
     <dialog ref={projectDialog} class="project-dialog" aria-labelledby="new-project-title"
+      onPointerDown={dialogs.backdropDown} onClick={event => {
+        if (!dialogs.backdropClick(event) || busyForTarget() || !projectForm.current) return;
+        const values = new FormData(projectForm.current);
+        if (!values.get('name') && !values.get('parent') && !values.has('gitInit')) event.currentTarget.close();
+      }}
       onCancel={event => { if (busyForTarget()) event.preventDefault(); }}
       onClose={() => { if (!busyForTarget()) projectIntent.current = undefined; }}>
       <form ref={projectForm} class="stack" onSubmit={event => {
@@ -2128,7 +2160,8 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
       }}>
         <h2 id="new-project-title">{t('newProject')}</h2>
         <small>{node.name} · {label}</small>
-        <label class="field"><span>{t('projectName')}</span><input name="name" autoFocus required disabled={Boolean(busy)}/></label>
+        <label class="field"><span>{t('projectName')}</span><input name="name" autoFocus required disabled={Boolean(busy)}
+          onInput={event => checkProjectName(event.currentTarget.value)} onBlur={event => checkProjectName(event.currentTarget.value)}/></label>
         <label class="field"><span>{t('parentWorkspace')}</span>
           <select name="parent" value={parent} onChange={e => setParent(e.currentTarget.value)} disabled={Boolean(busy)}>
             <option value="">{t('defaultParent')}</option>
@@ -2144,7 +2177,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
         </div>
       </form>
     </dialog>
-    {globalSearch && <Suspense fallback={null}><GlobalSearchModal close={() => setGlobalSearch(false)}/></Suspense>}
+    {globalSearch && <Suspense fallback={null}><GlobalSearchModal trigger={searchTrigger.current} close={() => setGlobalSearch(false)}/></Suspense>}
     {canOpenTerminal && terminalScope === terminalTarget && <Suspense fallback={null}>
       <TerminalDrawer key={terminalTarget} node={node.id} workspace={terminalWorkspaceId}
         close={() => setTerminalScope('')} onNotice={onNotice}/>
@@ -2152,7 +2185,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
     {canOpenMade && madeScope === scope && <Suspense fallback={null}>
       <MadeArtifactsDrawer key={scope} target={target} thread={thread} close={() => setMadeScope('')}/>
     </Suspense>}
-    {exportOpen && <Modal title={t('exportThread')} close={() => setExportOpen(false)}>
+    {exportOpen && <dialogs.Modal title={t('exportThread')} close={() => setExportOpen(false)}>
       <div class="stack">
         <label class="row toggle-label"><input type="checkbox" checked={redact}
           onChange={e => setRedact(e.currentTarget.checked)}/>{t('exportRedact')}</label>
@@ -2161,7 +2194,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
           <button class="war-mini-btn file-button" type="button" disabled={blocked} title={blockHint} onClick={() => exportChat('html')}>{t('exportReplay')}</button>
         </div>
       </div>
-    </Modal>}
+    </dialogs.Modal>}
     {artifact.modal}
   </>;
 }
@@ -2748,7 +2781,8 @@ function RaceDiffCompareDialog({ targets, epoch, close, onOpenFull }: {
     return () => { active = false; abort.abort(); };
   }, [targetsKey, epoch, refreshTick]);
 
-  return <dialog ref={ref} aria-label={t('raceCompareTitle')} onCancel={e => { e.preventDefault(); close(); }}
+  return <dialog ref={ref} onPointerDown={dialogs.backdropDown} onClick={e => { if (dialogs.backdropClick(e)) close(); }}
+    aria-label={t('raceCompareTitle')} onCancel={e => { e.preventDefault(); close(); }}
     style={{ maxWidth: 'min(96vw, 1520px)', width: '100%', height: 'min(88dvh, 920px)', display: 'flex', flexDirection: 'column', gap: '12px', overflow: 'hidden' }}>
     <div class="row wrap spread">
       <h2>{t('raceCompareTitle')}</h2>

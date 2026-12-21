@@ -1,5 +1,6 @@
 import { t } from './i18n';
-import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
+import { backdropClick, backdropDown, useDialog } from './ui';
+import { useCallback, useEffect, useState } from 'preact/hooks';
 import type { Artifact } from './types';
 import { FileText } from './openIcons';
 import { X } from './icons';
@@ -26,21 +27,32 @@ export function Artifacts({ artifacts, node, preview }: { artifacts: Artifact[];
 }
 
 function ArtifactDialog({url,title,close}:{url:string;title:string;close:()=>void}) {
-  const ref = useRef<HTMLDialogElement>(null);
+  const ref = useDialog();
   useEffect(() => {
-    const dialog = ref.current;
-    const trigger = document.activeElement;
-    dialog?.showModal();
-    return () => {
-      dialog?.close();
-      if (trigger instanceof HTMLElement && trigger.isConnected) trigger.focus();
+    const dialog = ref.current!;
+    // Opaque sandbox frames don't bubble keyboard events into the parent.
+    const exit = (event: MessageEvent) => {
+      if (event.source && event.source === dialog.querySelector('iframe')?.contentWindow && event.data === 'preview:close') close();
     };
-  }, []);
-  return <dialog ref={ref} class="reply-dialog" aria-label={title}
+    const escape = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing || !dialog.open) return;
+      event.preventDefault();
+      close();
+    };
+    window.addEventListener('keydown', escape);
+    window.addEventListener('message', exit);
+    return () => {
+      window.removeEventListener('keydown', escape);
+      window.removeEventListener('message', exit);
+    };
+  }, [close]);
+  return <dialog ref={ref} class="reply-dialog" aria-label={title} aria-describedby="preview-exit"
+    onPointerDown={backdropDown} onClick={e => { if (backdropClick(e)) close(); }}
     onCancel={event => { event.preventDefault(); close(); }}>
-    <div class="reply-dialog-shell"><header><strong>{title}</strong>
+    <div class="reply-dialog-shell"><header tabIndex={-1}><strong>{title}</strong>
       <a class="reply-action" href={url} download referrerPolicy="no-referrer">{t('download')}</a>
-      <button class="reply-action" type="button" onClick={close} aria-label={t('closePreview')}><X size={16}/></button>
+      <button class="reply-action" type="button" autoFocus aria-keyshortcuts="Escape" onClick={close} aria-label={t('closePreview')}><X size={16}/></button>
+      <small id="preview-exit" class="muted">{t('previewExitHint')}</small>
     </header>
     <iframe class="artifact-frame" title={title} src={url} sandbox="allow-scripts" referrerPolicy="no-referrer"/>
     </div>

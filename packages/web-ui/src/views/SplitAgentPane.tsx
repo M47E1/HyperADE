@@ -546,10 +546,20 @@ export default function SplitAgentPane({
     [targetMissing, live.detail?.artifacts, live.artifacts],
   );
 
-  useEffect(() => {
+  const scrollToEnd = useCallback(() => {
     const box = feed.current;
     if (pinned.current && box) box.scrollTop = box.scrollHeight;
-  }, [earlier.length, rows, live.approvals.length]);
+  }, []);
+  const latestRequest = live.approvals.at(-1)?.request_id;
+  useLayoutEffect(() => {
+    if (latestRequest) pinned.current = true;
+  }, [latestRequest]);
+  useLayoutEffect(() => {
+    scrollToEnd();
+    if (!latestRequest || !feed.current) return;
+    const frame = requestAnimationFrame(scrollToEnd);
+    return () => cancelAnimationFrame(frame);
+  }, [earlier.length, rows, artifacts, live.approvals]);
 
   const label = agentDisplay(adapterId, agent?.display_name);
   const accent = spriteFamily(adapterId)[1];
@@ -562,6 +572,7 @@ export default function SplitAgentPane({
   const blocked = sending || Boolean(busy) || unavailable;
   const offlineHint = targetMissing ? t('splitTargetUnavailable') : t('agentOffline', { node: node?.name ?? nodeId, label });
   const blockHint = unavailable ? offlineHint : blocked ? t('cmdBusy') : undefined;
+  const placeholder = targetMissing ? t('splitTargetUnavailable') : running ? (steer ? t('steerHint') : t('noSteer')) : t('sendHint', { node: node?.name ?? nodeId, label });
   const inputHint = blockHint || (running && !steer ? t('noSteer') : undefined);
   const canControl = running && !blocked && Boolean(live.detail);
   const listedThread = threads.find(row => row.id === pane.threadId);
@@ -986,7 +997,7 @@ export default function SplitAgentPane({
         </select>
       </div>
       <div class="cmd-split-tools">
-        {focused && <span class="badge">{t('splitFocused')}</span>}
+        <span class="badge cmd-focus-badge" aria-hidden={!focused}>{t('splitFocused')}</span>
         {!targetMissing && activeWorkspaceId && !pane.raceMeta && <button type="button" class="war-mini-btn" onClick={() => openDiff()}>{t('raceDiff')}</button>}
         {!targetMissing && pane.threadId && !demo && <button type="button" class="cmd-icon-btn" title={blockHint || t('handoffTitle')} aria-label={t('handoffTitle')}
           disabled={blocked} onClick={() => onOpenHandoff({
@@ -1017,7 +1028,7 @@ export default function SplitAgentPane({
         setRefreshTick(n => n + 1);
         onChange({ threadId: '', workspaceId: '', raceMeta: undefined });
       }}/>}
-    <div class="cmd-turns" ref={feed} onScroll={e => {
+    <div class="cmd-turns" ref={feed} onLoadCapture={scrollToEnd} onScroll={e => {
       const box = e.currentTarget;
       pinned.current = box.scrollHeight - box.scrollTop - box.clientHeight < 60;
     }}>
@@ -1079,10 +1090,10 @@ export default function SplitAgentPane({
       </div>}
       <form onSubmit={e => { e.preventDefault(); void send(); }}>
         <div class="cmd-input-wrap" style={{ minWidth: 0 }}>
-          <div class="cmd-input-mirror" aria-hidden="true">{(draft || ' ') + (draft.endsWith('\n') ? ' ' : '')}</div>
+          <div class="cmd-input-mirror" aria-hidden="true">{draft ? draft + (draft.endsWith('\n') ? ' ' : '') : placeholder}</div>
           <textarea ref={composer} rows={1} wrap="soft" title={inputHint}
             style={{ minWidth: 0, maxWidth: '100%', overflowX: 'hidden', overflowWrap: 'anywhere', whiteSpace: 'pre-wrap' }} value={draft} aria-label={t('prompt')}
-            placeholder={targetMissing ? t('splitTargetUnavailable') : running ? (steer ? t('steerHint') : t('noSteer')) : t('sendHint', { node: node?.name ?? nodeId, label })}
+            placeholder={placeholder}
             aria-describedby={restart ? restartHintId : undefined}
             disabled={blocked || (running && !steer)}
             onInput={e => updateDraft(e.currentTarget.value)}

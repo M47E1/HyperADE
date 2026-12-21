@@ -109,20 +109,23 @@ function Choices({ input, target, workspace, draft, token, choose, close, local 
           background: i === current ? 'color-mix(in srgb, var(--accent) 28%, var(--card))' : undefined }}
         onMouseDown={e => e.preventDefault()} onClick={() => pick(row)}>{row.label}</button>)}
     </div>
-    {local && editing && <Modal title={t('composerSettings')} close={close}>
-      <ComposerPreferences/>
-    </Modal>}
+    {local && editing && <ComposerPreferences close={close}/>}
   </div>;
 }
 
 const blank = { id: '', label: '', trigger: '', body: '' };
+type EditorState = { dirty: boolean; busy: boolean };
+type EditorProps = { report?: (state: EditorState) => void };
 
-function TemplateEditor() {
+function TemplateEditor({ report }: EditorProps) {
   const [rows, setRows] = useState<Template[]>();
   const [item, setItem] = useState(blank);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
+  const savedSnapshot = rows?.find(row => row.id === item.id) ?? blank;
+  const dirty = item.trigger !== savedSnapshot.trigger || item.label !== savedSnapshot.label || item.body !== savedSnapshot.body;
   const [failed, setFailed] = useState(false);
+  useLayoutEffect(() => { report?.({ dirty, busy }); }, [report, dirty, busy]);
   useEffect(() => {
     const controller = new AbortController();
     readTemplates(controller.signal).then(setRows).catch(() => setFailed(true));
@@ -145,43 +148,63 @@ function TemplateEditor() {
     } catch { setFailed(true); }
     finally { setBusy(false); }
   }
+  function update(field: 'trigger' | 'label' | 'body', value: string) {
+    setMessage('');
+    setFailed(false);
+    setItem({ ...item, [field]: value });
+  }
   const bytes = new TextEncoder().encode(item.body).length;
   const invalid = bytes > 8192 || !item.body.trim() || !item.label.trim() || !/^[a-z0-9_-]{1,32}$/.test(item.trigger)
     || rows?.some(row => row.id !== item.id && row.trigger === item.trigger) || !item.id && rows?.length === 50;
   return <fieldset class="stack" disabled={busy || !rows}>
     <legend>{t('templateTitle')}</legend>
     <select aria-label={t('templateTitle')} value={item.id} onChange={e => {
+      if (dirty && !window.confirm(t('templateDiscard'))) {
+        e.currentTarget.value = item.id;
+        return;
+      }
       setItem(rows?.find(row => row.id === e.currentTarget.value) ?? blank); setMessage(''); setFailed(false);
     }}>
       <option value="">{t('templateNew')}</option>
       {rows?.map(row => <option key={row.id} value={row.id}>/{row.trigger} · {row.label}</option>)}
     </select>
     <label class="field">{t('templateTrigger')}<input value={item.trigger} maxLength={32}
-      onInput={e => setItem({ ...item, trigger: e.currentTarget.value })}/></label>
+      onInput={e => update('trigger', e.currentTarget.value)}/></label>
     <label class="field">{t('templateLabel')}<input value={item.label} maxLength={128}
-      onInput={e => setItem({ ...item, label: e.currentTarget.value })}/></label>
+      onInput={e => update('label', e.currentTarget.value)}/></label>
     <label class="field">{t('templateBody', { bytes })}<textarea value={item.body} rows={5} aria-invalid={bytes > 8192}
-      onInput={e => setItem({ ...item, body: e.currentTarget.value })}/></label>
+      onInput={e => update('body', e.currentTarget.value)}/></label>
     <div class="row wrap">
       <button type="button" class="primary" disabled={invalid} title={busy || !rows ? t('cmdBusy') : invalid ? t('cmdTemplateInvalid') : undefined}
         onClick={() => edit()}>{t('composerSave')}</button>
       {item.id && <button type="button" title={busy ? t('cmdBusy') : undefined} onClick={() => edit(true)}>{t('remove')}</button>}
     </div>
-    {failed ? <Notice error>{t('composerSaveFailed')}</Notice> : <small role="status">{message}</small>}
+    {failed && <Notice error>{t('composerSaveFailed')}</Notice>}
+    <small role="status">{dirty ? t('templateUnsaved') : message}</small>
   </fieldset>;
 }
 
-function SpeechEditor() {
+function SpeechEditor({ report }: EditorProps) {
   const [config, setConfig] = useState<SttConfig>();
+  const [saved, setSaved] = useState<SttConfig>();
   const [key, setKey] = useState<string | null>('');
   const [status, setStatus] = useState<'idle' | 'busy' | 'saved' | 'failed'>('idle');
+  const busy = status === 'busy';
+  const dirty = key !== '' || config?.enabled !== saved?.enabled || config?.base_url !== saved?.base_url
+    || config?.model !== saved?.model || config?.allow_loopback !== saved?.allow_loopback;
+  useLayoutEffect(() => { report?.({ dirty, busy }); }, [report, dirty, busy]);
+  function load(next: SttConfig) {
+    setSaved(next);
+    setConfig(next);
+    setKey('');
+  }
   useEffect(() => {
     const controller = new AbortController();
-    readStt(controller.signal).then(setConfig).catch(() => setStatus('failed'));
+    readStt(controller.signal).then(load).catch(() => setStatus('failed'));
     return () => controller.abort();
   }, []);
   if (!config) return status === 'failed' ? <Notice error>{t('composerSaveFailed')}</Notice> : null;
-  return <fieldset class="stack" disabled={status === 'busy'}>
+  return <fieldset class="stack" disabled={busy}>
     <legend>{t('sttTitle')}</legend>
     <p class="muted">{t('sttHint')}</p>
     <label class="row"><input type="checkbox" checked={config.enabled}
@@ -199,18 +222,25 @@ function SpeechEditor() {
     </>}
     <label class="row"><input type="checkbox" checked={config.allow_loopback}
       onChange={e => setConfig({ ...config, allow_loopback: e.currentTarget.checked })}/>{t('sttLoopback')}</label>
-    <button class="primary" type="button" title={status === 'busy' ? t('cmdBusy') : undefined} onClick={async () => {
+    <button class="primary" type="button" title={busy ? t('cmdBusy') : undefined} onClick={async () => {
       setStatus('busy');
       try {
-        setConfig(await saveStt(config, key));
-        setKey(''); setStatus('saved');
+        load(await saveStt(config, key));
+        setStatus('saved');
       } catch { setStatus('failed'); }
     }}>{t('composerSave')}</button>
     {status === 'failed' && <Notice error>{t('composerSaveFailed')}</Notice>}
-    {status === 'saved' && <small role="status">{t('composerSaved')}</small>}
+    {status === 'saved' && !dirty && <small role="status">{t('composerSaved')}</small>}
   </fieldset>;
 }
 
-export function ComposerPreferences() {
-  return <div class="stack"><TemplateEditor/><SpeechEditor/></div>;
+export function ComposerPreferences({ close }: { close?: () => void }) {
+  const [templates, setTemplates] = useState<EditorState>({ dirty: false, busy: false });
+  const [speech, setSpeech] = useState<EditorState>({ dirty: false, busy: false });
+  const editors = <div class="stack">
+    <TemplateEditor report={close && setTemplates}/>
+    <SpeechEditor report={close && setSpeech}/>
+  </div>;
+  return close ? <Modal title={t('composerSettings')} busy={templates.busy || speech.busy}
+    dirty={templates.dirty || speech.dirty} close={close}>{editors}</Modal> : editors;
 }

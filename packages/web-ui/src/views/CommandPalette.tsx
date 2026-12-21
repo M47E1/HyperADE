@@ -5,13 +5,23 @@ import { t } from '../i18n';
 import { readThreads } from '../routeApi';
 import { getCommanderBusy, getState, selectCommander, useStore, type KnownNode, type Selection } from '../state';
 import { agentDisplay, commercial, type ThemeConfig, type Thread } from '../types';
-import { Modal } from '../ui';
+import * as ui from '../ui';
 import type { SwitchProps } from './TopbarTools';
 import './commandPalette.css';
 
 const GlobalSearchModal = lazy(() => import('./GlobalSearchModal'));
 type Command = { label: string; run: () => void; keywords?: string; keepOpen?: boolean };
 type Props = SwitchProps & { close: () => void; setup?: SetupActions; slots: ReturnType<typeof navLayout> };
+
+// App already passes every extension slot, even in compact mode. Keep the
+// desktop supplement in this lazy chunk: exporting roomNavTabs from the
+// shell costs first-paint bytes. The C2 matrix checks parity with App.
+function desktopTabs({ mobileClient, ready, demo, canCheck, roomsUnavailable }:
+  Parameters<typeof import('../App').roomNavTabs>[1]): Props['slots'] {
+  if (mobileClient) return [];
+  if (demo || canCheck) return ['rooms', 'automations'];
+  return ready && !roomsUnavailable ? ['rooms'] : [];
+}
 
 export function matchCommands(commands: Command[], query: string) {
   const compact = (s: string) => s.toLowerCase().replace(/\s/g, '');
@@ -88,6 +98,15 @@ export default function CommandPalette(props: Props) {
   const epoch = useStore(state => state.epoch);
   const busy = !!useStore(getCommanderBusy);
   const theme = useStore(state => state.theme);
+  const ready = useStore(state => !!state.mesh);
+  const demo = useStore(state => state.demo);
+  const canCheck = useStore(state => state.mesh?.can_check_update === true);
+  const roomsUnavailable = useStore(state => state.roomsUnavailable);
+  const trigger = useRef(globalThis.document?.activeElement);
+  const extensions = useStore(state => state.extensions);
+  const tabs = desktopTabs({
+    mobileClient: typeof document !== 'undefined' && ui.isMobileClient(), ready, demo, canCheck, roomsUnavailable,
+  });
   const [recent, setRecent] = useState<Thread[]>([]);
   const [searching, setSearching] = useState(false);
   const [query, setQuery] = useState('');
@@ -103,15 +122,17 @@ export default function CommandPalette(props: Props) {
     }).catch(() => {});
     return () => controller.abort();
   }, [node, adapter, epoch]);
-  const results = matchCommands(commandsFor(nodes, selection, recent, theme, props, busy, () => setSearching(true)), query);
+  const slots = [...new Set([...props.slots, ...tabs])].filter(item =>
+    typeof item === 'string' || extensions.includes(item.ext));
+  const results = matchCommands(commandsFor(nodes, selection, recent, theme, { ...props, slots }, busy, () => setSearching(true)), query);
   const active = Math.min(index, results.length - 1);
   useEffect(() => { selected.current?.scrollIntoView({ block: 'nearest' }); }, [active, query]);
   function run(command: Command) {
     if (!command.keepOpen) props.close();
     command.run();
   }
-  if (searching) return <GlobalSearchModal key={epoch} close={props.close}/>;
-  return <Modal title={t('commandPalette')} close={props.close}>
+  if (searching) return <GlobalSearchModal key={epoch} trigger={trigger.current} close={props.close}/>;
+  return <ui.Modal title={t('commandPalette')} dirty={false} trigger={trigger.current} close={props.close}>
     <div class="stack command-palette">
       <input autoFocus role="combobox" aria-label={t('paletteSearch')} placeholder={t('paletteSearch')}
         aria-expanded="true" aria-controls="commands" aria-activedescendant={active < 0 ? undefined : 'command-' + active}
@@ -132,5 +153,5 @@ export default function CommandPalette(props: Props) {
       </div>
       {!results.length && <small role="status">{t('paletteEmpty')}</small>}
     </div>
-  </Modal>;
+  </ui.Modal>;
 }

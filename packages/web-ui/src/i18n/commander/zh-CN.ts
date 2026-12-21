@@ -229,6 +229,7 @@ export default {
   "downloadFile": "下载 ·",
   "artifacts": "生成的工件",
   "download": "下载",
+  "previewExitHint": "按 Esc 关闭预览。进入页面后，可点击 × 或预览外部关闭。",
   "closePreview": "关闭预览",
   "external": "外部链接",
   "copying": "复制中…",
